@@ -5,7 +5,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, abort, jsonify, render_template, request, send_file
+from flask import Flask, g, abort, jsonify, render_template, request, send_file
 
 from library import EXTENSIONS, VIDEO_EXTENSIONS
 
@@ -52,6 +52,46 @@ def create_app(root=None, start=None, db=None, limit=20000):
     app.extensions['server_network'] = server_network
     from nominatim_monitor import register_nominatim_monitor
     register_nominatim_monitor(app)
+
+    from runtime_log import Activity
+
+    @app.before_request
+    def record_command():
+        if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and request.url_rule:
+            g.command_activity = Activity(app.extensions['photo_library'].db, 'web',
+                                          request.method + ' ' + request.url_rule.rule)
+
+    @app.after_request
+    def finish_command(response):
+        activity = getattr(g, 'command_activity', None)
+        if activity:
+            activity.code = response.status_code
+            activity.finish('error' if response.status_code >= 400 else 'normal')
+        return response
+
+    @app.get('/guide/<path:document>')
+    def read_guide(document):
+        documents = {'README.md', 'backup_restore.md', 'intelligent_photo_gallery_design.md',
+                     'spec.md', 'client_preprep/README.md', 'nominatim/README.md',
+                     'auth.example.json', 'analysis_skill.example.json'}
+        if document not in documents:
+            abort(404)
+        path = Path(__file__).resolve().parent / document
+        if not path.is_file():
+            abort(404)
+        if path.suffix == '.json':
+            return send_file(path, mimetype='text/plain')
+
+        from markdown import markdown
+        from markdown.extensions.toc import slugify_unicode
+        from flask import make_response
+        html = markdown(path.read_text(encoding='utf-8'),
+                        extensions=['fenced_code', 'tables', 'toc', 'sane_lists'],
+                        extension_configs={'toc': {'slugify': slugify_unicode}})
+        response = make_response(render_template('guide.html', document=document, content=html))
+        response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+        response.cache_control.no_cache = True
+        return response
 
     @app.get('/api/server-network')
     def network_info():
@@ -210,6 +250,14 @@ def main(argv=None):
     parser.add_argument('--nominatim-ready-timeout', type=positive_int, default=7200, help='최초 지도 가져오기 포함 대기 시간, 초 (기본 7200)')
     parser.add_argument('--limit', type=positive_limit, default=20000, help='기존 폴더 탐색에서 요청당 스캔할 최대 미디어 수 (기본 20000)')
     args = parser.parse_args(argv)
+    from runtime_log import execution
+    db = args.db or os.environ.get('PHOTO_BROWSER_DB', str(Path(__file__).parent / 'db'))
+    with execution(db, 'server', 'serve'):
+        return serve(args, parser, nominatim_shutdown_signals)
+
+
+def serve(args, parser, nominatim_shutdown_signals):
+    from version_info import version_logging
     if args.nominatim_docker and args.port == args.nominatim_port:
         parser.error('Photo Browser 포트와 Nominatim 포트는 서로 다르게 지정하세요.')
     try:

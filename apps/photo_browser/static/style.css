@@ -61,3 +61,6 @@ body{overflow-wrap:anywhere}.tools>*{min-width:0}.source-row{min-width:0}input,s
 #library-summary{background:var(--panel-bg);border-top:4px solid var(--panel-accent)}
 @media(max-width:600px){.panel{padding:16px 12px}}
 .detail-viewerbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}#detail-title{flex:1;min-width:120px;overflow-wrap:anywhere}#detail-navigation-status:empty{display:none}#detail-navigation-status{color:#ffce83}#detail-preview{margin-top:14px}
+
+#readme-panel, [data-tab="readme-panel"] { --panel-bg: #202d38; --panel-accent: #a8ccde; }
+#readme-document { display: block; width: 100%; height: 75vh; border: 0; }

@@ -1,0 +1,89 @@
+"""Daily process and command records next to the library database."""
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+import psutil
+
+
+def snapshot():
+    values = {}
+    try:
+        process = psutil.Process()
+        cpu = process.cpu_times()
+        values.update(process_cpu_seconds=cpu.user + cpu.system,
+                      process_ram_bytes=process.memory_info().rss,
+                      host_ram_percent=psutil.virtual_memory().percent)
+        network = psutil.net_io_counters()
+        if network:
+            values.update(host_rx_bytes=network.bytes_recv, host_tx_bytes=network.bytes_sent)
+    except (OSError, psutil.Error):
+        pass
+    return values
+
+
+class Activity:
+    def __init__(self, db, kind, name, activity_id=None):
+        db = Path(db).expanduser().resolve()
+        self.directory = db.with_name(db.name + '.runtime-logs') if db.name else db / 'runtime-logs'
+        self.fields = dict(kind=kind, name=name, id=activity_id or uuid.uuid4().hex, pid=os.getpid())
+        self.started = time.monotonic()
+        self.initial = snapshot()
+        self.code = 0
+        self.write('start', self.initial)
+
+    def write(self, event, values):
+        now = datetime.now().astimezone()
+        row = dict(self.fields, event=event, time=now.isoformat(), **values)
+        try:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = self.directory / (now.date().isoformat() + '.jsonl')
+            with open(path, 'ab', buffering=0) as stream:
+                stream.write((json.dumps(row, ensure_ascii=False) + '\n').encode())
+        except OSError as exc:
+            print(f'실행 로그 기록 오류: {exc}', file=sys.stderr)
+
+    def finish(self, reason):
+        elapsed = time.monotonic() - self.started
+        values = snapshot()
+        for field in ('host_rx_bytes', 'host_tx_bytes', 'process_cpu_seconds'):
+            if field in self.initial and field in values:
+                diff = values[field] - self.initial[field]
+                if diff >= 0:
+                    values[field + '_delta'] = diff
+        if elapsed and 'process_cpu_seconds_delta' in values:
+            values['process_cpu_percent'] = round(100 * values['process_cpu_seconds_delta'] / elapsed, 2)
+        self.write('end', dict(values, duration_seconds=round(elapsed, 3), reason=reason, code=self.code))
+
+
+@contextmanager
+def execution(db, kind, name):
+    activity = Activity(db, kind, name)
+    reason = 'normal'
+    previous = {}
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous[sig] = signal.signal(sig, stop)
+        yield activity
+    except BaseException as exc:
+        activity.code = (exc.code if isinstance(exc, SystemExit) else
+                         130 if isinstance(exc, KeyboardInterrupt) else 1)
+        raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if activity.code:
+            reason = {130: 'ctrl_c', 143: 'sigterm'}.get(activity.code, 'error')
+        activity.finish(reason)

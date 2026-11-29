@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ document }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='guide.css') }}">
+</head>
+<body>
+  {% if document != 'README.md' %}<nav><a href="{{ url_for('read_guide', document='README.md') }}">← README</a></nav>{% endif %}
+  <main>{{ content|safe }}</main>
+</body>
+</html>

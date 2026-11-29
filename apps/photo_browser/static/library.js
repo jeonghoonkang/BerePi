@@ -52,6 +52,10 @@
     return `api/library/${encodeURIComponent(mediaId)}/file${params.size ? '?' + params : ''}`;
   }
   function tab(id) {
+    if (id === 'readme-panel') {
+      const frame = el('readme-document');
+      frame.src = frame.dataset.url;
+    }
     const previousMode = managedOnly;
     managedOnly = id === 'managed-panel';
     if (['library-panel', 'managed-panel'].includes(id)) el(id).append(el('library-content'));

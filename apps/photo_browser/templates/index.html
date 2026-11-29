@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PINKFL_Browser</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261123-popup-navigation') }}"></head>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PINKFL_Browser</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='readme-panel-1') }}"></head>
 <body{% if jobs_page %} class="jobs-page"{% endif %}><header>{% include 'version_banner.html' %}<section id="storage-overview" class="storage-overview" aria-labelledby="storage-title">
 <div class="storage-heading"><h2 id="storage-title">저장 공간 사용 현황</h2><button id="storage-refresh" type="button">용량 다시 집계</button></div>
 <div class="storage-metrics">
@@ -28,6 +28,7 @@
 <div class="tab-menu-item"><button data-tab="source-comparison-panel" aria-describedby="source-comparison-help">소스 사진 비교</button><p id="source-comparison-help" class="tab-menu-help">두 소스·카테고리의 원본 경로·해시·관리 경로를 비교합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="nominatim-panel" aria-describedby="nominatim-menu-help">Nominatim</button><p id="nominatim-menu-help" class="tab-menu-help">위치 조회 서비스 상태와 위치 태그를 관리합니다.</p></div>
 <div class="tab-menu-item"><button id="summary-toggle" type="button" aria-expanded="false" aria-controls="library-summary" aria-describedby="summary-menu-help">소스·분류·사용자 현황</button><p id="summary-menu-help" class="tab-menu-help">소스·분류·사용자별 파일 수와 용량을 봅니다.</p></div>
+<div class="tab-menu-item"><button type="button" data-tab="readme-panel" aria-controls="readme-panel" aria-describedby="readme-help">README</button><p id="readme-help" class="tab-menu-help">설치 방법과 기능별 사용법을 읽습니다.</p></div>
 </nav>
 <details id="library-summary" class="library-summary">
 <summary><strong>소스·분류·사용자 현황</strong><span id="summary-badge">펼쳐서 DB 현황 보기</span></summary>
@@ -45,6 +46,9 @@
 <p>해결 이력의 ‘참조 정리로 종료’는 원본 복구가 아니라 DB 항목 삭제·소스 해제 등으로 점검 대상에서 빠졌다는 뜻입니다.</p>
 <p id="health-empty">표시할 경로 문제가 없습니다.</p><div id="health-issues"></div>
 <div class="tools"><button id="health-prev" type="button" disabled>이전 100건</button><span id="health-page"></span><button id="health-next" type="button" disabled>다음 100건</button></div>
+</section>
+<section id="readme-panel" class="panel" hidden aria-label="README 사용 설명서">
+  <iframe id="readme-document" title="사진 브라우저 README" data-url="{{ url_for('read_guide', document='README.md') }}" sandbox="allow-same-origin"></iframe>
 </section>
 <section id="directory-tree-panel" class="panel" hidden>
 <h2>원본·라이브러리 디렉토리 트리</h2>
@@ -202,4 +206,4 @@
 <script src="{{ url_for('static', filename='library_summary.js') }}"></script>
 <script src="{{ url_for('static', filename='source_comparison.js', v='20261118-db-cleanup') }}"></script>
 <script src="{{ url_for('static', filename='duplicate_cleanup.js', v='20261118-cleanup-summary') }}"></script>
-<script src="{{ url_for('static', filename='server_network.js') }}"></script><script src="{{ url_for('static', filename='app.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='job_records.js') }}"></script><script src="{{ url_for('static', filename='scan_duplicates.js', v='20261121-scan-duplicates') }}"></script><script src="{{ url_for('static', filename='library.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='workflow.js') }}"></script><script src="{{ url_for('static', filename='directory_update.js') }}"></script><script src="{{ url_for('static', filename='uploads.js') }}"></script><script src="{{ url_for('static', filename='category_merges.js') }}"></script><script src="{{ url_for('static', filename='nominatim.js') }}"></script><script src="{{ url_for('static', filename='nominatim_statistics.js') }}"></script><script src="{{ url_for('static', filename='nominatim_scan.js') }}"></script><script src="{{ url_for('static', filename='source_folders.js', v='20261122') }}"></script><script src="{{ url_for('static', filename='directory_tree.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='source_health.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='storage_usage.js', v='storage-usage-1') }}"></script></body></html>
+<script src="{{ url_for('static', filename='server_network.js') }}"></script><script src="{{ url_for('static', filename='app.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='job_records.js') }}"></script><script src="{{ url_for('static', filename='scan_duplicates.js', v='20261121-scan-duplicates') }}"></script><script src="{{ url_for('static', filename='library.js', v='readme-panel-1') }}"></script><script src="{{ url_for('static', filename='workflow.js') }}"></script><script src="{{ url_for('static', filename='directory_update.js') }}"></script><script src="{{ url_for('static', filename='uploads.js') }}"></script><script src="{{ url_for('static', filename='category_merges.js') }}"></script><script src="{{ url_for('static', filename='nominatim.js') }}"></script><script src="{{ url_for('static', filename='nominatim_statistics.js') }}"></script><script src="{{ url_for('static', filename='nominatim_scan.js') }}"></script><script src="{{ url_for('static', filename='source_folders.js', v='20261122') }}"></script><script src="{{ url_for('static', filename='directory_tree.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='source_health.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='storage_usage.js', v='storage-usage-1') }}"></script></body></html>

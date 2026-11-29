@@ -145,11 +145,15 @@ def register_library(app, boundary, db):
                 jobs[job_id]['status'] = 'stopping' if stop.is_set() else 'running'
                 jobs[job_id]['started_at'] = now()
                 atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
+            from runtime_log import Activity
+            activity = Activity(library.db, 'job', kind, job_id)
             try:
                 result = function(progress, stop.is_set) if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'download', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare'} else function()
                 update = {'status': result.get('status', 'completed') if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare'} else 'completed', 'result': result}
             except Exception as exc:
                 update = {'status': 'failed', 'error': str(exc)}
+            activity.code = 0 if update['status'] == 'completed' else 1
+            activity.finish(update['status'])
             with guard:
                 jobs[job_id].update(update, finished_at=now())
                 atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])

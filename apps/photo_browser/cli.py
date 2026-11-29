@@ -143,6 +143,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == 'db-prune-plan' and not args.plan and (not args.count_only or args.resume):
         parser.error('계획 생성 또는 --resume에는 --plan이 필요합니다.')
+    from runtime_log import execution
+    with execution(args.db, 'cli', args.command) as activity:
+        activity.code = dispatch(args, parser, info)
+        return activity.code
+
+
+def dispatch(args, parser, info):
+    from version_info import version_logging
     with version_logging(info, args.version_log_interval):
         if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-status'}:
             import sqlite3
@@ -321,6 +329,8 @@ def run_command(args, parser, storage=None):
         if args.command == 'compare':
             return 0 if result['ok'] else 1
         if args.command == 'merge':
+            if stop.is_set():
+                return 130
             return 1 if result['status'] != 'completed' or any(op['status'] == 'error' for op in result['operations']) else 0
         return 0
     except KeyboardInterrupt:

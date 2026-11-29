@@ -1,2 +1,4 @@
 Flask>=3.1,<4
 Pillow>=10,<13
+psutil>=5.9,<8
+Markdown>=3.6,<4

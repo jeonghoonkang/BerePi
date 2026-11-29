@@ -1,0 +1,9 @@
+:root { color-scheme: dark; }
+body { max-width: 85ch; margin: auto; padding: 1rem; background: #202d38; color: #edf2f6; font: 1rem/1.7 system-ui, sans-serif; overflow-wrap: anywhere; }
+h1, h2, h3 { line-height: 1.35; }
+h2 { margin-top: 2em; border-bottom: 1px solid #647887; }
+a { color: #abdfff; }
+pre, table { display: block; overflow-x: auto; }
+pre { padding: 1rem; background: #131e27; }
+table { border-collapse: collapse; }
+th, td { padding: .4rem .6rem; border: 1px solid #647887; text-align: left; }
