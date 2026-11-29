@@ -1,0 +1,29 @@
+commit 88b06297999ba66894d446635223310b847dded9
+Author: jeonghoonkang
+Date:   2026-11-29T17:59:32+09:00
+
+    Add README viewer and record photo browser runtime activity
+
+    웹 상단에 README 탭을 추가했다. 탭을 열 때마다 앱의 README.md를
+    다시 읽어 목차, 표, 코드 블록과 관련 문서 링크를 표시한다.
+
+    서버와 CLI의 시작·종료 시각, 실행 시간, 종료 코드와 사유를 기록한다.
+    CLI 명령, 웹 변경 요청, 백그라운드 작업별로 CPU 시간, 메모리 사용량,
+    시스템 전체의 네트워크 송수신량을 기록한다. 로그는 DB 폴더 옆의
+    <DB 이름>.runtime-logs/YYYY-MM-DD.jsonl 파일에 날짜별로 저장한다.
+
+    requirements.txt에 Markdown과 psutil을 추가했다.
+
+ apps/photo_browser/.gitignore           |  1 +
+ apps/photo_browser/README.md            | 15 ++++++
+ apps/photo_browser/app.py               | 50 +++++++++++++++++-
+ apps/photo_browser/cli.py               | 10 ++++
+ apps/photo_browser/library_api.py       |  4 ++
+ apps/photo_browser/requirements.txt     |  2 +
+ apps/photo_browser/runtime_log.py       | 89 +++++++++++++++++++++++++++++++++
+ apps/photo_browser/static/guide.css     |  9 ++++
+ apps/photo_browser/static/library.js    |  4 ++
+ apps/photo_browser/static/style.css     |  3 ++
+ apps/photo_browser/templates/guide.html | 13 +++++
+ apps/photo_browser/templates/index.html |  8 ++-
+ 12 files changed, 205 insertions(+), 3 deletions(-)
