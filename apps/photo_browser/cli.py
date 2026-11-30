@@ -74,6 +74,7 @@ def main(argv=None):
     apply.add_argument('--server-stopped', action='store_true', help='대상 DB의 내장 서버 확인 및 정상 종료 허용')
     apply.add_argument('--server-stop-timeout', type=bounded_number(1, 86400), default=120, help='서버 정상 종료 대기 초 (기본 120)')
     apply.add_argument('--max-files', type=bounded_number(1, 1000000000), help='이번 실행에서 처리할 최대 후보 수')
+    apply.add_argument('--reverify-all', action='store_true', help='저장된 검증 캐시를 재사용하지 않고 JSON과 실제 파일 내용을 다시 검증')
     apply.add_argument('--progress-interval', type=refresh_interval, default=5)
     for command in (prune, apply):
         command.add_argument('--memory-budget-mib', type=bounded_number(1, 1048576),
@@ -178,7 +179,8 @@ def dispatch(args, parser, info):
                                                     stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib)
                             else:
                                 result = apply_prune(args.db, args.plan, args.confirm, args.server_stopped, args.max_files, monitor,
-                                                     stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib)
+                                                     stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib,
+                                                     reverify_all=args.reverify_all)
                             monitor.finish(result['status'])
                         result['progress_log'] = str(monitor.path)
                         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)

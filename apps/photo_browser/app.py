@@ -253,10 +253,10 @@ def main(argv=None):
     from runtime_log import execution
     db = args.db or os.environ.get('PHOTO_BROWSER_DB', str(Path(__file__).parent / 'db'))
     with execution(db, 'server', 'serve'):
-        return serve(args, parser, nominatim_shutdown_signals)
+        return serve(args, parser, nominatim_shutdown_signals, launch)
 
 
-def serve(args, parser, nominatim_shutdown_signals):
+def serve(args, parser, nominatim_shutdown_signals, launch):
     from version_info import version_logging
     if args.nominatim_docker and args.port == args.nominatim_port:
         parser.error('Photo Browser 포트와 Nominatim 포트는 서로 다르게 지정하세요.')

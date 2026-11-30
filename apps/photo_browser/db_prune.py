@@ -36,6 +36,58 @@ def signature(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+class VerificationCache:
+    """Durable evidence, stored in the existing SQLite plan, not per-file JSON."""
+    def __init__(self, connection, memory, force=False):
+        self.connection, self.memory, self.force = connection, memory, force
+        columns = {row[1] for row in connection.execute('PRAGMA table_info(files)')}
+        for name, kind in [('file_signature', 'TEXT'), ('dependency_group', 'INTEGER')]:
+            if name not in columns:
+                connection.execute(f'ALTER TABLE files ADD COLUMN {name} {kind}')
+        connection.executescript(
+            'CREATE TABLE IF NOT EXISTS physical_checks(path TEXT PRIMARY KEY,sha TEXT,signature TEXT);'
+            'CREATE TABLE IF NOT EXISTS dependency_groups(id INTEGER PRIMARY KEY,digest TEXT UNIQUE,media_ids TEXT);')
+        self.stats = Counter(json_reused=0, json_revalidated=0, media_hash_reused=0, media_rehashed=0)
+
+    @staticmethod
+    def encoded_signature(info):
+        return json.dumps(signature(info), separators=(',', ':'))
+
+    def physical_hit(self, path, sha, info):
+        if self.force or not info.st_ino:
+            return False
+        row = self.connection.execute('SELECT sha,signature FROM physical_checks WHERE path=?', (path,)).fetchone()
+        valid = row == (sha.lower(), self.encoded_signature(info))
+        if valid: self.stats['media_hash_reused'] += 1
+        return valid
+
+    def save_physical(self, path, sha, info):
+        self.connection.execute('INSERT OR REPLACE INTO physical_checks VALUES (?,?,?)',
+                                (path, sha.lower(), self.encoded_signature(info)))
+
+    def group_for(self, ids):
+        values = json.dumps(ids, separators=(',', ':'))
+        key = hashlib.sha256(values.encode()).hexdigest()
+        result = self.memory.get(('verification-group-key', key))
+        if result is None:
+            self.connection.execute('INSERT OR IGNORE INTO dependency_groups(digest,media_ids) VALUES (?,?)', (key, values))
+            result = self.connection.execute('SELECT id FROM dependency_groups WHERE digest=?', (key,)).fetchone()[0]
+            self.memory.put(('verification-group-key', key), result)
+        return result
+
+    def ids_for(self, group):
+        result = self.memory.get(('verification-group-ids', group))
+        if result is None:
+            row = self.connection.execute('SELECT media_ids FROM dependency_groups WHERE id=?', (group,)).fetchone()
+            if row is None: return None
+            ids = json.loads(row[0])
+            if not isinstance(ids, list) or not ids or any(not isinstance(mid, str) for mid in ids):
+                raise ValueError('계획의 검증 의존 항목이 올바르지 않습니다.')
+            result = ids
+            self.memory.put(('verification-group-ids', group), result)
+        return result
+
+
 def reference_key(value):
     return value.casefold() if os.name == 'nt' else value
 
@@ -300,6 +352,8 @@ class Context:
             if progress: progress('current', len(self.items), relative)
         self.fingerprint = fingerprint.hexdigest()
         connection.commit()
+        self.verification_cache = None
+        self.last_ids = None
 
     def physical(self, location, item, role):
         if location.get('protocol') != 'file' or not location.get('path'):
@@ -323,6 +377,11 @@ class Context:
         cached = self.memory.get(('physical', key))
         if cached is not None:
             return cached
+        cache = self.verification_cache
+        if cache and cache.physical_hit(str(resolved), item['sha256'], before):
+            self.memory.put(('physical', key), True)
+            return True
+        if cache: cache.stats['media_rehashed'] += 1
         if self.progress: self.progress('hash', self.memory.snapshot()['cache_entries'], str(path))
         digest = hashlib.sha256()
         read_bytes = 0
@@ -333,9 +392,12 @@ class Context:
                 if self.progress: self.progress('hash-bytes', read_bytes, str(path))
         valid = signature(path.stat()) == signature(before) and digest.hexdigest() == item['sha256'].lower()
         self.memory.put(('physical', key), valid)
+        if valid and cache:
+            cache.save_physical(str(resolved), item['sha256'], before)
         return valid
 
     def covered(self, data):
+        self.last_ids = None
         sha = hashlib.sha256(data).hexdigest()
         # Cache parsed coverage, but re-stat/reverify physical references on every use.
         cached = self.memory.get(('chunk', sha))
@@ -359,8 +421,14 @@ class Context:
                 ids.append(current['media_id'])
         self.memory.put(('chunk', sha), (reason, ids))
         if reason: return reason
+        reason = self.verify_ids(ids)
+        if reason == 'verified': self.last_ids = ids
+        return reason
+
+    def verify_ids(self, ids):
         for mid in ids:
-            item = self.items[mid]
+            item = self.items.get(mid)
+            if item is None: return 'missing_current_item'
             for role in ('source', 'managed'):
                 found = False
                 for location in item['locations']:
@@ -502,6 +570,7 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
             raise ValueError('안전한 media 하위 디렉토리가 아닙니다.')
         connection = connect_plan(plan, create=not resume)
         try:
+            cache = context.verification_cache = VerificationCache(connection, context.memory)
             if resume:
                 meta = metadata(connection)
                 if meta['db'] != str(db) or meta['fingerprint'] != context.fingerprint or meta['under'] != under:
@@ -528,17 +597,25 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
                     relative = path.relative_to(db).as_posix()
                     if connection.execute('SELECT 1 FROM files WHERE path=?', (relative,)).fetchone(): continue
                     if progress: progress('plan-check', count, relative)
-                    size, sha, reason = path.stat().st_size, None, 'protected_reference'
+                    before = path.stat()
+                    size, sha, reason = before.st_size, None, 'protected_reference'
+                    file_signature, group = None, None
                     if reference_key(relative) not in context.protected:
                         try:
                             data = context.audit.read_bytes(relative)
                             sha = hashlib.sha256(data).hexdigest()
                             reason = context.covered(data)
+                            if reason == 'verified':
+                                if signature(path.stat()) != signature(before):
+                                    reason = 'json_changed_after_plan'
+                                else:
+                                    file_signature = cache.encoded_signature(before)
+                                    group = cache.group_for(context.last_ids)
                         except (OSError, ValueError, KeyError, TypeError) as exc:
                             reason = 'unreadable_or_invalid_json'
                     eligible = reason == 'verified'
-                    connection.execute('INSERT INTO files VALUES (?,?,?,?,?,?)',
-                                       (relative, sha, size, 'eligible' if eligible else 'kept', reason, 'pending' if eligible else 'kept'))
+                    connection.execute('INSERT INTO files(path,sha,size,verdict,reason,state,file_signature,dependency_group) VALUES (?,?,?,?,?,?,?,?)',
+                                       (relative, sha, size, 'eligible' if eligible else 'kept', reason, 'pending' if eligible else 'kept', file_signature, group))
                     count += 1
                     if count % 100 == 0: connection.commit()
                     if progress: progress('plan', count, relative)
@@ -554,7 +631,7 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
             connection.close()
 
 
-def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None):
+def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None, reverify_all=False):
     db = Path(db).expanduser().resolve()
     plan = validate_plan_path(db, plan)
     if progress: progress('opening-plan', 0, str(plan))
@@ -568,32 +645,42 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
             progress = context.progress
             if context.fingerprint != meta['fingerprint']:
                 raise ValueError('현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')
+            cache = context.verification_cache = VerificationCache(connection, context.memory, force=reverify_all)
             set_meta(connection, 'status', 'applying'); connection.commit()
             count, partial = 0, False
             try:
                 total = connection.execute("SELECT COUNT(*) FROM files WHERE verdict='eligible' AND state IN ('pending','deleting')").fetchone()[0]
                 if progress: progress('delete-total', min(total, max_files) if max_files else total, str(plan))
-                cursor = connection.execute("SELECT path,sha,state FROM files WHERE verdict='eligible' AND state IN ('pending','deleting')")
+                cursor = connection.execute("SELECT path,sha,state,file_signature,dependency_group FROM files WHERE verdict='eligible' AND state IN ('pending','deleting')")
                 while True:
                     batch = cursor.fetchmany(min(100, max_files - count) if max_files else 100)
                     if not batch: break
-                    for relative, _, _ in batch:
+                    for relative, *_ in batch:
                         if not relative.startswith('media/') or not relative.lower().endswith('.json') or reference_key(relative) in context.protected:
                             raise ValueError('계획에 보호 대상 또는 media 밖 경로가 있어 삭제하지 않습니다.')
                     # Durably reserve the batch before any unlink. A crash can be
                     # reconciled from presence + hash without one fsync per file.
                     connection.executemany("UPDATE files SET state='deleting' WHERE path=?", [(row[0],) for row in batch])
                     connection.commit()
-                    for relative, expected, state in batch:
+                    for relative, expected, state, planned_signature, group in batch:
                         if progress: progress('delete-check', count, relative)
                         try:
                             path = context.audit.safe_file(relative)
                         except FileNotFoundError:
                             connection.execute('UPDATE files SET state=? WHERE path=?', ('recovered_deleted' if state == 'deleting' else 'already_missing', relative))
                         else:
-                            before = signature(path.stat())
-                            data = context.audit.read_bytes(relative)
-                            reason = 'json_changed_after_plan' if hashlib.sha256(data).hexdigest() != expected else context.covered(data)
+                            info = path.stat()
+                            before = signature(info)
+                            ids = None
+                            if not reverify_all and before[1] and planned_signature == cache.encoded_signature(info) and group is not None:
+                                ids = cache.ids_for(group)
+                            if ids is not None:
+                                cache.stats['json_reused'] += 1
+                                reason = context.verify_ids(ids)
+                            else:
+                                cache.stats['json_revalidated'] += 1
+                                data = context.audit.read_bytes(relative)
+                                reason = 'json_changed_after_plan' if hashlib.sha256(data).hexdigest() != expected else context.covered(data)
                             if reason != 'verified':
                                 connection.execute("UPDATE files SET state='kept_after_change',reason=? WHERE path=?", (reason, relative))
                             else:
@@ -602,11 +689,13 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                                 connection.execute("UPDATE files SET state='deleted' WHERE path=?", (relative,))
                         count += 1
                         if progress: progress('delete', count, relative)
+                    set_meta(connection, 'last_apply_verification', dict(cache.stats))
                     connection.commit()
                     if max_files and count >= max_files:
                         partial = True; break
             except KeyboardInterrupt:
                 partial = True
+            set_meta(connection, 'last_apply_verification', dict(cache.stats))
             set_meta(connection, 'status', 'partial_apply' if partial else 'completed'); connection.commit()
             if progress: progress('summary', count, str(plan))
             return summary(connection, plan)

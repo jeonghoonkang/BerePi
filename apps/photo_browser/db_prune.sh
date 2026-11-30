@@ -19,6 +19,7 @@ LOG_MIB=1
 LOG_PATH=''
 PROGRESS_DISPLAY=auto
 MEMORY_BUDGET=''
+VERIFY_ARGS=()
 
 usage() {
     cat <<'HELP'
@@ -41,6 +42,7 @@ usage() {
   --progress-log PATH      로그 경로 (기본: 계획 폴더/photo-db-prune-DB식별자.progress.log)
   --progress-log-files N   1: 현재 상태만 유지, 5: 순환 로그 최대 5개 (기본: 5)
   --progress-log-mib N     순환 로그 하나의 최대 MiB (기본: 1)
+  --reverify-all      삭제 시 저장된 검증 결과 대신 파일 내용을 다시 검증
   -h, --help          도움말
 환경변수: DB, PHOTO_BROWSER_DB, PLAN, PYTHON (Python 실행 파일 경로 하나)
 삭제 전에는 출력된 plan_id를 직접 입력해야 합니다. 실제 사진은 삭제하지 않습니다.
@@ -70,6 +72,7 @@ while [[ $# -gt 0 ]]; do
         --all) LIMIT=all; shift ;;
         --resume) RESUME=1; shift ;;
         --server-stopped) STOPPED=1; shift ;;
+        --reverify-all) VERIFY_ARGS=(--reverify-all); shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "알 수 없는 인자: $1 (--help 참고)" ;;
     esac
@@ -154,7 +157,7 @@ if ! read -r -p '삭제 확인 plan_id (Enter: 취소): ' answer || [[ "$answer"
     printf '삭제를 취소했습니다. 검사 계획은 보존됩니다.\n'; exit 0
 fi
 run_cli --db "$DB" db-prune-apply --plan "$PLAN" --server-stopped --server-stop-timeout "$STOP_TIMEOUT" \
-    --confirm "$plan_id" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} "${PROGRESS_ARGS[@]}"
+    --confirm "$plan_id" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} "${PROGRESS_ARGS[@]}" ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"}
 apply_status=$CLI_STATUS
 show_status
 printf '현재 계획의 미처리 후보는 같은 명령 또는 apply로 이어서 처리할 수 있습니다.\n'
