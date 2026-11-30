@@ -1948,6 +1948,29 @@ stdout JSON 결과에서 다음 항목을 확인합니다.
 
 전체 집계는 `--max-files`와 무관하게 끝까지 진행합니다. 이어하기 조회에는 기존 계획과 동일한 `--under`를 지정하세요. 삭제를 시작한 계획은 `db-prune-status --plan "$PLAN"`에서 미처리 삭제 후보를 확인합니다. 실제 계획 생성 시에는 기존처럼 `--plan`과 `--server-stopped`를 지정합니다.
 
+#### 두 터미널에서 계획 생성과 개수 조회를 동시에 실행하기
+
+두 터미널을 모두 BerePi 저장소 루트에서 열고, 각각 같은 실제 DB 경로를 지정합니다.
+
+**터미널 1 — 정리 계획 생성.** DB·원본·관리 폴더 밖에 아직 존재하지 않는 계획 파일 경로를 지정합니다. `--server-stopped`는 해당 DB를 사용하는 내장 웹 서버의 정상 종료를 허용합니다. 이 단계는 삭제 후보를 검사해 계획을 저장합니다.
+
+```bash
+DB=/실제/DB/경로
+PLAN=/var/tmp/photo-db-prune.sqlite
+python3 apps/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --plan "$PLAN" --server-stopped --under media
+```
+
+**터미널 2 — 전체 개수 조회.** 터미널 1에서 검사가 진행되는 동안 아래 명령을 실행합니다.
+
+```bash
+DB=/실제/DB/경로
+python3 apps/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --count-only --under media
+```
+
+두 번째 명령은 계획 파일을 열거나 DB 잠금을 잡지 않습니다. 결과의 `total_json_files`는 현재 `media` 아래의 전체 JSON 파일 수이며, 삭제 후보 수는 터미널 1의 계획 결과에서 확인합니다. 같은 디스크를 동시에 읽으므로 검사 속도는 느려질 수 있습니다.
+
 ### DB prune 자동 메모리 관리
 
 `db-prune-plan`과 `db-prune-apply`는 옵션 없이도 자동 메모리 예산을 사용합니다. 전체 사진 메타데이터·보호 경로·정렬할 참조 경로는 임시 SQLite에 저장하고, 최근 사진 조회·청크 판정·파일 검증 결과만 하나의 바이트 단위 LRU 캐시에 보관합니다. 사진 파일 해시는 1 MiB씩 읽습니다. 임시 SQLite는 시스템 임시 폴더에 생성되어 정상 종료·오류·Ctrl+C 시 제거되며 충분한 디스크 여유가 필요합니다. 강제 종료로 남은 임시 폴더는 실행 중인 작업이 없는지 확인한 후 제거할 수 있습니다. 영구 SQLite 계획은 그대로 유지합니다.
