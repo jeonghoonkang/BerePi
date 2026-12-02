@@ -77,6 +77,8 @@ def main(argv=None):
     apply.add_argument('--reverify-all', action='store_true', help='저장된 검증 캐시를 재사용하지 않고 JSON과 실제 파일 내용을 다시 검증')
     apply.add_argument('--progress-interval', type=refresh_interval, default=5)
     for command in (prune, apply):
+        command.add_argument('--notify-telegram', action='store_true',
+                             help='종료 결과를 Telegram으로 전송 (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID 필요)')
         command.add_argument('--memory-budget-mib', type=bounded_number(1, 1048576),
                              help='캐시 예산 상한 MiB. 기본 자동 계산, 큰 값을 지정해도 가용 메모리에 맞춰 제한')
         command.add_argument('--progress-display', choices=['auto', 'pretty', 'plain'], default='auto',
@@ -145,12 +147,20 @@ def main(argv=None):
     if args.command == 'db-prune-plan' and not args.plan and (not args.count_only or args.resume):
         parser.error('계획 생성 또는 --resume에는 --plan이 필요합니다.')
     from runtime_log import execution
-    with execution(args.db, 'cli', args.command) as activity:
-        activity.code = dispatch(args, parser, info)
+    notify = None
+    if getattr(args, 'notify_telegram', False):
+        from telegram_notification import TelegramNotification
+        token, chat_id = (os.environ.get(key, '').strip()
+                          for key in ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
+        if not token or not chat_id:
+            parser.error('--notify-telegram에는 TELEGRAM_BOT_TOKEN과 TELEGRAM_CHAT_ID가 필요합니다.')
+        notify = TelegramNotification(token, chat_id)
+    with execution(args.db, 'cli', args.command, notify=notify) as activity:
+        activity.code = dispatch(args, parser, info, activity)
         return activity.code
 
 
-def dispatch(args, parser, info):
+def dispatch(args, parser, info, activity):
     from version_info import version_logging
     with version_logging(info, args.version_log_interval):
         if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-status'}:
@@ -183,12 +193,14 @@ def dispatch(args, parser, info):
                                                      reverify_all=args.reverify_all)
                             monitor.finish(result['status'])
                         result['progress_log'] = str(monitor.path)
+                        activity.result = result
                         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
                 return 2 if result['status'] in {'partial', 'partial_apply'} else 0
             except KeyboardInterrupt:
                 print('검사를 중단했습니다. 계획 상태를 확인하고 이어서 실행하세요.', file=sys.stderr)
                 return 130
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, MemoryBudgetError, MemoryError) as exc:
+                activity.error = str(exc)
                 print('오류: ' + str(exc), file=sys.stderr)
                 return 1
         if args.command in {'db-audit', 'db-show'}:

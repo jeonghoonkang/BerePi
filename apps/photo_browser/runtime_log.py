@@ -37,6 +37,8 @@ class Activity:
         self.started = time.monotonic()
         self.initial = snapshot()
         self.code = 0
+        self.result = None
+        self.error = None
         self.write('start', self.initial)
 
     def write(self, event, values):
@@ -60,11 +62,17 @@ class Activity:
                     values[field + '_delta'] = diff
         if elapsed and 'process_cpu_seconds_delta' in values:
             values['process_cpu_percent'] = round(100 * values['process_cpu_seconds_delta'] / elapsed, 2)
-        self.write('end', dict(values, duration_seconds=round(elapsed, 3), reason=reason, code=self.code))
+        values.update(duration_seconds=round(elapsed, 3), reason=reason, code=self.code)
+        if self.result is not None:
+            values['result'] = self.result
+        if self.error is not None:
+            values['error'] = self.error
+        self.write('end', values)
+        return values
 
 
 @contextmanager
-def execution(db, kind, name):
+def execution(db, kind, name, *, notify=None):
     activity = Activity(db, kind, name)
     reason = 'normal'
     previous = {}
@@ -80,10 +88,20 @@ def execution(db, kind, name):
     except BaseException as exc:
         activity.code = (exc.code if isinstance(exc, SystemExit) else
                          130 if isinstance(exc, KeyboardInterrupt) else 1)
+        if isinstance(exc, Exception):
+            activity.error = str(exc)
         raise
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         if activity.code:
             reason = {130: 'ctrl_c', 143: 'sigterm'}.get(activity.code, 'error')
-        activity.finish(reason)
+            if activity.code == 2 and (activity.result or {}).get('status') in {'partial', 'partial_apply'}:
+                reason = 'partial'
+        values = activity.finish(reason)
+        if notify is not None:
+            try:
+                notify(activity.fields, values)
+            except Exception as exc:
+                activity.write('notification_failed', {'error_type': type(exc).__name__})
+                print('Telegram 종료 알림 전송에 실패했습니다. 실행 로그를 확인하세요.', file=sys.stderr)

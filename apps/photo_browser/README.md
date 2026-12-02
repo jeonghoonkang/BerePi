@@ -2161,3 +2161,15 @@ CLI 명령과 웹 변경 요청(POST/PUT/PATCH/DELETE)은 시작·끝의 프로�
 동시 작업의 CPU와 같은 장치의 다른 네트워크 트래픽도 측정값에 포함됩니다.
 웹 요청은 경로 패턴만, CLI는 하위 명령 이름만 기록합니다. 자원 측정에는
 `python3 -m pip install -r requirements.txt`로 설치하는 psutil을 사용합니다.
+
+DB 정리 검사(`db-prune-plan`, `--count-only` 포함)와 적용(`db-prune-apply`)의 종료
+레코드에는 결과 JSON 또는 오류 내용도 기록합니다. 실행 환경에 `TELEGRAM_BOT_TOKEN`과
+`TELEGRAM_CHAT_ID`를 설정한 뒤 `--notify-telegram`을 붙이면 완료, 부분 완료, 실패,
+중단 시 종료 코드·소요 시간·결과 건수를 Telegram으로 보냅니다.
+
+```bash
+python3 apps/photo_browser/cli.py --db "$DB" db-prune-plan \
+    --plan "$PLAN" --server-stopped --notify-telegram
+```
+
+알림 전송 실패는 같은 실행 ID의 `notification_failed` 레코드로 남으며 명령의 종료 코드는 유지됩니다.
