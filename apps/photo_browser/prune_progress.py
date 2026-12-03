@@ -174,7 +174,7 @@ class PruneProgress:
         eta = result['estimated_finish_at'] or f"계산 대기({result['estimate_status']})"
         from prune_memory import memory_line
         memory = ' · ' + memory_line(result['memory']) if 'memory' in result else ''
-        print(f"[{result['current_time']}] {result['status']} · 시작 {result['started_at']} · {result['phase']}: {result['phase_count']:,}"
+        print(f"{result['processed']:,} · [{result['current_time']}] {result['status']} · 시작 {result['started_at']} · {result['phase']}: {result['phase_count']:,}"
               f" · 처리 {result['processed']:,}/{result['total'] if result['total'] is not None else '?'} ({pct})"
               f" · 경과 {result['elapsed_minutes']:.2f}분 · 종료 예상 {eta} · {result['path']}{memory}", file=sys.stderr, flush=True)
 

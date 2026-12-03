@@ -43,7 +43,7 @@ class PruneTerminalTests(unittest.TestCase):
             self.assertIs(sys.stderr, err)
             self.assertEqual(json.loads(monitor.path.read_text().splitlines()[-1])['processed'], 100)
         text = out.getvalue()
-        self.assertIn('\033[10;24r', text)
+        self.assertIn('\033[11;24r', text)
         self.assertIn('\033[2;1H\033[2K로그 파일:', text)
         self.assertIn('10.00%', text)
         self.assertIn('NORMAL_STDOUT', text)
@@ -51,6 +51,35 @@ class PruneTerminalTests(unittest.TestCase):
         self.assertIn('final JSON below the header', text)
         self.assertTrue(text.endswith('\0337\033[r\0338'))
         self.assertEqual(err.getvalue(), '')
+
+    def test_two_items_scroll_up_without_heartbeat_evicting_previous_item(self):
+        out, err = TTY(), TTY()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                patch.dict(os.environ, {'TERM': 'xterm'}), \
+                patch('prune_terminal.shutil.get_terminal_size', return_value=os.terminal_size((100, 24))):
+            db = Path(folder) / 'db'; db.mkdir()
+            monitor = PruneProgress(db, Path(folder) / 'plan.sqlite', 'db-prune-plan')
+            with PruneTerminal() as terminal:
+                def frame(count, path, phase='plan'):
+                    monitor(phase, count, path)
+                    out.seek(0); out.truncate()
+                    terminal.render(monitor.snapshot())
+                    return out.getvalue()
+                first = frame(1001, 'media/first.json')
+                self.assertIn('\033[8;1H\033[2K\033[9;1H', first)
+                self.assertIn('1,001 · plan · media/first.json', first)
+                second = frame(1002, 'media/second.json')
+                self.assertIn('\033[8;1H\033[2K1,001 · plan · media/first.json', second)
+                self.assertIn('\033[9;1H\033[2K1,002 · plan · media/second.json', second)
+                self.assertEqual(frame(1002, 'media/second.json').count('media/second.json'), 1)
+                third = frame(1003, 'media/third.json')
+                self.assertNotIn('media/first.json', third)
+                self.assertIn('\033[8;1H\033[2K1,002 · plan · media/second.json', third)
+                self.assertIn('\033[9;1H\033[2K1,003 · plan · media/third.json', third)
+                # Byte progress must use the file count, not the byte count.
+                hashing = frame(1048576, 'media/third.json', 'hash-bytes')
+                self.assertIn('1,003 · hash-bytes · media/third.json', hashing)
+                self.assertIn('media/second.json', hashing)
 
     def test_ram_header_is_visible_from_start_and_refreshes_during_blocked_io(self):
         out, err = TTY(), TTY()

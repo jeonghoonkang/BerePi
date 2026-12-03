@@ -5,6 +5,7 @@ import shutil
 import sys
 import threading
 import unicodedata
+from collections import deque
 
 
 def clipped(text, width):
@@ -37,7 +38,7 @@ class OutputRegion:
 
 
 class PruneTerminal:
-    HEADER_ROWS = 9
+    HEADER_ROWS = 10
 
     def __init__(self, mode='auto'):
         self.mode = mode
@@ -47,6 +48,7 @@ class PruneTerminal:
         self.redirects = contextlib.ExitStack()
         self.dimensions = None
         self.windows_console = None
+        self.recent_items = deque(maxlen=2)
 
     def _enable_ansi(self):
         if os.name != 'nt':
@@ -110,12 +112,21 @@ class PruneTerminal:
                    f" · 가용: {mib(memory.get('available_bytes'))} MiB")
             cache = (f"캐시: {mib(memory.get('cache_used_bytes'))}/{mib(memory.get('cache_budget_bytes'))} MiB"
                      f" · {memory.get('adjustment', '예산 계산 준비 중')}")
+            item = (state['processed'], state['path'], state['phase'])
+            # Keep the previous displayed item visible until a new one arrives.
+            # Heartbeats and phase changes for the same file must not evict it.
+            if self.recent_items and self.recent_items[-1][:2] == item[:2]:
+                self.recent_items[-1] = item
+            else:
+                self.recent_items.append(item)
+            items = [''] * (2 - len(self.recent_items)) + [
+                f"{count:,} · {phase} · {path}" for count, path, phase in self.recent_items]
             lines = [f"DB prune · {state['operation']} · {state['status']}",
                      f"로그 파일: {state['log_file']}",
                      ram, cache, f"시작: {state['started_at']}",
                      f"현재: {state['current_time']} · 경과 {state['elapsed_minutes']:.2f}분",
                      f"단계: {state['phase']} · 처리 {state['processed']:,}/{total} ({percent})",
-                     f"경로: {state['path']}", f'종료 예상: {eta}']
+                     *items, f'종료 예상: {eta}']
             self.stream.write('\0337')
             for row, line in enumerate(lines, 1):
                 self.stream.write(f'\033[{row};1H\033[2K{clipped(line, size.columns - 1)}')
