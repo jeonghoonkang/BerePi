@@ -40,6 +40,10 @@ class Activity:
         self.result = None
         self.error = None
         self.write('start', self.initial)
+        from library import json_activity
+        self.db = db
+        self.json_delta = 0
+        self.token = json_activity.set(self)
 
     def write(self, event, values):
         now = datetime.now().astimezone()
@@ -53,6 +57,8 @@ class Activity:
             print(f'실행 로그 기록 오류: {exc}', file=sys.stderr)
 
     def finish(self, reason):
+        from library import json_activity
+        json_activity.reset(self.token)
         elapsed = time.monotonic() - self.started
         values = snapshot()
         for field in ('host_rx_bytes', 'host_tx_bytes', 'process_cpu_seconds'):
@@ -62,7 +68,7 @@ class Activity:
                     values[field + '_delta'] = diff
         if elapsed and 'process_cpu_seconds_delta' in values:
             values['process_cpu_percent'] = round(100 * values['process_cpu_seconds_delta'] / elapsed, 2)
-        values.update(duration_seconds=round(elapsed, 3), reason=reason, code=self.code)
+        values.update(db_json_write_delta_bytes=self.json_delta, duration_seconds=round(elapsed, 3), reason=reason, code=self.code)
         if self.result is not None:
             values['result'] = self.result
         if self.error is not None:

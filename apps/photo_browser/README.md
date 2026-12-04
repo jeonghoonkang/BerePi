@@ -1510,6 +1510,14 @@ python3 apps/photo_browser/cli.py --db /srv/photos/db storage-usage
 python3 apps/photo_browser/cli.py --db /srv/photos/db storage-usage --refresh
 ```
 
+**DB 구성과 증감**은 웹 상단과 `storage-usage` 결과의 `db_breakdown`, `db_growth`에서 확인합니다. 현재 인덱스가 사용하는 미디어 JSON, 미참조 미디어 JSON, 기타 파일의 논리 크기를 집계합니다. 미참조 파일에는 복구용 기록이 포함될 수 있으므로 삭제 가능량은 DB Prune 계획에서 확인하세요.
+
+한국 시간 기준 하루 첫 정상 집계값을 최대 31일간 보관합니다. 오늘·7일 전·30일 전의 첫 집계와 최근 용량의 차이를 표시하며 해당 날짜에 기록이 없으면 기준 기록 없음으로 표시합니다. 오늘 증가량이 100 MiB 이상이면서 10% 이상이면 급증 경고가 표시됩니다. 서버 시작과 웹 사용량 조회, CLI의 `storage-usage --refresh`가 기록을 갱신합니다.
+
+작업별 실행 로그의 `db_json_write_delta_bytes`는 해당 작업에서 DB에 새로 쓰거나 교체한 JSON의 크기 차이를 바이트로 합산합니다. 별도 삭제나 SQLite·저널 등의 증감까지 포함한 전체 변화는 폴더 집계에서 확인하세요.
+
+스캔·분류 변경·휴지통 복원 등으로 목록을 저장할 때 기존 미디어 JSON과 동일한 묶음은 재사용합니다. 변경 사항이 없는 재스캔에서는 기존 항목의 `last_seen_at`과 버전을 유지합니다. 최근 스캔 시각은 스캔 작업 기록에서 확인하세요.
+
 전체 재집계는 대용량 디렉토리에서 시간이 걸릴 수 있습니다. 캐시는 `DB/storage-usage/cache.json`에 저장되며 백업과 같은 기록 잠금을 사용합니다. 일반 CLI 조회의 시작 안내·빠른 초기 집계는 메모리에서만 수행해 조회 명령 때문에 DB JSON을 변경하지 않습니다. CLI 캐시 저장은 `storage-usage --refresh`로 요청합니다. `/api/storage-usage`는 기존 로그인 정책으로 보호됩니다.
 
 ## DB 원본 경로 조회·이동/누락 감시

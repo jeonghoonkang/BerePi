@@ -1,7 +1,7 @@
 """Cached folder accounting and live filesystem capacity, without hashing media."""
 import copy
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import os
 from pathlib import Path
 import shutil
@@ -22,6 +22,42 @@ def human_bytes(value):
     for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'):
         if abs(size) < 1024 or unit == 'PiB': return f'{size:,.2f} {unit}'
         size /= 1024
+
+
+def update_growth(value, history):
+    """Compare complete measurements with the first reading of each KST day."""
+    today = datetime.fromisoformat(value['checked_at']).astimezone(timezone(timedelta(hours=9))).date()
+    dates = {days: (today - timedelta(days=days)).isoformat() for days in (0, 7, 30)}
+    history = {day: size for day, size in history.items()
+               if dates[30] <= day <= dates[0] and isinstance(size, int)}
+    value['db_daily_bytes'] = history
+    db = value['categories']['db']
+    if db['state'] != 'ready':
+        return
+    size = db['logical_bytes']
+    history.setdefault(dates[0], size)
+    growth = {key: size - history[dates[days]] if dates[days] in history else None
+              for key, days in [('today', 0), ('days_7', 7), ('days_30', 30)]}
+    growth['warning'] = growth['today'] >= max(100 * 1024 ** 2, history[dates[0]] * 0.1)
+    value['db_growth'] = growth
+
+
+def growth_line(value):
+    growth = value.get('db_growth')
+    if not growth:
+        return ''
+    warning = ' [급증 경고]' if growth['warning'] else ''
+    return 'DB 증감' + warning + ' · ' + ' · '.join(
+        label + ' ' + human_bytes(growth[key])
+        for label, key in [('오늘', 'today'), ('7일', 'days_7'), ('30일', 'days_30')])
+
+
+def current_media(db):
+    try:
+        manifest = read_json(db / 'index.json', {'chunks': []})
+        return {entry['path'] for entry in manifest['chunks']}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 class StorageUsage:
@@ -136,6 +172,8 @@ class StorageUsage:
         with self.lock:
             if self.value.get('roots') == roots:
                 self.value.update(volumes=volumes, errors=disk_errors)
+        active_paths = current_media(self.db)
+        media_sizes = {'current': 0, 'unreferenced': 0, 'other': 0}
         exclusions = [Path(root['path']).resolve() for root in roots if root['kind'] in {'db', 'managed'}]
         discovered = []
         devices = {volume['device_id'] for volume in volumes}
@@ -183,6 +221,12 @@ class StorageUsage:
                                         if identity in seen: continue
                                         seen.add(identity)
                                         logical += info.st_size
+                                        if kind == 'db' and active_paths is not None:
+                                            relative = path.relative_to(self.db).as_posix()
+                                            bucket = 'other'
+                                            if relative.startswith('media/') and path.suffix.lower() == '.json':
+                                                bucket = 'current' if relative in active_paths else 'unreferenced'
+                                            media_sizes[bucket] += info.st_size
                                         blocks = getattr(info, 'st_blocks', None)
                                         allocated += blocks * 512 if blocks is not None else info.st_size
                                         category['allocation_estimated'] |= blocks is None
@@ -204,14 +248,28 @@ class StorageUsage:
                  'checked_at': datetime.now(timezone.utc).isoformat()}
         if self.stop.is_set(): return
         if roots != self.layout(): return self.current()
+        if active_paths is not None and active_paths == current_media(self.db):
+            value['db_breakdown'] = media_sizes
+        cache = self.db / 'storage-usage' / 'cache.json'
         with self.lock:
-            self.value = value; self.checked = time.monotonic()
+            history = self.value.get('db_daily_bytes', {})
+        update_growth(value, history)
         if self.persist:
             try:
                 from source_health import audit_lock
-                with audit_lock(self.db): atomic_json(self.db / 'storage-usage' / 'cache.json', value)
+                with audit_lock(self.db):
+                    try:
+                        saved = read_json(cache, {})
+                    except ValueError:
+                        saved = {}
+                    if isinstance(saved, dict) and isinstance(saved.get('db_daily_bytes'), dict):
+                        update_growth(value, {**history, **saved['db_daily_bytes']})
+                    atomic_json(cache, value)
             except (OSError, ValueError):
                 pass  # Capacity remains available even if a backup owns the cache lock.
+        with self.lock:
+            self.value = value
+            self.checked = time.monotonic()
         if self.announce is not None:
             try:
                 print('폴더 용량 집계 완료: ' + ' · '.join('{} {}'.format(LABELS[kind], human_bytes(category['logical_bytes']))
@@ -228,6 +286,12 @@ class StorageUsage:
             category = cached.get('categories', {}).get(kind, {})
             print(f"  {label}: 파일 {human_bytes(category.get('logical_bytes'))} · 할당 {human_bytes(category.get('allocated_bytes'))}"
                   + (' · 일부만 집계' if category.get('state') == 'partial' else ''), file=stream, flush=True)
+        detail = cached.get('db_breakdown')
+        if detail:
+            print('  DB 구성 · 현재 미디어 JSON {} · 미참조 미디어 JSON {} · 기타 {}'.format(
+                human_bytes(detail['current']), human_bytes(detail['unreferenced']), human_bytes(detail['other'])), file=stream)
+        if cached.get('db_growth'):
+            print('  ' + growth_line(cached), file=stream)
         for volume in volumes:
             print('  {}: 전체 {} · 사용 {} · 사용 가능 {} · 사용률 {}%'.format(' / '.join(volume['labels']),
                 human_bytes(volume['total_bytes']), human_bytes(volume['used_bytes']), human_bytes(volume['free_bytes']),

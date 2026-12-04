@@ -15,6 +15,15 @@ from storage_usage import StorageUsage, human_bytes
 
 
 class StorageUsageTests(unittest.TestCase):
+    def test_daily_growth_uses_complete_kst_baselines(self):
+        from storage_usage import update_growth
+        size = 200 * 1024 ** 2
+        value = {'checked_at': '2026-12-03T16:00:00+00:00',
+                 'categories': {'db': {'state': 'ready', 'logical_bytes': size}}}
+        update_growth(value, {'2026-12-04': 1, '2026-11-27': size + 123})
+        self.assertEqual(value['db_growth'], {'today': size - 1, 'days_7': -123,
+                                             'days_30': None, 'warning': True})
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()

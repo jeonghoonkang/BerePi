@@ -72,6 +72,10 @@ class LibrarySummaryTests(unittest.TestCase):
         with patch('library_summary.read_json', wraps=__import__('library_summary').read_json) as reading:
             self.assertTrue(self.summary.snapshot()['cached'])
             self.assertEqual(reading.call_count, 1)  # index only, no media chunks
+        with patch('scan_engine.now', return_value='2030-01-01T00:00:00+00:00'):
+            self.library.scan('photos')
+        self.assertTrue(self.summary.snapshot()['cached'])
+        Image.new('RGB', (16, 16), 'blue').save(self.source / '0.jpg')
         self.library.scan('photos')
         new = self.summary.snapshot()
         self.assertFalse(new['cached'])

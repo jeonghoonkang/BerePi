@@ -12,6 +12,24 @@ class MergeChunkTests(unittest.TestCase):
     tearDown = test_metadata_store.MetadataStoreTests.tearDown
     manifest = test_metadata_store.MetadataStoreTests.manifest
 
+    def test_catalog_reuses_unchanged_pages_and_duplicate_report(self):
+        items = self.library.items()
+        before = self.manifest()
+        with patch('library.atomic_json', wraps=atomic_json) as writes:
+            self.library.commit(items)
+            writes.assert_not_called()
+        items[50]['classification']['tags'] = ['new']
+        self.library.commit(items)
+        after = self.manifest()
+        self.assertEqual(before['chunks'][1:], after['chunks'][1:])
+        self.assertEqual(before['duplicates'], after['duplicates'])
+        self.assertEqual(self.library.items()[50]['classification']['tags'], ['new'])
+        extra = copy.deepcopy(items[0])
+        extra['media_id'] = 'a000'
+        self.library.commit([extra] + items)
+        self.assertEqual(self.manifest()['chunks'][1:], after['chunks'])
+        self.assertEqual(len(self.library.items()), 206)
+
     def fake_location(self, item):
         item = copy.deepcopy(item)
         path = Path(self.library.config()['managed_root']) / 'new.jpg'

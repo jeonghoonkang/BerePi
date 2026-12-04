@@ -251,6 +251,9 @@ def run_command(args, parser, storage=None):
             storage = StorageUsage(args.db, args.root)
         if args.command == 'storage-usage':
             result = storage.measure() if args.refresh else storage.current()
+            if args.refresh and result.get('db_growth'):
+                from storage_usage import growth_line
+                print(growth_line(result), file=sys.stderr)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == 'backup-check':

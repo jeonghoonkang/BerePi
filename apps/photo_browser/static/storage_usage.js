@@ -6,7 +6,7 @@
     if (value === null || value === undefined) return '미집계';
     let size = Number(value), index = 0;
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-    while (size >= 1024 && index < units.length - 1) { size /= 1024; index++; }
+    while (Math.abs(size) >= 1024 && index < units.length - 1) { size /= 1024; index++; }
     return `${size.toLocaleString('ko-KR', {maximumFractionDigits: 2})} ${units[index]}`;
   };
   function node(tag, text) { const result = document.createElement(tag); if (text !== undefined) result.textContent = text; return result; }
@@ -24,6 +24,15 @@
           `파일 할당량 ${bytes(usage.allocated_bytes)}${usage.allocation_estimated ? ' (논리 크기 추정)' : ''} · 파일 경로 ${(usage.file_count || 0).toLocaleString()}개` +
           (usage.state === 'partial' ? ' · 일부만 집계' : usage.state === 'error' ? ' · 집계 불가' : '') : '폴더 용량 집계 대기';
       }
+      const detail = data.db_breakdown;
+      el('storage-breakdown').textContent = detail
+        ? `DB 구성 · 현재 미디어 JSON ${bytes(detail.current)} · 미참조 미디어 JSON ${bytes(detail.unreferenced)} · 기타 ${bytes(detail.other)}`
+        : 'DB 구성 집계 대기';
+      const growth = data.db_growth;
+      const delta = value => value == null ? '기준 기록 없음' : (value > 0 ? '+' : '') + bytes(value);
+      el('storage-growth').textContent = growth
+        ? `${growth.warning ? '⚠ DB 급증 경고 · ' : ''}DB 증감 · 오늘 ${delta(growth.today)} · 7일 ${delta(growth.days_7)} · 30일 ${delta(growth.days_30)}`
+        : 'DB 증감 집계 대기';
       const managed = (data.volumes || []).filter(volume => volume.roles.includes('managed'));
       el('storage-library-free').textContent = managed.length === 1 ? bytes(managed[0].free_bytes) :
         managed.length ? `${managed.length}개 파일시스템` : '확인 불가';

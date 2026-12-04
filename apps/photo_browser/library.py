@@ -1,6 +1,7 @@
 """JSON backed media library. Originals are never moved or deleted."""
 import base64
 import copy
+from contextvars import ContextVar
 import errno
 import hashlib
 import json
@@ -77,7 +78,19 @@ def read_json(path, default=None):
     return json.loads(path.read_text(encoding='utf-8')) if path.exists() else default
 
 
+json_activity = ContextVar('json_activity', default=None)
+
+
 def atomic_json(path, value):
+    activity = json_activity.get()
+    track = activity is not None and path.is_relative_to(activity.db)
+    if track:
+        try:
+            before = path.stat().st_size
+        except FileNotFoundError:
+            before = 0
+        except OSError:
+            track = False
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.' + uid() + '.tmp')
     try:
@@ -85,7 +98,11 @@ def atomic_json(path, value):
             json.dump(value, handle, ensure_ascii=False, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
+            if track:
+                written = os.fstat(handle.fileno()).st_size
         os.replace(temporary, path)
+        if track:
+            activity.json_delta += written - before
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -671,6 +688,16 @@ class Library:
                 chunks = [c for c in chunks if c['first_date'] <= filters['to']]
         return [item for entry in chunks for item in read_json(self.db / entry['path'])['items']]
 
+    def _write_pages(self, directory, generation, values, start, end, chunks, control):
+        from metadata_store import chunk_entry
+        for offset in range(start, end, 100):
+            if control:
+                control()
+            page = values[offset:min(end, offset + 100)]
+            path = f'{directory}/media_{generation}_{len(chunks) + 1:06d}.json'
+            atomic_json(self.db / path, {'schema_version': 1, 'items': page, 'item_count': len(page)})
+            chunks.append(chunk_entry(path, page))
+
     def commit(self, items, control=None, normalize_metadata=True):
         # Immutable generations + atomic manifest: readers never see half-written chunks.
         generation = uid()
@@ -686,18 +713,41 @@ class Library:
             date = item['capture']['date_key']
             year, month = (date[:4], date[5:7]) if date != 'unknown' else ('unknown', 'unknown')
             groups[f"{component(c['category_id'])}/{component(c['owner_id'])}/{year}/{month}"].append(item)
+        manifest = read_json(self.db / 'index.json', {})
+        previous = defaultdict(list)
+        for entry in manifest.get('chunks', []):
+            directory = entry['path'].rpartition('/')[0]
+            previous[directory].append(entry['path'])
+
+        def order(item):
+            return item['capture']['date_key'], item['media_id']
+
         chunks = []
         for group, values in sorted(groups.items()):
-            if control:
-                control()
-            values.sort(key=lambda x: (x['capture']['date_key'], x['media_id']))
-            for offset in range(0, len(values), 100):
+            values.sort(key=order)
+            directory = f'media/{group}'
+            start = 0
+            ids = {item['media_id'] for item in values}
+            # Keep old page boundaries so an insertion cannot shift every later page.
+            for relative in previous[directory]:
                 if control:
                     control()
-                relative = f'media/{group}/media_{generation}_{offset // 100 + 1:06d}.json'
-                page = values[offset:offset + 100]
-                atomic_json(self.db / relative, {'schema_version': 1, 'items': page, 'item_count': len(page)})
-                chunks.append(chunk_entry(relative, page))
+                old = read_json(self.db / relative, {}).get('items', [])
+                if not old or not any(item['media_id'] in ids for item in old):
+                    continue
+                end = start
+                boundary = order(old[-1])
+                while end < len(values) and order(values[end]) <= boundary:
+                    end += 1
+                # Insertions before a complete old page need only a new prefix.
+                prefix_end = end - len(old)
+                if prefix_end >= start and values[prefix_end:end] == old:
+                    self._write_pages(directory, generation, values, start, prefix_end, chunks, control)
+                    chunks.append(chunk_entry(relative, old))
+                else:
+                    self._write_pages(directory, generation, values, start, end, chunks, control)
+                start = end
+            self._write_pages(directory, generation, values, start, len(values), chunks, control)
         exact, candidates = defaultdict(list), defaultdict(list)
         for item in items:
             if item['lifecycle']['status'] != 'active':
@@ -711,7 +761,12 @@ class Library:
         duplicate_path = f'duplicates/{generation}.json'
         if control:
             control()
-        atomic_json(self.db / duplicate_path, {'schema_version': 1, 'exact': [{'sha256': key, 'members': ids} for key, ids in exact.items() if len(ids) > 1], 'candidates': [{'reason': 'same_capture_time_and_nearby_gps', 'members': ids} for ids in candidates.values() if len(ids) > 1]})
+        duplicate_data = {'schema_version': 1, 'exact': [{'sha256': key, 'members': ids} for key, ids in exact.items() if len(ids) > 1], 'candidates': [{'reason': 'same_capture_time_and_nearby_gps', 'members': ids} for ids in candidates.values() if len(ids) > 1]}
+        prior = manifest.get('duplicates')
+        if prior and read_json(self.db / prior) == duplicate_data:
+            duplicate_path = prior
+        else:
+            atomic_json(self.db / duplicate_path, duplicate_data)
         if control:
             control()
         active_facets = {key: set() for key in FACET_FIELDS}
@@ -721,8 +776,13 @@ class Library:
             for key in active_facets:
                 active_facets[key].update(facet_values(item, key))
         active_facets = {key: sorted(value) for key, value in active_facets.items()}
-        atomic_json(self.db / 'index.json', {'schema_version': 1, 'updated_at': now(), 'chunks': chunks, 'count': len(items), 'duplicates': duplicate_path, 'active_facets': active_facets})
-        atomic_json(self.db / 'duplicates' / 'latest.json', {'generation_file': duplicate_path})
+        updated = {'schema_version': 1, 'chunks': chunks, 'count': len(items),
+                   'duplicates': duplicate_path, 'active_facets': active_facets}
+        if any(manifest.get(key) != value for key, value in updated.items()):
+            atomic_json(self.db / 'index.json', {**updated, 'updated_at': now()})
+        latest = self.db / 'duplicates' / 'latest.json'
+        if read_json(latest) != {'generation_file': duplicate_path}:
+            atomic_json(latest, {'generation_file': duplicate_path})
         # Old generations are retained for crash recovery; maintenance can remove them offline.
 
     def duplicates(self):

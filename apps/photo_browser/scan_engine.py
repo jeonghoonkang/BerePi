@@ -138,13 +138,14 @@ class ScanEngine:
             stat = path.stat()
             if not self.full and old and 'path' in info and old['size_bytes'] == stat.st_size and old.get('mtime_ns') == stat.st_mtime_ns:
                 item = copy.deepcopy(old)
-                item['last_seen_at'] = now()
                 if item['lifecycle']['status'] == 'source_unregistered':
                     item['lifecycle'] = {'status': 'active'}
                 for loc in item['locations']:
                     if loc.get('source_id') == self.source_id and loc['uri'] == uri:
                         loc['status'] = 'available'
-                if self.places.enrich(item['capture']):
+                self.places.enrich(item['capture'])
+                if item != old:
+                    item['last_seen_at'] = now()
                     item['revision'] += 1
                     return item, 'updated'
                 return item, 'unchanged'
@@ -176,6 +177,11 @@ class ScanEngine:
             if changed:
                 for loc in item['locations'][1:]:
                     loc['status'] = 'stale'
+            if old:
+                comparable = dict(item, revision=old['revision'])
+                comparable.pop('last_seen_at', None)
+                if comparable == {key: value for key, value in old.items() if key != 'last_seen_at'}:
+                    return copy.deepcopy(old), 'unchanged'
             return item, 'updated' if old else 'added'
 
     def apply_records(self, items, records):

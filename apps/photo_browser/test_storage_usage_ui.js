@@ -8,7 +8,7 @@ function element() {
     set innerHTML(_) { throw new Error('Unsafe HTML'); }};
 }
 async function main() {
-  const ids = ['storage-refresh', 'storage-library-free', 'storage-library-total', 'storage-volumes',
+  const ids = ['storage-growth', 'storage-breakdown', 'storage-refresh', 'storage-library-free', 'storage-library-total', 'storage-volumes',
     'storage-status', 'storage-errors', 'storage-overview', 'storage-error'];
   for (const kind of ['db', 'sources', 'managed']) ids.push(`storage-${kind}-size`, `storage-${kind}-allocation`);
   const nodes = Object.fromEntries(ids.map(id => [id, element()]));
@@ -29,8 +29,12 @@ async function main() {
   assert.equal(nodes['storage-library-free'].textContent, '512 B');
   assert.equal(nodes['storage-volumes'].children.length, 1);
   data = {...data, state: 'ready', running: false, checked_at: '2026-11-22T00:00:00Z',
+    db_growth: {today: 1024, days_7: -2048, days_30: null, warning: true},
+    db_breakdown: {current: 1024, unreferenced: 512, other: 512},
     categories: Object.fromEntries(['db', 'sources', 'managed'].map(kind => [kind, {state: 'ready', logical_bytes: 2048, allocated_bytes: 4096, file_count: 2}]))};
   interval(); await settle();
+  assert.match(nodes['storage-growth'].textContent, /급증 경고.*[+]1 KiB.*-2 KiB.*기준 기록 없음/);
+  assert.match(nodes['storage-breakdown'].textContent, /미참조 미디어 JSON 512 B/);
   assert.equal(nodes['storage-db-size'].textContent, '2 KiB');
   assert.match(nodes['storage-managed-allocation'].textContent, /4 KiB/);
   assert.match(nodes['storage-status'].textContent, /KST/);
