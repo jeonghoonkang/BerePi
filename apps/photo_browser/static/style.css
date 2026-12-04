@@ -64,3 +64,10 @@ body{overflow-wrap:anywhere}.tools>*{min-width:0}.source-row{min-width:0}input,s
 
 #readme-panel, [data-tab="readme-panel"] { --panel-bg: #202d38; --panel-accent: #a8ccde; }
 #readme-document { display: block; width: 100%; height: 75vh; border: 0; }
+
+#retention-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; border: 1px solid #526779; border-radius: .6rem; min-width: 0; }
+#retention-fields label { display: grid; gap: .3rem; min-width: 0; }
+#retention-fields :is(select, input) { width: 100%; min-width: 0; box-sizing: border-box; }
+#retention-fields button { align-self: end; }
+#retention-status[data-warning=true] { color: #ffd08a; }
+@media (max-width: 650px) { #retention-fields { grid-template-columns: 1fr; } }

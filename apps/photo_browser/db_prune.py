@@ -174,11 +174,12 @@ def strings(path, maximum, hasher=None, on_read=None):
 
 
 @contextmanager
-def offline(db, acknowledged, stop_timeout=120):
+def offline(db, acknowledged, stop_timeout=120, *, automatic=False):
     if not acknowledged:
         raise ValueError('서버 확인·정상 종료를 허용하려면 --server-stopped를 지정하세요.')
     from server_control import ensure_server_stopped
-    ensure_server_stopped(db, stop_timeout)
+    if not automatic:
+        ensure_server_stopped(db, stop_timeout)
     with exclusive_file_lock(db / '.server.lock'), exclusive_file_lock(db / '.write.lock'):
         from source_health import audit_lock
         with audit_lock(db):
@@ -550,7 +551,7 @@ def count_prune_json(db, under='media', plan=None, resume=False, max_files=None,
         if connection: connection.close()
 
 
-def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, max_files=None, under='media', progress=None, stop_timeout=120, memory_budget_mib=None):
+def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, max_files=None, under='media', progress=None, stop_timeout=120, memory_budget_mib=None, *, retention=None):
     db = Path(db).expanduser().resolve()
     if not db.is_dir(): raise ValueError('DB 디렉토리가 없습니다.')
     plan = validate_plan_path(db, plan)
@@ -558,7 +559,7 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
     if under != 'media' and not under.startswith('media/'):
         raise ValueError('--under는 media 또는 그 하위 디렉토리여야 합니다.')
     if progress: progress('waiting-server', 0, str(db))
-    with offline(db, stopped, stop_timeout), working_context(db, maximum, progress, memory_budget_mib) as context:
+    with offline(db, stopped, stop_timeout, automatic=retention is not None), working_context(db, maximum, progress, memory_budget_mib) as context:
         progress = context.progress
         for source in context.config.get('sources', []):
             if source.get('protocol', 'file') == 'file' and plan.is_relative_to(Path(source['root']).expanduser().resolve()):
@@ -637,6 +638,9 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
                         partial = True; break
             except KeyboardInterrupt:
                 partial = True
+            if retention is not None and not partial:
+                from retention import filter_plan
+                filter_plan(db, connection, retention)
             set_meta(connection, 'status', 'partial' if partial else 'ready')
             connection.commit()
             if progress: progress('summary', count, str(plan))
@@ -645,7 +649,7 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
             connection.close()
 
 
-def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None, reverify_all=False):
+def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None, reverify_all=False, *, automatic=False):
     db = Path(db).expanduser().resolve()
     plan = validate_plan_path(db, plan)
     if progress: progress('opening-plan', 0, str(plan))
@@ -655,7 +659,7 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
         if meta['db'] != str(db) or confirm != meta['plan_id']:
             raise ValueError('DB 경로와 --confirm 계획 ID를 정확히 지정하세요.')
         if progress: progress('waiting-server', 0, str(db))
-        with offline(db, stopped, stop_timeout), working_context(db, meta['maximum'], progress, memory_budget_mib) as context:
+        with offline(db, stopped, stop_timeout, automatic=automatic), working_context(db, meta['maximum'], progress, memory_budget_mib) as context:
             progress = context.progress
             if context.fingerprint != meta['fingerprint']:
                 raise ValueError('현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')
@@ -685,6 +689,9 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                         else:
                             info = path.stat()
                             before = signature(info)
+                            if automatic and planned_signature != cache.encoded_signature(info):
+                                connection.execute("UPDATE files SET state='kept_after_change',reason='json_changed_after_plan' WHERE path=?", (relative,))
+                                continue
                             ids = None
                             if not reverify_all and before[1] and planned_signature == cache.encoded_signature(info) and group is not None:
                                 ids = cache.ids_for(group)

@@ -32,6 +32,8 @@ def register_library(app, boundary, db):
     source_folders = SourceFolders(library)
     from access_control import register_access
     register_access(app, library.db)
+    from retention import register_retention
+    register_retention(app, library)
     from server_restart import ServerRestart
     restart = ServerRestart()
     app.extensions['server_restart'] = restart

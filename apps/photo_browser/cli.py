@@ -45,6 +45,10 @@ def main(argv=None):
     parser.add_argument('--db', default=os.environ.get('PHOTO_BROWSER_DB', str(Path(__file__).parent / 'db')), help='서버와 동일한 JSON DB 경로')
     parser.add_argument('--root', default='/', help='서버와 동일한 허용 루트 (기본 /)')
     commands = parser.add_subparsers(dest='command', required=True)
+    retention = commands.add_parser('db-retention', help='DB 보관 정책과 최근 결과 확인')
+    mode = retention.add_mutually_exclusive_group()
+    mode.add_argument('--run', action='store_true', help='저장된 정책을 지금 한 번 실행')
+    mode.add_argument('--watch', action='store_true', help='서버가 꺼진 동안 설정한 주기로 실행')
     commands.add_parser('pair-history', help='소스·DB·관리 폴더 연결 변경 이력 조회 (최근 100건)')
     commands.add_parser('config', help='저장된 설정 조회')
     audit = commands.add_parser('db-audit', help='읽기 전용 DB 분류별 파일 수·JSON 내용 요약·용량 집계')
@@ -163,6 +167,23 @@ def main(argv=None):
 def dispatch(args, parser, info, activity):
     from version_info import version_logging
     with version_logging(info, args.version_log_interval):
+        if args.command == 'db-retention':
+            from retention import Retention
+            from db_locks import LockBusyError
+            store = Retention(args.db)
+            while True:
+                try:
+                    result = store.run(force=args.run) if args.run or args.watch else store.status()
+                except LockBusyError:
+                    result = {'status': 'busy'}
+                except (OSError, ValueError) as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
+                if not args.watch or result.get('status') not in ('off', 'busy', 'waiting'):
+                    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+                if not args.watch:
+                    return 1 if result.get('status') in ('failed', 'busy', 'partial_apply') else 0
+                time.sleep(60)
         if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-status'}:
             import sqlite3
             from db_prune import plan_prune, apply_prune, prune_status, count_prune_json

@@ -277,6 +277,12 @@ def serve(args, parser, nominatim_shutdown_signals, launch):
         parser.error(str(exc))
     library = app.extensions['photo_library']
     config = library.config()
+    try:
+        maintenance = app.extensions['retention'].run()
+        if maintenance['status'] not in ('off', 'waiting'):
+            print('DB 보관 정책 실행 결과', maintenance, flush=True)
+    except (OSError, ValueError) as exc:
+        print('DB 자동 정리 보류', exc, flush=True)
     app.extensions['storage_usage'].startup(background=True)
     print('\n사진 브라우저 경로 설정', flush=True)
     print(f'허용된 루트 디렉토리: {library.boundary}', flush=True)

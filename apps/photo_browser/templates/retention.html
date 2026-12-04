@@ -1,0 +1,23 @@
+<dt>DB 보관 정책</dt>
+<dd>
+  <form id="retention-form">
+    <fieldset id="retention-fields" disabled>
+      <legend>과거 미디어 JSON 자동 정리</legend>
+      <label>실행 모드
+        <select name="mode">
+          <option value="off">꺼짐</option>
+          <option value="preview">검사만</option>
+          <option value="auto">검증 후 자동 삭제</option>
+        </select>
+      </label>
+      <label>보관 기간(일) <input name="days" type="number" min="1" max="36500" required></label>
+      <label>폴더별 최소 보관 세대 <input name="generations" type="number" min="1" max="10000" required></label>
+      <label>실행 간격(시간) <input name="interval_hours" type="number" min="1" max="8760" required></label>
+      <label>DB 디스크 경고(%) <input name="warning_percent" type="number" min="1" max="100" required></label>
+      <button type="submit">보관 정책 저장</button>
+    </fieldset>
+  </form>
+  <small>서버 시작 전 또는 오프라인 예약 실행 시 적용합니다. 현재 DB와 복구 기록이 참조하는 JSON은 항상 보호합니다. 자동 삭제한 JSON은 복구할 수 없습니다.</small>
+  <p id="retention-status" role="status">보관 정책 조회 중…</p>
+  <p id="retention-result"></p>
+</dd>
