@@ -16,6 +16,16 @@ FORMAT = 'photo-browser-db-prune-progress-v1'
 KST = timezone(timedelta(hours=9), 'KST')
 
 
+def plan_lines(state):
+    if 'current_json_files' not in state:
+        return []
+    label = '최초(재집계)' if state['initial_count_reconstructed'] else '최초'
+    return [
+        f"{label} {state['initial_json_files']:,} · 현재 전체 {state['current_json_files']:,} · 이전 완료 {state['previous_json_files']:,}",
+        f"누적 완료 {state['cumulative_json_files']:,} ({state['overall_percent']:.2f}%) · 남은 {state['remaining_json_files']:,}개",
+    ]
+
+
 class PruneProgress:
     def __init__(self, db, plan, operation, interval=5, log_path=None, files=5, max_bytes=1024 * 1024, terminal=None):
         self.db = Path(db).expanduser().resolve()
@@ -93,7 +103,13 @@ class PruneProgress:
             if self.failure:
                 raise OSError(f'필수 진행 로그 저장 실패: {self.failure}')
             self.state.update(phase=phase, phase_count=count, path=str(path)[-4096:])
-            if phase in {'plan-total', 'delete-total', 'count-total'}:
+            if phase in {'plan-initial', 'plan-reconstructed'}:
+                self.state.update(initial_json_files=count, initial_count_reconstructed=phase == 'plan-reconstructed')
+            elif phase == 'plan-previous':
+                self.state['previous_json_files'] = count
+            elif phase == 'plan-scope':
+                self.state['current_json_files'] = count
+            elif phase in {'plan-total', 'delete-total', 'count-total'}:
                 self.state.update(total=count, processed=0)
                 self.samples.clear()
                 self.samples.append((0, time.monotonic()))
@@ -115,6 +131,11 @@ class PruneProgress:
                       progress_percent=None, estimated_remaining_seconds=None, estimated_finish_at=None,
                       estimated_total_seconds=None, estimate_status='unknown_total')
         total, processed = result['total'], result['processed']
+        if 'current_json_files' in result:
+            scope = result['current_json_files']
+            completed = result['previous_json_files'] + processed
+            result.update(cumulative_json_files=completed, remaining_json_files=max(0, scope - completed),
+                          overall_percent=round(min(100, completed * 100 / scope), 2) if scope else 100)
         if total is not None:
             result['progress_percent'] = round(min(100, processed * 100 / total), 2) if total else 100
             result['estimate_status'] = 'collecting_samples'
@@ -174,8 +195,9 @@ class PruneProgress:
         eta = result['estimated_finish_at'] or f"계산 대기({result['estimate_status']})"
         from prune_memory import memory_line
         memory = ' · ' + memory_line(result['memory']) if 'memory' in result else ''
+        overall = ''.join(' · ' + line for line in plan_lines(result))
         print(f"{result['processed']:,} · [{result['current_time']}] {result['status']} · 시작 {result['started_at']} · {result['phase']}: {result['phase_count']:,}"
-              f" · 처리 {result['processed']:,}/{result['total'] if result['total'] is not None else '?'} ({pct})"
+              f" · 처리 {result['processed']:,}/{result['total'] if result['total'] is not None else '?'} ({pct}){overall}"
               f" · 경과 {result['elapsed_minutes']:.2f}분 · 종료 예상 {eta} · {result['path']}{memory}", file=sys.stderr, flush=True)
 
     def _heartbeat(self):

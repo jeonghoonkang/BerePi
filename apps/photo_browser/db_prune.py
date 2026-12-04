@@ -584,14 +584,28 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
                 connection.commit()
             count, partial = 0, False
             try:
+                previous = 0
                 total = 0
                 for path in walk(folder, on_path=(lambda path: progress('counting', total, str(path))) if progress else None):
                     if path.suffix.lower() != '.json': continue
                     relative = path.relative_to(db).as_posix()
-                    if resume and connection.execute('SELECT 1 FROM files WHERE path=?', (relative,)).fetchone(): continue
                     total += 1
-                    if max_files and total >= max_files: break
-                if progress: progress('plan-total', total, str(folder))
+                    if resume and connection.execute('SELECT 1 FROM files WHERE path=?', (relative,)).fetchone():
+                        previous += 1
+                if not resume or 'initial_json_files' not in meta:
+                    set_meta(connection, 'initial_json_files', total)
+                    set_meta(connection, 'initial_count_reconstructed', resume)
+                set_meta(connection, 'current_json_files', total)
+                set_meta(connection, 'previous_json_files', previous)
+                connection.commit()
+                baseline = metadata(connection)
+                if progress:
+                    phase = 'plan-reconstructed' if baseline['initial_count_reconstructed'] else 'plan-initial'
+                    progress(phase, baseline['initial_json_files'], str(folder))
+                    progress('plan-previous', previous, str(folder))
+                    progress('plan-scope', total, str(folder))
+                    remaining = total - previous
+                    progress('plan-total', min(remaining, max_files) if max_files else remaining, str(folder))
                 for path in walk(folder, on_path=(lambda path: progress('plan-walk', count, str(path))) if progress else None):
                     if path.suffix.lower() != '.json': continue
                     relative = path.relative_to(db).as_posix()

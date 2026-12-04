@@ -162,7 +162,22 @@ class DBPruneTests(unittest.TestCase):
         self.write('second.json', self.item)
         report = self.prepare(max_files=1)
         self.assertEqual(report['status'], 'partial')
-        report = self.prepare(resume=True)
+        self.assertEqual(report['initial_json_files'], 2)
+        from prune_progress import PruneProgress
+        monitor = PruneProgress(self.db, self.plan, 'db-prune-plan')
+        self.write('third.json', self.item)
+        self.prepare(resume=True, max_files=1, progress=monitor)
+        state = monitor.snapshot()
+        self.assertEqual(state['initial_json_files'], 2)
+        self.assertEqual(state['current_json_files'], 3)
+        self.assertEqual(state['previous_json_files'], 1)
+        self.assertEqual(state['cumulative_json_files'], 2)
+        self.assertEqual(state['remaining_json_files'], 1)
+        self.assertEqual(state['overall_percent'], 66.67)
+
+    def test_interrupted_apply_resume(self):
+        self.write('second.json', self.item)
+        report = self.prepare()
         self.assertEqual(report['counts']['pending']['files'], 2)
         def interrupt(phase, count, path):
             if phase == 'delete': raise KeyboardInterrupt

@@ -93,6 +93,12 @@ class PruneTerminal:
         if not self.enabled:
             return False
         with self.lock:
+            from prune_progress import plan_lines
+            overview = plan_lines(state)
+            rows = 10 + len(overview)
+            if rows != self.HEADER_ROWS:
+                self.HEADER_ROWS = rows
+                self.dimensions = None
             size = shutil.get_terminal_size((80, 24))
             if size.lines <= self.HEADER_ROWS + 3 or size.columns < 30:
                 self.stream.write('\0337\033[r\0338')
@@ -126,7 +132,7 @@ class PruneTerminal:
                      ram, cache, f"시작: {state['started_at']}",
                      f"현재: {state['current_time']} · 경과 {state['elapsed_minutes']:.2f}분",
                      f"단계: {state['phase']} · 처리 {state['processed']:,}/{total} ({percent})",
-                     *items, f'종료 예상: {eta}']
+                     *items, *overview, f'이번 실행 종료 예상: {eta}']
             self.stream.write('\0337')
             for row, line in enumerate(lines, 1):
                 self.stream.write(f'\033[{row};1H\033[2K{clipped(line, size.columns - 1)}')
