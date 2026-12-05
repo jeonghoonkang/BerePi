@@ -81,6 +81,8 @@ def main(argv=None):
     apply.add_argument('--reverify-all', action='store_true', help='저장된 검증 캐시를 재사용하지 않고 JSON과 실제 파일 내용을 다시 검증')
     apply.add_argument('--progress-interval', type=refresh_interval, default=5)
     for command in (prune, apply):
+        command.add_argument('--no-telegram-send', action='store_true',
+                             help='기본 telegram-send 종료 알림을 보내지 않음 (종료 요약 출력은 유지)')
         command.add_argument('--notify-telegram', action='store_true',
                              help='종료 결과를 Telegram으로 전송 (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID 필요)')
         command.add_argument('--memory-budget-mib', type=bounded_number(1, 1048576),
@@ -159,6 +161,9 @@ def main(argv=None):
         if not token or not chat_id:
             parser.error('--notify-telegram에는 TELEGRAM_BOT_TOKEN과 TELEGRAM_CHAT_ID가 필요합니다.')
         notify = TelegramNotification(token, chat_id)
+    if args.command in {'db-prune-plan', 'db-prune-apply'}:
+        from prune_completion import PruneCompletion
+        notify = PruneCompletion(telegram_send=not args.no_telegram_send, api_notify=notify)
     with execution(args.db, 'cli', args.command, notify=notify) as activity:
         activity.code = dispatch(args, parser, info, activity)
         return activity.code
@@ -199,21 +204,29 @@ def dispatch(args, parser, info, activity):
                     operation = 'db-prune-count' if count_only else args.command
                     log_anchor = args.plan or str(Path(args.db).expanduser().resolve().parent / 'photo-db-prune-count.sqlite')
                     with PruneTerminal(args.progress_display) as terminal:
-                        with PruneProgress(args.db, log_anchor, operation, args.progress_interval,
+                        monitor = PruneProgress(args.db, log_anchor, operation, args.progress_interval,
                                            args.progress_log, args.progress_log_files, args.progress_log_mib * 1024 * 1024,
-                                           terminal=terminal) as monitor:
-                            if count_only:
-                                result = count_prune_json(args.db, args.under, args.plan, args.resume, args.max_files, monitor)
-                            elif args.command == 'db-prune-plan':
-                                result = plan_prune(args.db, args.plan, args.server_stopped, args.resume,
-                                                    args.max_json_mib * 1024 * 1024, args.max_files, args.under, monitor,
-                                                    stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib)
-                            else:
-                                result = apply_prune(args.db, args.plan, args.confirm, args.server_stopped, args.max_files, monitor,
-                                                     stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib,
-                                                     reverify_all=args.reverify_all)
-                            monitor.finish(result['status'])
+                                           terminal=terminal)
+                        try:
+                            with monitor:
+                                if count_only:
+                                    result = count_prune_json(args.db, args.under, args.plan, args.resume, args.max_files, monitor)
+                                elif args.command == 'db-prune-plan':
+                                    result = plan_prune(args.db, args.plan, args.server_stopped, args.resume,
+                                                        args.max_json_mib * 1024 * 1024, args.max_files, args.under, monitor,
+                                                        stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib)
+                                else:
+                                    result = apply_prune(args.db, args.plan, args.confirm, args.server_stopped, args.max_files, monitor,
+                                                         stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib,
+                                                         reverify_all=args.reverify_all)
+                                monitor.finish(result['status'], result)
+                        finally:
+                            # Keep the last persisted progress record on failures too.
+                            activity.result = {'status': monitor.state['status'], 'progress_log': str(monitor.path)}
+                            if hasattr(monitor, 'final_state'):
+                                activity.result['completion'] = monitor.final_state
                         result['progress_log'] = str(monitor.path)
+                        result['completion'] = monitor.final_state
                         activity.result = result
                         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
                 return 2 if result['status'] in {'partial', 'partial_apply'} else 0

@@ -53,6 +53,22 @@ class PruneProgressTests(unittest.TestCase):
                 self.assertEqual(state['memory']['rss_bytes'], 50 * 1024 * 1024)
                 self.assertIn('cache_budget_bytes', state['memory'])
 
+    def test_final_log_contains_result_counts_and_reasons_without_sample_lists(self):
+        result = {'counts': {'kept': {'files': 10, 'bytes': 1000}},
+                  'reasons': {'historical_metadata_not_covered': 10},
+                  'kept_samples': [{'path': 'not-in-final-record'}]}
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.monitor(interval=3600, files=1) as monitor:
+                monitor('plan-total', 10, 'media')
+                monitor('plan', 10, 'media/last.json')
+                monitor.finish('ready', result)
+        latest = self.latest(monitor.path)
+        self.assertEqual(latest['result_summary']['counts']['kept']['files'], 10)
+        self.assertEqual(latest['result_summary']['reasons']['historical_metadata_not_covered'], 10)
+        self.assertNotIn('kept_samples', latest['result_summary'])
+        self.assertEqual(monitor.final_state, latest)
+        self.assertIn('finished_at', latest)
+
     def test_rotation_stays_within_five_files_and_single_mode_removes_backups(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.monitor(interval=3600, max_bytes=4096) as monitor:

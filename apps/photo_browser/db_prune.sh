@@ -18,6 +18,7 @@ LOG_FILES=5
 LOG_MIB=1
 LOG_PATH=''
 PROGRESS_DISPLAY=auto
+TELEGRAM_SEND=1
 MEMORY_BUDGET=''
 VERIFY_ARGS=()
 
@@ -42,6 +43,7 @@ usage() {
   --progress-log PATH      로그 경로 (기본: 계획 폴더/photo-db-prune-DB식별자.progress.log)
   --progress-log-files N   1: 현재 상태만 유지, 5: 순환 로그 최대 5개 (기본: 5)
   --progress-log-mib N     순환 로그 하나의 최대 MiB (기본: 1)
+  --no-telegram-send  telegram-send 종료 알림 비활성화
   --reverify-all      삭제 시 저장된 검증 결과 대신 파일 내용을 다시 검증
   -h, --help          도움말
 환경변수: DB, PHOTO_BROWSER_DB, PLAN, PYTHON (Python 실행 파일 경로 하나)
@@ -69,6 +71,7 @@ while [[ $# -gt 0 ]]; do
                 --progress-log-mib) LOG_MIB=$2 ;;
             esac
             shift 2 ;;
+        --no-telegram-send) TELEGRAM_SEND=0; shift ;;
         --all) LIMIT=all; shift ;;
         --resume) RESUME=1; shift ;;
         --server-stopped) STOPPED=1; shift ;;
@@ -89,6 +92,7 @@ fi
 command -v "$PYTHON" >/dev/null || fail 'Python을 찾지 못했습니다. PYTHON 환경변수를 지정하세요.'
 LIMIT_ARGS=()
 PROGRESS_ARGS=(--progress-interval "$PROGRESS_INTERVAL" --progress-display "$PROGRESS_DISPLAY" --progress-log-files "$LOG_FILES" --progress-log-mib "$LOG_MIB")
+(( TELEGRAM_SEND )) || PROGRESS_ARGS+=(--no-telegram-send)
 [[ -z "$MEMORY_BUDGET" ]] || PROGRESS_ARGS+=(--memory-budget-mib "$MEMORY_BUDGET")
 [[ -z "$LOG_PATH" ]] || PROGRESS_ARGS+=(--progress-log "$LOG_PATH")
 [[ "$LIMIT" == all ]] || LIMIT_ARGS=(--max-files "$LIMIT")

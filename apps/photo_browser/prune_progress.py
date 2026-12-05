@@ -190,7 +190,7 @@ class PruneProgress:
             with os.fdopen(os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), 'ab') as stream:
                 stream.write(payload); stream.flush()
         if self.terminal is not None and self.terminal.render(result):
-            return
+            return result
         pct = ('미확정' if result['progress_percent'] is None else f"{result['progress_percent']:.2f}%")
         eta = result['estimated_finish_at'] or f"계산 대기({result['estimate_status']})"
         from prune_memory import memory_line
@@ -199,6 +199,7 @@ class PruneProgress:
         print(f"{result['processed']:,} · [{result['current_time']}] {result['status']} · 시작 {result['started_at']} · {result['phase']}: {result['phase_count']:,}"
               f" · 처리 {result['processed']:,}/{result['total'] if result['total'] is not None else '?'} ({pct}){overall}"
               f" · 경과 {result['elapsed_minutes']:.2f}분 · 종료 예상 {eta} · {result['path']}{memory}", file=sys.stderr, flush=True)
+        return result
 
     def _heartbeat(self):
         while not self.stop.wait(self.interval):
@@ -210,9 +211,12 @@ class PruneProgress:
                 print(f'필수 진행 로그 저장 실패: {exc}', file=sys.stderr, flush=True)
                 return
 
-    def finish(self, status):
+    def finish(self, status, result=None):
         with self.lock:
             self.state['status'] = status
+            if result is not None:
+                self.state['result_summary'] = {key: result[key] for key in
+                    ('counts', 'reasons', 'reason_labels', 'total_json_files', 'remaining_json_files') if key in result}
 
     def __exit__(self, kind, value, traceback):
         self.stop.set()
@@ -222,7 +226,8 @@ class PruneProgress:
                 raise OSError('진행 로그 I/O가 지연되어 종료 확인에 실패했습니다.')
             if kind:
                 with self.lock:
-                    self.state.update(status='interrupted' if kind is KeyboardInterrupt else 'failed', error=str(value)[-4096:])
+                    interrupted = kind is KeyboardInterrupt or (kind is SystemExit and value.code in {130, 143})
+                    self.state.update(status='interrupted' if interrupted else 'failed', error=str(value)[-4096:])
             with self.lock:
                 if not kind and self.state['status'] == 'running':
                     self.state['status'] = 'completed'
@@ -230,6 +235,6 @@ class PruneProgress:
                 failure = self.failure
             if failure:
                 raise OSError(f'필수 진행 로그 저장 실패: {failure}')
-            self.write()
+            self.final_state = self.write()
         finally:
             self.file_lock.__exit__(kind, value, traceback)

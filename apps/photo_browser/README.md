@@ -2222,6 +2222,29 @@ apply 결과와 `db-prune-status`의 `last_apply_verification`은 마지막 실�
 SQLite 목록을 생성하고 SHA-256/크기만 서버에 보내 기존 DB의 동일 파일과 로컬 중복을
 확인합니다. 원본 업로드 없이 업로드 후보 보고서를 만들 수 있습니다.
 
+### DB prune 종료 요약과 telegram-send 알림
+
+검사·개수 조회·삭제가 끝나면 stdout의 최종 JSON과 별도로 stderr에 종료 요약을 출력합니다. 상단 고정 화면을 복원한 뒤 **종료 상태, 시작·종료 시각, 소요 시간, 처리 건수, 보존 사유, 실제 진행 로그 경로**를 다시 출력하므로 긴 결과 JSON 뒤에서도 경로를 확인할 수 있습니다. `ready`는 검사 완료·삭제 대기이며 실제 삭제 완료를 뜻하지 않습니다. `historical_metadata_not_covered`는 보존 사유로 표시합니다.
+
+진행 로그의 마지막 JSON 레코드에도 `result_summary.counts`, `result_summary.reasons`, 종료 시각이 저장됩니다. 최종 stdout JSON의 `completion`에도 같은 종료 레코드가 포함됩니다.
+
+```bash
+# 마지막 종료 상태·결과 요약 확인 (출력된 실제 경로를 사용)
+tail -n 1 /var/tmp/photo-db-prune-c230e1966a50.progress.log | python3 -m json.tool
+
+# 기본: 종료 요약을 telegram-send로 전송
+python3 apps/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --plan "$PLAN" --server-stopped --resume
+
+# 전송을 끄고 터미널 요약·로그만 유지
+python3 apps/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --plan "$PLAN" --server-stopped --resume --no-telegram-send
+```
+
+같은 사용자 계정에서 `telegram-send`를 설치하고 `telegram-send --configure`로 수신 대상 설정을 마쳐 두세요. 설치·설정 방법은 [telegram-send 공식 안내](https://github.com/rahiel/telegram-send)를 참고하세요. 기존 실행 명령에도 종료 알림이 기본 적용되며 `db-prune-apply`, `--count-only`에도 적용합니다. Bash 도우미도 각 검사·삭제 명령 종료 시 알림을 보내고 `--no-telegram-send`로 비활성화할 수 있습니다. `db-prune-status` 단순 조회는 전송하지 않습니다.
+
+알림은 완료·부분 완료·오류·Ctrl+C·SIGTERM 종료 시 한 번 시도합니다. SIGKILL·전원 차단은 알릴 수 없습니다. 설정이 없거나 실행 파일을 찾지 못하거나 15초 안에 전송되지 않으면 stderr에 안내하고 실행 로그에 `notification_failed`를 남깁니다. 알림 실패는 원래 검사·삭제 결과와 종료 코드를 바꾸지 않습니다. 메시지는 최대 3,500자로 요약하고 로그 파일 전체는 전송하지 않습니다. 기존 `--notify-telegram`을 명시한 경우에는 아래 Bot API 방식을 사용하며 `telegram-send`로 중복 전송하지 않습니다.
+
 ### 실행 및 명령 로그
 
 `app.py`와 `cli.py`는 DB 디렉토리 옆의 `<DB 이름>.runtime-logs/YYYY-MM-DD.jsonl`에
