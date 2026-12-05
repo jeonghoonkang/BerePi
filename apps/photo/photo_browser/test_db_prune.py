@@ -132,6 +132,69 @@ class DBPruneTests(unittest.TestCase):
         result = self.apply()
         self.assertEqual(result['counts']['recovered_deleted']['files'], 1)
 
+    def test_sigint_sigterm_save_current_batch_and_resume_skips_completed_files(self):
+        for code in (130, 143):
+            self.old = self.write('old.json', self.item)
+            second = self.write('second.json', self.item)
+            self.plan = self.root / f'signal-{code}.sqlite'
+            report = self.prepare()
+            calls = []
+            unlink = Path.unlink
+            def track(path, *args, **kwargs):
+                if path in {self.old, second}: calls.append(path)
+                return unlink(path, *args, **kwargs)
+            def stop(phase, count, path):
+                if phase == 'delete' and count == 1: raise SystemExit(code)
+            with patch.object(Path, 'unlink', track):
+                with self.assertRaises(SystemExit) as interrupted:
+                    self.apply(report, progress=stop)
+                self.assertEqual(interrupted.exception.code, code)
+                stopped = prune_status(self.plan)
+                self.assertEqual(stopped['status'], 'partial_apply')
+                self.assertEqual(stopped['counts']['deleted']['files'], 1)
+                self.assertEqual(stopped['last_apply_run']['processed_files'], 1)
+                self.assertEqual(stopped['last_apply_run']['state'], 'interrupted')
+                from prune_progress import PruneProgress
+                monitor = PruneProgress(self.db, self.plan, 'db-prune-apply')
+                result = self.apply(report, progress=monitor)
+                state = monitor.snapshot()
+            self.assertEqual(state['apply_previous_processed_files'], 1)
+            self.assertEqual(state['apply_previous_run_files'], 1)
+            self.assertEqual(state['apply_previous_inflight_files'], 1)
+            self.assertTrue(state['apply_resuming'])
+            self.assertEqual(state['apply_cumulative_processed_files'], 2)
+            self.assertEqual(result['last_apply_run']['state'], 'completed')
+            self.assertEqual(result['counts']['deleted']['files'], 2)
+            self.assertEqual(calls.count(self.old), 1)
+            self.assertEqual(calls.count(second), 1)
+
+    def test_abrupt_process_exit_recovers_uncertain_batch_without_deleting_twice(self):
+        import subprocess
+        import sys
+        second = self.write('second.json', self.item)
+        report = self.prepare()
+        scratch = self.root / 'crash-scratch'; scratch.mkdir()
+        script = (
+            'import os, sys\nfrom db_prune import apply_prune\n'
+            'def progress(phase, count, path):\n'
+            '    if phase == "delete" and count == 1: os._exit(77)\n'
+            'apply_prune(sys.argv[1], sys.argv[2], sys.argv[3], stopped=True, progress=progress)\n')
+        child = subprocess.run([sys.executable, '-c', script, str(self.db), str(self.plan), report['plan_id']],
+                               cwd=Path(__file__).resolve().parent, capture_output=True, text=True,
+                               env=dict(os.environ, TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch)), timeout=30)
+        self.assertEqual(child.returncode, 77, child.stderr)
+        self.assertEqual(sum(path.exists() for path in (self.old, second)), 1)
+        events = []
+        result = self.apply(report, progress=lambda *args: events.append(args))
+        self.assertIn(('apply-previous-total', 0, str(self.plan)), events)
+        self.assertIn(('apply-previous-inflight', 2, str(self.plan)), events)
+        self.assertIn(('apply-resuming', 1, str(self.plan)), events)
+        self.assertEqual(result['counts']['recovered_deleted']['files'], 1)
+        self.assertEqual(result['counts']['deleted']['files'], 1)
+        self.assertEqual(result['last_apply_run']['cumulative_processed_files'], 2)
+        self.assertFalse(self.old.exists())
+        self.assertFalse(second.exists())
+
     def test_changed_index_or_plan_confirmation_blocks_apply(self):
         report = self.prepare()
         with self.assertRaises(ValueError):

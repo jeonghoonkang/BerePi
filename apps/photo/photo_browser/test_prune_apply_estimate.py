@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from prune_capacity import deletion_summary
-from prune_progress import PruneProgress
+from prune_progress import PruneProgress, apply_lines
 from prune_terminal import PruneTerminal
 
 
@@ -63,6 +63,17 @@ class ApplyEstimateTests(unittest.TestCase):
                 monitor('apply-summary-complete', 1000, 'plan')
                 monitor.finish('completed')
                 self.assertEqual(monitor.snapshot()['estimated_remaining_seconds'], 0)
+
+    def test_cumulative_and_resume_counts_appear_immediately_above_targets(self):
+        state = dict(apply_run_files=10, apply_run_bytes=1024, apply_scope_files=10,
+                     apply_previous_processed_files=20, processed=3, apply_resuming=True,
+                     apply_previous_run_files=5, apply_previous_inflight_files=2)
+        lines = apply_lines(state)
+        self.assertIn('직전 실행 처리 5개', lines[0])
+        self.assertIn('미확정 2개', lines[0])
+        self.assertIn('현재까지 처리 23개', lines[1])
+        self.assertIn('이전 실행까지 20개 + 이번 실행 3개', lines[1])
+        self.assertTrue(lines[2].startswith('이번 삭제 대상 10개'))
 
     def test_pretty_display_includes_capacity_and_whole_run_timing(self):
         from datetime import datetime, timezone

@@ -693,8 +693,10 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
             if progress: progress('delete-counting', 0, str(plan))
             started = time.monotonic()
             row = connection.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN verdict='eligible' AND state IN ('pending','deleting') THEN 1 ELSE 0 END),0),"
-                                     "COALESCE(SUM(CASE WHEN verdict='eligible' AND state IN ('pending','deleting') THEN size ELSE 0 END),0) FROM files").fetchone()
-            totals.update(rows=row[0], files=row[1], bytes=row[2])
+                                     "COALESCE(SUM(CASE WHEN verdict='eligible' AND state IN ('pending','deleting') THEN size ELSE 0 END),0),"
+                                     "COALESCE(SUM(CASE WHEN verdict='eligible' AND state IN ('deleted','recovered_deleted','already_missing','kept_after_change') THEN 1 ELSE 0 END),0),"
+                                     "COALESCE(SUM(CASE WHEN verdict='eligible' AND state='deleting' THEN 1 ELSE 0 END),0) FROM files").fetchone()
+            totals.update(rows=row[0], files=row[1], bytes=row[2], previous=row[3], inflight=row[4])
             run_bytes = row[2]
             if max_files and row[1] > max_files:
                 run_bytes = connection.execute("SELECT COALESCE(SUM(size),0) FROM (SELECT size FROM files WHERE verdict='eligible' "
@@ -707,7 +709,16 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                 source = 'apply-finalize-scan'
             else:
                 source = 'apply-finalize-history'
+            last_run = meta.get('last_apply_run') or {}
+            if not isinstance(last_run, dict): last_run = {}
+            resuming = row[4] > 0 or meta.get('status') in {'applying', 'partial_apply'} or last_run.get('state') in {'running', 'interrupted', 'failed', 'limited', 'finalizing'}
             if progress:
+                progress('apply-previous-total', row[3], str(plan))
+                progress('apply-previous-inflight', row[4], str(plan))
+                previous_base = last_run.get('previous_processed_files')
+                if isinstance(previous_base, int) and 0 <= previous_base <= row[3]:
+                    progress('apply-previous-run', row[3] - previous_base, str(plan))
+                progress('apply-resuming', int(resuming), str(plan))
                 for phase, value in (('apply-scope-total', row[1]), ('apply-scope-bytes', row[2]),
                                      ('apply-run-total', min(row[1], max_files) if max_files else row[1]),
                                      ('apply-run-bytes', run_bytes), (source, round(baseline * 1000))):
@@ -717,8 +728,19 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
             if context.fingerprint != meta['fingerprint']:
                 raise ValueError('현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')
             cache = context.verification_cache = VerificationCache(connection, context.memory, force=reverify_all)
-            set_meta(connection, 'status', 'applying'); connection.commit()
             count, partial = 0, False
+            current_path = ''
+            stop_error = None
+            stop_reason = None
+            run = {'id': uid(), 'previous_processed_files': totals['previous'], 'inflight_at_start': totals['inflight']}
+            def save_run(state):
+                run.update(state=state, processed_files=count,
+                           cumulative_processed_files=totals['previous'] + count,
+                           remaining_files=max(0, totals['files'] - count), last_path=current_path,
+                           stop_reason=stop_reason)
+                set_meta(connection, 'last_apply_run', run)
+            set_meta(connection, 'status', 'applying')
+            save_run('running'); connection.commit()
             try:
                 total = totals['files']
                 if progress: progress('delete-total', min(total, max_files) if max_files else total, str(plan))
@@ -732,8 +754,10 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                     # Durably reserve the batch before any unlink. A crash can be
                     # reconciled from presence + hash without one fsync per file.
                     connection.executemany("UPDATE files SET state='deleting' WHERE path=?", [(row[0],) for row in batch])
+                    save_run('running')
                     connection.commit()
                     for relative, expected, state, planned_signature, group in batch:
+                        current_path = relative
                         if progress: progress('delete-check', count, relative)
                         try:
                             path = context.audit.safe_file(relative)
@@ -766,13 +790,26 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                         count += 1
                         if progress: progress('delete', count, relative)
                     set_meta(connection, 'last_apply_verification', dict(cache.stats))
+                    save_run('running')
                     connection.commit()
                     if max_files and count >= max_files:
                         partial = True; break
             except KeyboardInterrupt:
                 partial = True
+                stop_reason = 'KeyboardInterrupt'
+            except BaseException as exc:
+                # Runtime SIGINT/SIGTERM handlers raise SystemExit. Persist the
+                # finished rows in the current batch, then preserve the exit code.
+                partial = True
+                stop_error = exc
+                stop_reason = ('signal_' + str(exc.code)) if isinstance(exc, SystemExit) else type(exc).__name__
             set_meta(connection, 'last_apply_verification', dict(cache.stats))
-            set_meta(connection, 'status', 'partial_apply' if partial else 'completed'); connection.commit()
+            set_meta(connection, 'status', 'partial_apply' if partial else 'completed')
+            run_state = ('interrupted' if stop_reason and (stop_reason == 'KeyboardInterrupt' or stop_reason in {'signal_130', 'signal_143'})
+                         else 'failed' if stop_reason else 'limited' if partial else 'finalizing')
+            save_run(run_state); connection.commit()
+            if stop_error is not None:
+                raise stop_error
             started = time.monotonic()
             if progress: progress('apply-summary-start', 0, str(plan))
             def summary_progress(phase, number, path):
@@ -781,7 +818,9 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                 elif phase == 'status-complete': progress('apply-summary-complete', number, str(plan))
             result = summary(connection, plan, summary_progress if progress else None)
             duration = time.monotonic() - started
-            set_meta(connection, 'last_apply_summary_seconds', duration); connection.commit()
+            set_meta(connection, 'last_apply_summary_seconds', duration)
+            save_run(run_state if partial else 'completed'); connection.commit()
+            result['last_apply_run'] = dict(run)
             result['last_apply_summary_seconds'] = duration
             return result
     finally:

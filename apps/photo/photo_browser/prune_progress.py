@@ -29,7 +29,16 @@ def plan_lines(state):
 def apply_lines(state):
     if 'apply_run_files' not in state: return []
     from db_audit import human_bytes
-    lines = [f"이번 삭제 대상 {state['apply_run_files']:,}개 · 예상 용량 {human_bytes(state.get('apply_run_bytes', 0))}"]
+    previous = state.get('apply_previous_processed_files', 0)
+    current = state.get('processed', 0)
+    cumulative = state.get('apply_cumulative_processed_files', previous + current)
+    lines = []
+    if state.get('apply_resuming'):
+        last = state.get('apply_previous_run_files')
+        detail = f'직전 실행 처리 {last:,}개 · ' if last is not None else ''
+        lines.append(f"이전 실행 재개 · {detail}중단 시 미확정 {state.get('apply_previous_inflight_files', 0):,}개 (재확인)")
+    lines.append(f"현재까지 처리 {cumulative:,}개 · 이전 실행까지 {previous:,}개 + 이번 실행 {current:,}개")
+    lines.append(f"이번 삭제 대상 {state['apply_run_files']:,}개 · 예상 용량 {human_bytes(state.get('apply_run_bytes', 0))}")
     if state.get('apply_scope_files') != state['apply_run_files']:
         lines.append(f"전체 삭제 대기 {state['apply_scope_files']:,}개 · 용량 {human_bytes(state.get('apply_scope_bytes', 0))}")
     if state.get('apply_finalizing'):
@@ -127,8 +136,12 @@ class PruneProgress:
                 raise OSError(f'필수 진행 로그 저장 실패: {self.failure}')
             self.state.update(phase=phase, phase_count=count, path=str(path)[-4096:])
             apply_fields = {'apply-scope-total': 'apply_scope_files', 'apply-scope-bytes': 'apply_scope_bytes',
-                            'apply-run-total': 'apply_run_files', 'apply-run-bytes': 'apply_run_bytes'}
+                            'apply-run-total': 'apply_run_files', 'apply-run-bytes': 'apply_run_bytes',
+                            'apply-previous-total': 'apply_previous_processed_files',
+                            'apply-previous-inflight': 'apply_previous_inflight_files',
+                            'apply-previous-run': 'apply_previous_run_files'}
             if phase in apply_fields: self.state[apply_fields[phase]] = count
+            if phase == 'apply-resuming': self.state['apply_resuming'] = bool(count)
             if phase in {'apply-finalize-scan', 'apply-finalize-history'}:
                 self.state.update(apply_finalize_baseline_seconds=count / 1000,
                                   apply_finalize_baseline_source='prior_summary' if phase.endswith('history') else 'sql_scan_x2')
@@ -174,6 +187,9 @@ class PruneProgress:
                       progress_percent=None, estimated_remaining_seconds=None, estimated_finish_at=None,
                       estimated_total_seconds=None, estimate_status='unknown_total')
         total, processed = result['total'], result['processed']
+        if 'apply_previous_processed_files' in result:
+            result['apply_cumulative_processed_files'] = result['apply_previous_processed_files'] + processed
+            result['apply_remaining_scope_files'] = max(0, result.get('apply_scope_files', 0) - processed)
         if 'current_json_files' in result:
             scope = result['current_json_files']
             completed = result['previous_json_files'] + processed

@@ -2011,6 +2011,31 @@ python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-apply \
 
 진행 로그에는 `apply_scope_files`, `apply_scope_bytes`, `apply_run_files`, `apply_run_bytes`, `apply_stage`, `apply_summary_total`, `apply_summary_processed`, `apply_finalize_baseline_source`, `estimated_total_seconds`, `estimated_total_minutes`, `estimated_remaining_seconds`, `estimated_finish_at`을 기록합니다. 기존 로그 순환 개수·용량 제한은 유지합니다. 완료 요약의 용량은 실제 계획 상태를 다시 집계한 결과입니다.
 
+### DB prune apply 중단 후 재개와 누적 처리 수
+
+`db-prune-apply`는 같은 DB·계획·확인 ID로 다시 실행하면 **파일별 상태에 따라 미처리 대상부터 자동 재개**합니다. 삭제 완료·누락 확인·적용 중 보존 판정이 확정된 행은 건너뜁니다. 새 계획을 만들거나 `--resume`을 붙일 필요가 없습니다. 서버 종료 확인과 현재 DB·복구 참조 검증은 재개 시에도 수행합니다.
+
+```bash
+# 중단 후에도 이 apply 명령을 그대로 다시 실행
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-apply \
+  --plan "$PLAN" --confirm "$PLAN_ID" --server-stopped \
+  --progress-display pretty --progress-interval 5
+```
+
+상단의 삭제 대상 줄 바로 위에 누적 처리 수를 표시하며, 재개한 실행에는 이전 상태를 추가로 표시합니다. 예:
+
+```text
+이전 실행 재개 · 직전 실행 처리 2,000개 · 중단 시 미확정 100개 (재확인)
+현재까지 처리 7,030개 · 이전 실행까지 7,000개 + 이번 실행 30개
+이번 삭제 대상 5,000개 · 예상 용량 1.25 GiB
+```
+
+처리 수는 실제 삭제뿐 아니라 삭제 대상의 재검증 후 보존·이미 없음 확정도 포함합니다. 처음 계획을 만들 때부터 보존 판정된 JSON은 apply 처리 수에 포함하지 않습니다. 이전·누적 수는 계획 SQLite의 파일별 확정 상태를 기준으로 계산하고, 직전 처리 실행의 기준점은 `last_apply_run`에 보관합니다. 진행 로그에는 `apply_previous_processed_files`, `apply_previous_run_files`(이전 버전 기록에 기준점이 있으면 제공), `apply_previous_inflight_files`, `apply_cumulative_processed_files`, `apply_remaining_scope_files`, `apply_resuming`을 기록합니다.
+
+매 배치 최대 100개를 삭제 중 상태로 먼저 기록한 뒤 처리하고, 처리 결과와 실행 체크포인트를 함께 커밋합니다. Ctrl+C·SIGTERM·처리 오류에서는 현재 배치의 확정 결과도 저장합니다. Ctrl+C·SIGTERM은 원래 종료 코드 130·143을 유지하며, 다음 실행은 저장된 결과를 사용합니다. 강제 종료·전원 차단에서는 최신 커밋 이후 작업이 확정되지 않을 수 있습니다. 이 경우 삭제 중이던 행을 `미확정`으로 따로 표시하고 실제 JSON의 존재·내용을 재확인하여 복구합니다. 삭제가 이미 끝난 JSON을 다시 삭제하지 않으며 완료 여부를 임의로 추정하지 않습니다.
+
+최종 결과 집계 도중 중단되었다면, 다음 실행에서 파일 처리는 확정된 상태를 유지하고 결과 집계를 다시 완료합니다. 기록된 체크포인트와 파일 상태가 다르면 파일별 확정 상태를 우선합니다.
+
 ### DB prune 대상 JSON 개수만 확인
 
 아래 명령은 **BerePi 저장소 루트**에서 실행합니다. `$DB`는 실제 JSON DB 폴더로 바꾸고, `$PLAN`은 새 계획을 만들 때는 새 파일 경로, 이어서 실행할 때는 기존 계획 경로를 지정하세요. 계획 파일은 DB·소스·관리 디렉토리 밖에 둡니다.
