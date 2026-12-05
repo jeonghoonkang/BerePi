@@ -118,6 +118,7 @@ class PruneTerminal:
                    f" · 가용: {mib(memory.get('available_bytes'))} MiB")
             cache = (f"캐시: {mib(memory.get('cache_used_bytes'))}/{mib(memory.get('cache_budget_bytes'))} MiB"
                      f" · {memory.get('adjustment', '예산 계산 준비 중')}")
+            cache = state.get('cache_line', cache)
             item = (state['processed'], state['path'], state['phase'])
             # Keep the previous displayed item visible until a new one arrives.
             # Heartbeats and phase changes for the same file must not evict it.
@@ -128,7 +129,7 @@ class PruneTerminal:
             items = [''] * (2 - len(self.recent_items)) + [
                 f"{count:,} · {phase} · {path}" for count, path, phase in self.recent_items]
             lines = [f"DB prune · {state['operation']} · {state['status']}",
-                     f"로그 파일: {state['log_file']}",
+                     f"{state.get('path_label', '로그 파일')}: {state['log_file']}",
                      ram, cache, f"시작: {state['started_at']}",
                      f"현재: {state['current_time']} · 경과 {state['elapsed_minutes']:.2f}분",
                      f"단계: {state['phase']} · 처리 {state['processed']:,}/{total} ({percent})",

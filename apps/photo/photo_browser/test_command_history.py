@@ -143,6 +143,81 @@ class CommandHistoryTests(unittest.TestCase):
             self.assertEqual(result[-1]['id'], '21')
             self.assertEqual(path.read_bytes(), original)
 
+    def test_app_records_server_launch_before_serving_without_password_environment(self):
+        from app import main as app_main
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); db = root / 'existing-db'
+            arguments = ['--db', str(db), '--directory', '/source photos', '--port', '7078',
+                         '--root', '/', '--host', '0.0.0.0', '--nominatim-docker']
+            def serve(*args):
+                record = read_commands(db)['items'][0]
+                self.assertEqual(record['kind'], 'server')
+                self.assertEqual(record['command']['argv'][2:], arguments)
+                self.assertEqual(args[0].host, '0.0.0.0')
+                self.assertTrue(args[0].nominatim_docker)
+            out, err = io.StringIO(), io.StringIO()
+            with patch('app.serve', side_effect=serve) as running, patch('app.faulthandler.enable'), \
+                    patch.dict(os.environ, {'PHOTO_BROWSER_PASSWORD': 'test-only-password'}), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertIsNone(app_main(arguments))
+            running.assert_called_once()
+            self.assertIn('실행 명령:', err.getvalue())
+            for path in history_directory(db).glob('*.jsonl'):
+                self.assertNotIn('test-only-password', path.read_text())
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                self.assertEqual([row['event'] for row in rows], ['start', 'end'])
+                self.assertEqual(rows[-1]['command']['argv'][2:], arguments)
+            self.assertNotIn('test-only-password', json.dumps(read_commands(db)))
+            self.assertFalse(db.exists())
+
+    def test_app_history_shares_cli_records_without_starting_server_or_writing(self):
+        from app import main as app_main
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / 'db'
+            for kind, name in [('cli', 'db-prune-plan'), ('server', 'serve')]:
+                remember_command(db, {'id': kind, 'kind': kind, 'name': name,
+                                      'command': {'command_posix': kind + '-test-command'}})
+            path = history_directory(db) / 'command-history.sqlite'
+            before = path.read_bytes()
+            app_out, cli_out = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, {'PHOTO_BROWSER_DB': str(db)}), \
+                    patch('app.serve') as serve, patch('server_restart.ServerRestart') as restart, \
+                    patch('app.faulthandler.enable') as enable, contextlib.redirect_stdout(app_out):
+                self.assertEqual(app_main(['--history', '--nominatim-docker']), 0)
+            serve.assert_not_called(); restart.assert_not_called(); enable.assert_not_called()
+            with contextlib.redirect_stdout(cli_out):
+                self.assertEqual(main(['--db', str(db), '--history']), 0)
+            self.assertEqual(app_out.getvalue(), cli_out.getvalue())
+            self.assertEqual(app_out.getvalue().splitlines(), ['server-test-command', 'cli-test-command'])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(db.exists())
+
+    def test_app_start_failure_is_still_remembered(self):
+        from app import main as app_main
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / 'db'
+            with patch('app.serve', side_effect=ValueError('startup failure')), \
+                    patch('app.faulthandler.enable'), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaisesRegex(ValueError, 'startup failure'):
+                app_main(['--db', str(db)])
+            self.assertEqual(read_commands(db)['items'][0]['kind'], 'server')
+            rows = [json.loads(line) for file in history_directory(db).glob('*.jsonl') for line in file.read_text().splitlines()]
+            self.assertEqual(rows[-1]['reason'], 'error')
+            self.assertEqual(rows[-1]['code'], 1)
+
+    def test_server_and_cli_share_one_hundred_entry_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / 'db'
+            for i in range(105):
+                kind = 'server' if i % 2 else 'cli'
+                remember_command(db, {'id': str(i), 'kind': kind, 'name': kind,
+                                      'command': {'command_posix': str(i)}})
+            rows = read_commands(db)['items']
+            self.assertEqual(len(rows), 100)
+            self.assertEqual(rows[0]['id'], '104')
+            self.assertEqual(rows[-1]['id'], '5')
+            self.assertEqual({row['kind'] for row in rows}, {'cli', 'server'})
+
     @unittest.skipUnless(shutil.which('bash'), 'Bash required')
     def test_bash_wrapper_captures_current_line_and_expanded_arguments_after_cd(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -1,4 +1,4 @@
-"""Record actual CLI argv; shell input is optional metadata, never executable."""
+"""Shared server/CLI command history; recorded text is never executed."""
 from collections import deque
 import json
 import os
@@ -71,10 +71,10 @@ def _read_log_commands(db, limit=HISTORY_LIMIT):
                         continue
                     try: row = json.loads(line)
                     except ValueError: continue
-                    if not isinstance(row, dict) or row.get('event') != 'start' or row.get('kind') != 'cli': continue
+                    if not isinstance(row, dict) or row.get('event') != 'start' or row.get('kind') not in {'cli', 'server'}: continue
                     command = row.get('command')
                     if not isinstance(command, dict) or not command.get('command_posix'): continue
-                    recent.append({key: row.get(key) for key in ('time', 'id', 'name', 'pid')} | {'command': command})
+                    recent.append({key: row.get(key) for key in ('time', 'id', 'kind', 'name', 'pid')} | {'command': command})
             result.extend(reversed(recent))
             if len(result) >= limit: break
     return {'directory': str(directory), 'items': result}
@@ -96,7 +96,7 @@ def remember_command(db, row):
                 if item.get('id') is not None:
                     connection.execute('INSERT OR IGNORE INTO commands(id,value) VALUES (?,?)',
                                        (item['id'], json.dumps(item, ensure_ascii=False)))
-        item = {key: row.get(key) for key in ('time', 'id', 'name', 'pid', 'command')}
+        item = {key: row.get(key) for key in ('time', 'id', 'kind', 'name', 'pid', 'command')}
         connection.execute('INSERT OR IGNORE INTO commands(id,value) VALUES (?,?)',
                            (row['id'], json.dumps(item, ensure_ascii=False)))
         connection.execute('DELETE FROM commands WHERE seq NOT IN '
@@ -122,3 +122,21 @@ def read_commands(db, limit=HISTORY_LIMIT):
     except sqlite3.Error as exc:
         raise ValueError('명령 히스토리를 읽을 수 없습니다: ' + str(exc)) from exc
     return {'directory': str(directory), 'items': items}
+
+
+def print_commands(db, limit=HISTORY_LIMIT, output_format='shell', empty_notice=True):
+    """Shared read-only history display for both executable entry points."""
+    try:
+        history = read_commands(db, limit)
+    except (OSError, ValueError) as exc:
+        print('실행 명령 조회 오류: ' + str(exc), file=sys.stderr)
+        return 1
+    if empty_notice and not history['items']:
+        print('저장된 실행 명령이 없습니다. 명령 기록 기능 적용 후 실행한 내역부터 조회할 수 있습니다.', file=sys.stderr)
+    if output_format == 'shell':
+        for item in history['items']:
+            command = item['command']
+            print(command.get('replay_posix', command['command_posix']))
+    else:
+        print(json.dumps(history, ensure_ascii=False, indent=2))
+    return 0

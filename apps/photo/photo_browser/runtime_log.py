@@ -56,7 +56,7 @@ class Activity:
                 stream.write((json.dumps(row, ensure_ascii=False) + '\n').encode())
         except OSError as exc:
             print(f'실행 로그 기록 오류: {exc}', file=sys.stderr)
-        if event == 'start' and self.fields['kind'] == 'cli' and self.fields.get('command'):
+        if event == 'start' and self.fields['kind'] in {'cli', 'server'} and self.fields.get('command'):
             from command_history import remember_command
             import sqlite3
             try:

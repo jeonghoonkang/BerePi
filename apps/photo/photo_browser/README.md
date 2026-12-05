@@ -1973,6 +1973,19 @@ python3 apps/photo/photo_browser/cli.py --db "$DB" db-retention --watch
 
 DB 폴더 옆의 `<DB 이름>.retention/policy.json`에 설정을 저장하며 `history.json`에 최근 100회의 결과를 남깁니다. 예약 실행은 매번 새 임시 계획을 사용합니다.
 
+### DB prune 상태 조회 진행 화면과 최종 plan_id
+
+큰 계획 파일은 `db-prune-status`로 결과를 집계할 때도 시간이 걸립니다. 일반 터미널에서는 기본으로 상단 고정 화면을 표시하고 별도 heartbeat가 기본 5초마다 단계·경과 시간·RAM을 갱신합니다. 전체 개수를 확인하는 동안에는 `전체 수 확인 중`으로 표시하며, 확인 후에는 1,000개 단위로 실제 처리 건수·진행률·현재 집계 단계의 예상 종료 시간을 표시합니다. 개수 확인 전에는 퍼센트와 ETA를 임의로 계산하지 않습니다.
+
+```bash
+python3 apps/photo/photo_browser/cli.py db-prune-status \
+  --plan /var/tmp/photo-db-prune.sqlite --progress-display pretty --progress-interval 5
+```
+
+상태 조회는 계획을 읽기 전용으로 열고, 파일 수·용량·사유·샘플을 한 번의 제한된 배치 순회에서 집계합니다. 서버 종료·사진 해시 검사·삭제는 하지 않으며 조회용 진행 로그 파일도 만들지 않습니다. 파이프·파일 출력에서는 stdout JSON을 그대로 유지하고 진행 상황은 stderr에 표시합니다.
+
+상태 조회뿐 아니라 검사·삭제도 정상 반환하면 최종 줄에 `plan_id: 실제_ID`를 다시 출력합니다. 이 줄은 터미널 복원과 종료 알림 시도 후 **stderr**로 출력하므로, Bash 도우미와 `json.load` 등 stdout JSON 소비 방식은 유지됩니다. `--count-only`처럼 계획 ID가 없는 결과에는 표시하지 않습니다.
+
 ### DB prune 대상 JSON 개수만 확인
 
 아래 명령은 **BerePi 저장소 루트**에서 실행합니다. `$DB`는 실제 JSON DB 폴더로 바꾸고, `$PLAN`은 새 계획을 만들 때는 새 파일 경로, 이어서 실행할 때는 기존 계획 경로를 지정하세요. 계획 파일은 DB·소스·관리 디렉토리 밖에 둡니다.
@@ -2247,7 +2260,22 @@ python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-plan \
 
 ### 전체 실행 명령 기록과 Bash 히스토리 전달
 
-`source`나 Bash 보조 함수 없이 다음 명령만으로 최근 실행 명령 100개를 최신순으로 조회할 수 있습니다. `apps/photo/photo_browser` 디렉토리에서는 `python3 cli.py --history`로 실행하세요.
+`app.py`의 서버 시작 명령도 `cli.py`와 같은 기록 모듈·SQLite 저장소를 사용합니다. 서버와 CLI를 합쳐 DB별 최근 **100개**를 보관하며, 두 진입점에서 같은 목록을 조회합니다. 별도 기록 기능을 중복 구현하지 않습니다.
+
+```bash
+# 서버 실행: 명령·인수·작업 디렉토리를 시작 시 즉시 기록
+python3 apps/photo/photo_browser/app.py \
+  --db /기존/DB/경로 --directory /var/www/html/webdav/media/tinymooo_photo \
+  --port 7078 --root / --host 0.0.0.0 --nominatim-docker
+
+# 서버·Docker를 시작하지 않고 같은 DB의 실행 기록만 조회
+python3 apps/photo/photo_browser/app.py --db /기존/DB/경로 --history
+python3 apps/photo/photo_browser/cli.py --db /기존/DB/경로 --history
+```
+
+`--db`를 생략하면 두 프로그램 모두 `PHOTO_BROWSER_DB` 또는 새 코드 옆 기본 DB를 기준으로 조회하므로, 기존 DB를 사용 중이면 같은 `--db`를 지정하세요. 로그인에 쓰는 `PHOTO_BROWSER_PASSWORD` 등 환경변수의 값은 자동 기록하지 않습니다. 명령을 다시 실행할 때 비밀번호 환경변수는 별도로 설정해야 합니다. 서버가 시작 도중 실패해도 시작 명령은 남고, `--history` 조회는 새 항목을 만들지 않습니다.
+
+`source`나 Bash 보조 함수 없이 다음 명령만으로 최근 서버·CLI 실행 명령 100개를 최신순으로 조회할 수 있습니다. `apps/photo/photo_browser` 디렉토리에서는 `python3 cli.py --history`로 실행하세요.
 
 ```bash
 # BerePi 저장소 루트에서 기본 DB의 최근 명령 조회
@@ -2259,9 +2287,9 @@ python3 apps/photo/photo_browser/cli.py --db /home/tinyos/devel/BerePi/apps/phot
 
 명령 히스토리는 `<DB 이름>.runtime-logs/command-history.sqlite`에 최근 **100개**만 보관하며, 101번째부터 가장 오래된 명령을 제거합니다. 첫 적용 시 기존 실행 로그의 최근 100개를 가져옵니다. `command-history --limit` 범위는 1~100입니다. 일별 실행 감사 로그(JSONL)는 별도 기록으로 기존 보존 방식을 유지합니다.
 
-출력은 작업 디렉토리 이동과 실제 인수 전체를 포함한 명령입니다. 조회 자체는 기록하거나 실행하지 않습니다. `--history`는 하위 명령과 함께 사용하지 않으며, 아래 `command-history`의 `--limit`·`--format`은 상세 조회가 필요할 때 사용합니다. 이 옵션은 CLI가 저장한 실행 기록을 조회하며 부모 Bash의 메모리 내 히스토리 전체를 읽는 옵션은 아닙니다.
+출력은 작업 디렉토리 이동과 실제 인수 전체를 포함한 명령입니다. 조회 자체는 기록하거나 실행하지 않습니다. `--history`는 하위 명령과 함께 사용하지 않으며, 아래 `command-history`의 `--limit`·`--format`은 상세 조회가 필요할 때 사용합니다. 이 옵션은 앱이 저장한 서버·CLI 실행 기록을 조회하며 부모 Bash의 메모리 내 히스토리 전체를 읽는 옵션은 아닙니다.
 
-`cli.py`는 유효한 명령을 실행할 때 실제 Python 실행 파일·스크립트 경로·전체 인수를 stderr에 출력하고, DB 옆 `<DB 이름>.runtime-logs/YYYY-MM-DD.jsonl`의 시작·종료 기록에 `command` 객체로 저장합니다. DB prune은 진행 로그와 최종 결과의 `completion.command`에도 저장합니다. 기존 명령 그대로 사용할 수 있습니다.
+`app.py`와 `cli.py`는 유효한 명령을 실행할 때 실제 Python 실행 파일·스크립트 경로·전체 인수를 stderr에 출력하고, DB 옆 `<DB 이름>.runtime-logs/YYYY-MM-DD.jsonl`의 시작·종료 기록에 `command` 객체로 저장합니다. DB prune은 진행 로그와 최종 결과의 `completion.command`에도 저장합니다. 기존 명령 그대로 사용할 수 있습니다.
 
 ```bash
 DB=/home/tinyos/devel/BerePi/apps/photo/photo_browser/db
@@ -2313,7 +2341,7 @@ CLI 명령과 웹 변경 요청(POST/PUT/PATCH/DELETE)은 시작·끝의 프로�
 종료 시 구간 평균 CPU 사용률(코어 하나가 100%)과 네트워크 바이트 차이도 기록합니다.
 웹에서 백그라운드 작업을 시작하면 요청 기록은 HTTP 응답 시점까지이며, 스캔·병합 등의 작업은 작업 ID로 실행 전체 구간을 별도로 기록합니다.
 동시 작업의 CPU와 같은 장치의 다른 네트워크 트래픽도 측정값에 포함됩니다.
-웹 요청은 경로 패턴만 기록하며, CLI는 하위 명령 이름과 마스킹된 실제 실행 인수·작업 디렉토리를 함께 기록합니다. 자원 측정에는
+웹 요청은 경로 패턴만 기록하며, 서버·CLI는 실행 이름과 마스킹된 실제 실행 인수·작업 디렉토리를 함께 기록합니다. 자원 측정에는
 `python3 -m pip install -r requirements.txt`로 설치하는 psutil을 사용합니다.
 
 DB 정리 검사(`db-prune-plan`, `--count-only` 포함)와 적용(`db-prune-apply`)의 종료

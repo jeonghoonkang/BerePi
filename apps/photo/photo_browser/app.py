@@ -2,6 +2,7 @@
 import argparse
 import faulthandler
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -216,12 +217,7 @@ def create_app(root=None, start=None, db=None, limit=20000):
 
 
 def main(argv=None):
-    # Capture the launch command and environment before startup services mutate them.
-    from server_restart import ServerRestart
-    launch = ServerRestart()
-    launch.capture(argv)
-    # Preserve all Python thread stacks if the interpreter/native code crashes.
-    faulthandler.enable(all_threads=True)
+    arguments = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
     from version_info import version_info, version_label, version_logging, log_interval, DEFAULT_LOG_INTERVAL
     info = version_info()
@@ -240,6 +236,7 @@ def main(argv=None):
     parser.add_argument('--root', help='접근 가능한 최상위 폴더 (기본 /)')
     parser.add_argument('--directory', action='append', help='처음 표시할 폴더 (기본 홈). 여러 번 지정하면 각 폴더를 통합 소스로 등록하고 파일 수·용량을 출력')
     parser.add_argument('--db', help='JSON DB 디렉토리')
+    parser.add_argument('--history', action='store_true', help='최근 서버·CLI 실행 명령 100개를 조회하고 종료 (서버·Docker 실행 없음)')
     from nominatim_docker import (DEFAULT_IMAGE, DEFAULT_PBF, DEFAULT_VOLUME, positive_int,
                                  nominatim_shutdown_signals)
     parser.add_argument('--nominatim-docker', action='store_true', help='Nominatim을 Docker로 시작하고 종료 관리')
@@ -249,10 +246,21 @@ def main(argv=None):
     parser.add_argument('--nominatim-port', type=positive_int, default=8080, help='로컬 조회 포트 (기본 8080)')
     parser.add_argument('--nominatim-ready-timeout', type=positive_int, default=7200, help='최초 지도 가져오기 포함 대기 시간, 초 (기본 7200)')
     parser.add_argument('--limit', type=positive_limit, default=20000, help='기존 폴더 탐색에서 요청당 스캔할 최대 미디어 수 (기본 20000)')
-    args = parser.parse_args(argv)
-    from runtime_log import execution
+    args = parser.parse_args(arguments)
     db = args.db or os.environ.get('PHOTO_BROWSER_DB', str(Path(__file__).parent / 'db'))
-    with execution(db, 'server', 'serve'):
+    if args.history:
+        from command_history import print_commands
+        return print_commands(db)
+    # Capture restart settings before startup services mutate the environment.
+    from server_restart import ServerRestart
+    launch = ServerRestart()
+    launch.capture(argv)
+    faulthandler.enable(all_threads=True)
+    from command_history import capture_command
+    command = capture_command(arguments, __file__)
+    print('실행 명령: ' + command['command_posix'], file=sys.stderr, flush=True)
+    from runtime_log import execution
+    with execution(db, 'server', 'serve', command=command):
         return serve(args, parser, nominatim_shutdown_signals, launch)
 
 
@@ -313,4 +321,4 @@ def serve(args, parser, nominatim_shutdown_signals, launch):
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

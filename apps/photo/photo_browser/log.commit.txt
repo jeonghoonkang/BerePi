@@ -1,3 +1,15 @@
+2026-12-06  DB 정리 상태 조회 진행 표시 및 최종 계획 ID
+
+    db-prune-status의 집계 중 별도 heartbeat로 단계, 진행률, 경과 시간과 RAM을 표시한다.
+    계획을 읽기 전용으로 열고 1,000개씩 집계해 건수·사유·샘플을 함께 수집한다.
+    상태 조회와 검사·삭제 종료 시 최종 줄에 plan_id를 다시 출력하며 stdout JSON은 유지한다.
+
+2026-12-05  웹 서버 실행 명령 히스토리 통합
+
+    app.py의 시작 명령·실제 인수·작업 경로도 공통 명령 히스토리에 저장한다.
+    app.py --history와 cli.py --history에서 서버·CLI 기록을 최근 100개까지
+    함께 조회한다. 조회 시 서버·Docker는 시작하지 않고 비밀번호 환경변수 값은 기록하지 않는다.
+
 2026-12-05  Photo Browser 하위 디렉토리 경로 복구
 
     Photo Browser 파일을 apps/photo/photo_browser로 이동하고 category와 forks는

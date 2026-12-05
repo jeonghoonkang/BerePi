@@ -444,7 +444,7 @@ class Context:
         return 'verified'
 
 
-def connect_plan(path, create=False):
+def connect_plan(path, create=False, readonly=False):
     path = Path(path).expanduser().absolute()
     if path.is_symlink() or (path.exists() and link(path.lstat())):
         raise ValueError('계획 파일은 링크·정션일 수 없습니다.')
@@ -453,7 +453,7 @@ def connect_plan(path, create=False):
         with path.open('xb'): pass
     elif not path.is_file():
         raise ValueError('계획 파일이 없습니다.')
-    connection = sqlite3.connect(str(path))
+    connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) if readonly else sqlite3.connect(str(path))
     connection.execute('PRAGMA trusted_schema=OFF')
     connection.execute('PRAGMA synchronous=FULL')
     tune_sqlite(connection)
@@ -474,11 +474,37 @@ def metadata(connection):
     return result
 
 
-def summary(connection, path):
+def summary(connection, path, progress=None):
+    if progress: progress('status-metadata', 0, str(path))
     meta = metadata(connection)
-    counts = {state: {'files': count, 'bytes': size or 0} for state, count, size in connection.execute(
-        'SELECT state,COUNT(*),SUM(size) FROM files GROUP BY state')}
-    reasons = dict(connection.execute('SELECT reason,COUNT(*) FROM files GROUP BY reason'))
+    if progress: progress('status-plan-id', 0, meta['plan_id'])
+    samples, kept_samples = None, None
+    if progress is None:
+        counts = {state: {'files': count, 'bytes': size or 0} for state, count, size in connection.execute(
+            'SELECT state,COUNT(*),SUM(size) FROM files GROUP BY state')}
+        reasons = dict(connection.execute('SELECT reason,COUNT(*) FROM files GROUP BY reason'))
+    else:
+        # A bounded single pass gathers counts, reasons and samples together.
+        progress('status-counting', 0, str(path))
+        total = connection.execute('SELECT COUNT(*) FROM files').fetchone()[0]
+        progress('status-total', total, str(path))
+        counts, reasons, samples, kept_samples = {}, {}, [], []
+        processed = 0
+        cursor = connection.execute('SELECT path,size,state,reason,verdict FROM files')
+        while True:
+            batch = cursor.fetchmany(1000)
+            if not batch: break
+            for relative, size, state, reason, verdict in batch:
+                values = counts.setdefault(state, {'files': 0, 'bytes': 0})
+                values['files'] += 1; values['bytes'] += size or 0
+                reasons[reason] = reasons.get(reason, 0) + 1
+                if verdict == 'eligible' and len(samples) < 20:
+                    samples.append({'path': relative, 'size_bytes': size, 'state': state})
+                if state in {'kept', 'kept_after_change'} and len(kept_samples) < 20:
+                    kept_samples.append({'path': relative, 'reason': reason})
+            processed += len(batch)
+            progress('status-records', processed, str(path))
+        progress('status-complete', processed, str(path))
     command = [sys.executable, str(Path(__file__).with_name('cli.py')), '--db', meta['db'], 'db-prune-apply',
                '--plan', str(Path(path).resolve()), '--server-stopped', '--confirm', meta['plan_id']]
     return {**meta, 'plan': str(Path(path).resolve()), 'counts': counts, 'reasons': reasons,
@@ -489,9 +515,9 @@ def summary(connection, path):
                            '중단 후 같은 실행 명령을 반복하면 미처리 후보부터 이어서 확인합니다.'],
             'apply_command_posix': shlex.join(command),
             'apply_command_powershell': '& ' + ' '.join("'" + value.replace("'", "''") + "'" for value in command),
-            'samples': [{'path': row[0], 'size_bytes': row[1], 'state': row[2]} for row in connection.execute(
+            'samples': samples if samples is not None else [{'path': row[0], 'size_bytes': row[1], 'state': row[2]} for row in connection.execute(
                 "SELECT path,size,state FROM files WHERE verdict='eligible' LIMIT 20")],
-            'kept_samples': [{'path': row[0], 'reason': row[1]} for row in connection.execute(
+            'kept_samples': kept_samples if kept_samples is not None else [{'path': row[0], 'reason': row[1]} for row in connection.execute(
                 "SELECT path,reason FROM files WHERE state IN ('kept','kept_after_change') LIMIT 20")],
             'warning': '삭제 대상은 과거 미디어 JSON뿐입니다. 삭제 후 되돌리기는 지원하지 않습니다. 실제 소스·managed 파일과 현재 DB·복구 기록은 삭제하지 않습니다.'}
 
@@ -724,7 +750,10 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
         connection.close()
 
 
-def prune_status(plan):
-    connection = connect_plan(plan)
-    try: return summary(connection, plan)
-    finally: connection.close()
+def prune_status(plan, progress=None):
+    connection = connect_plan(plan, readonly=True)
+    try:
+        connection.execute('BEGIN')  # Count and scan refer to the same read snapshot.
+        return summary(connection, plan, progress)
+    finally:
+        connection.close()

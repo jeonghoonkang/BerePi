@@ -45,13 +45,13 @@ def main(argv=None):
                         help='버전 재출력 간격, 초 (기본 1800, 0이면 시작 시에만 출력)')
     parser.add_argument('--db', default=os.environ.get('PHOTO_BROWSER_DB', str(Path(__file__).parent / 'db')), help='서버와 동일한 JSON DB 경로')
     parser.add_argument('--root', default='/', help='서버와 동일한 허용 루트 (기본 /)')
-    parser.add_argument('--history', action='store_true', help='최근 실제 CLI 실행 명령 100개를 조회하고 종료 (source 불필요)')
+    parser.add_argument('--history', action='store_true', help='최근 서버·CLI 실행 명령 100개를 조회하고 종료 (source 불필요)')
     commands = parser.add_subparsers(dest='command')
     retention = commands.add_parser('db-retention', help='DB 보관 정책과 최근 결과 확인')
     mode = retention.add_mutually_exclusive_group()
     mode.add_argument('--run', action='store_true', help='저장된 정책을 지금 한 번 실행')
     mode.add_argument('--watch', action='store_true', help='서버가 꺼진 동안 설정한 주기로 실행')
-    command_history = commands.add_parser('command-history', help='DB별 최근 실제 CLI 실행 명령 조회 (조회 자체는 기록하지 않음)')
+    command_history = commands.add_parser('command-history', help='DB별 최근 서버·CLI 실행 명령 조회 (조회 자체는 기록하지 않음)')
     command_history.add_argument('--limit', type=bounded_number(1, 100), default=100)
     command_history.add_argument('--format', choices=['json', 'shell'], default='json', help='shell: 실제 인수로 재구성한 POSIX 명령만 출력')
     commands.add_parser('pair-history', help='소스·DB·관리 폴더 연결 변경 이력 조회 (최근 100건)')
@@ -101,6 +101,8 @@ def main(argv=None):
                              help='순환 로그 한 파일 크기 한도 MiB (기본 1)')
     prune_status = commands.add_parser('db-prune-status', help='SQLite 계획의 통과·보존·삭제 수와 사유 조회')
     prune_status.add_argument('--plan', required=True)
+    prune_status.add_argument('--progress-display', choices=['auto', 'pretty', 'plain'], default='auto')
+    prune_status.add_argument('--progress-interval', type=refresh_interval, default=5, help='상태 조회 진행 화면 갱신 간격, 초 (기본 5)')
     storage_parser = commands.add_parser('storage-usage', help='DB·원본·관리 폴더 사용량과 파일시스템별 여유 공간 조회')
     storage_parser.add_argument('--refresh', action='store_true', help='전체 폴더를 실제 집계하고 캐시 갱신 (대용량 경로는 시간이 걸릴 수 있음)')
     originals = commands.add_parser('original-paths', help='사진 DB의 원본 파일 경로와 현재 접근 상태 조회')
@@ -162,19 +164,8 @@ def main(argv=None):
     elif args.command is None:
         parser.error('실행할 하위 명령 또는 --history를 지정하세요.')
     if args.command == 'command-history':
-        from command_history import read_commands
-        try:
-            history = read_commands(args.db, args.limit)
-        except (OSError, ValueError) as exc:
-            print('실행 명령 조회 오류: ' + str(exc), file=sys.stderr)
-            return 1
-        if args.history and not history['items']:
-            print('저장된 실행 명령이 없습니다. 명령 기록 기능 적용 후 실행한 내역부터 조회할 수 있습니다.', file=sys.stderr)
-        if args.format == 'shell':
-            for item in history['items']: print(item['command'].get('replay_posix', item['command']['command_posix']))
-        else:
-            print(json.dumps(history, ensure_ascii=False, indent=2))
-        return 0
+        from command_history import print_commands
+        return print_commands(args.db, args.limit, args.format, empty_notice=args.history)
     if args.command == 'db-prune-plan' and not args.plan and (not args.count_only or args.resume):
         parser.error('계획 생성 또는 --resume에는 --plan이 필요합니다.')
     from runtime_log import execution
@@ -194,7 +185,11 @@ def main(argv=None):
     print('실행 명령: ' + command['command_posix'], file=sys.stderr, flush=True)
     with execution(args.db, 'cli', args.command, notify=notify, command=command) as activity:
         activity.code = dispatch(args, parser, info, activity)
-        return activity.code
+    if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-status'}:
+        plan_id = (activity.result or {}).get('plan_id')
+        if plan_id:
+            print(f'plan_id: {plan_id}', file=sys.stderr, flush=True)
+    return activity.code
 
 
 def dispatch(args, parser, info, activity):
@@ -223,8 +218,13 @@ def dispatch(args, parser, info, activity):
             from prune_memory import MemoryBudgetError
             try:
                 if args.command == 'db-prune-status':
-                    result = prune_status(args.plan)
-                    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+                    from prune_status_progress import PruneStatusProgress
+                    from prune_terminal import PruneTerminal
+                    with PruneTerminal(args.progress_display) as terminal:
+                        with PruneStatusProgress(args.plan, terminal, args.progress_interval) as monitor:
+                            result = prune_status(args.plan, progress=monitor)
+                        activity.result = result
+                        print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
                 else:
                     from prune_progress import PruneProgress
                     from prune_terminal import PruneTerminal
