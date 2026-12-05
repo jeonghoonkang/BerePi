@@ -39,16 +39,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     from version_info import version_info, version_label, version_logging, log_interval, DEFAULT_LOG_INTERVAL
     info = version_info()
+    arguments = list(sys.argv[1:] if argv is None else argv)
     parser.add_argument('--version', action='version', version=version_label(info))
     parser.add_argument('--version-log-interval', type=log_interval, default=DEFAULT_LOG_INTERVAL,
                         help='버전 재출력 간격, 초 (기본 1800, 0이면 시작 시에만 출력)')
     parser.add_argument('--db', default=os.environ.get('PHOTO_BROWSER_DB', str(Path(__file__).parent / 'db')), help='서버와 동일한 JSON DB 경로')
     parser.add_argument('--root', default='/', help='서버와 동일한 허용 루트 (기본 /)')
-    commands = parser.add_subparsers(dest='command', required=True)
+    parser.add_argument('--history', action='store_true', help='최근 실제 CLI 실행 명령 100개를 조회하고 종료 (source 불필요)')
+    commands = parser.add_subparsers(dest='command')
     retention = commands.add_parser('db-retention', help='DB 보관 정책과 최근 결과 확인')
     mode = retention.add_mutually_exclusive_group()
     mode.add_argument('--run', action='store_true', help='저장된 정책을 지금 한 번 실행')
     mode.add_argument('--watch', action='store_true', help='서버가 꺼진 동안 설정한 주기로 실행')
+    command_history = commands.add_parser('command-history', help='DB별 최근 실제 CLI 실행 명령 조회 (조회 자체는 기록하지 않음)')
+    command_history.add_argument('--limit', type=bounded_number(1, 100), default=100)
+    command_history.add_argument('--format', choices=['json', 'shell'], default='json', help='shell: 실제 인수로 재구성한 POSIX 명령만 출력')
     commands.add_parser('pair-history', help='소스·DB·관리 폴더 연결 변경 이력 조회 (최근 100건)')
     commands.add_parser('config', help='저장된 설정 조회')
     audit = commands.add_parser('db-audit', help='읽기 전용 DB 분류별 파일 수·JSON 내용 요약·용량 집계')
@@ -149,7 +154,27 @@ def main(argv=None):
     options.add_argument('--resume', metavar='MERGE_ID', help='중지한 병합 이어하기')
     merge.add_argument('--media-id', action='append', help='대상 미디어 ID (여러 번 지정 가능, 기본 전체)')
     merge.add_argument('--source-id', help='이 소스의 활성 미디어만 병합 (생략 시 전체 소스)')
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
+    if args.history:
+        if args.command is not None:
+            parser.error('--history는 하위 명령 없이 단독 조회에 사용하세요.')
+        args.command, args.limit, args.format = 'command-history', 100, 'shell'
+    elif args.command is None:
+        parser.error('실행할 하위 명령 또는 --history를 지정하세요.')
+    if args.command == 'command-history':
+        from command_history import read_commands
+        try:
+            history = read_commands(args.db, args.limit)
+        except (OSError, ValueError) as exc:
+            print('실행 명령 조회 오류: ' + str(exc), file=sys.stderr)
+            return 1
+        if args.history and not history['items']:
+            print('저장된 실행 명령이 없습니다. 명령 기록 기능 적용 후 실행한 내역부터 조회할 수 있습니다.', file=sys.stderr)
+        if args.format == 'shell':
+            for item in history['items']: print(item['command'].get('replay_posix', item['command']['command_posix']))
+        else:
+            print(json.dumps(history, ensure_ascii=False, indent=2))
+        return 0
     if args.command == 'db-prune-plan' and not args.plan and (not args.count_only or args.resume):
         parser.error('계획 생성 또는 --resume에는 --plan이 필요합니다.')
     from runtime_log import execution
@@ -164,7 +189,10 @@ def main(argv=None):
     if args.command in {'db-prune-plan', 'db-prune-apply'}:
         from prune_completion import PruneCompletion
         notify = PruneCompletion(telegram_send=not args.no_telegram_send, api_notify=notify)
-    with execution(args.db, 'cli', args.command, notify=notify) as activity:
+    from command_history import capture_command
+    command = capture_command(arguments, __file__)
+    print('실행 명령: ' + command['command_posix'], file=sys.stderr, flush=True)
+    with execution(args.db, 'cli', args.command, notify=notify, command=command) as activity:
         activity.code = dispatch(args, parser, info, activity)
         return activity.code
 
@@ -207,6 +235,7 @@ def dispatch(args, parser, info, activity):
                         monitor = PruneProgress(args.db, log_anchor, operation, args.progress_interval,
                                            args.progress_log, args.progress_log_files, args.progress_log_mib * 1024 * 1024,
                                            terminal=terminal)
+                        monitor.state['command'] = activity.fields['command']
                         try:
                             with monitor:
                                 if count_only:

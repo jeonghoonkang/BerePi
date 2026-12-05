@@ -30,18 +30,19 @@ def snapshot():
 
 
 class Activity:
-    def __init__(self, db, kind, name, activity_id=None):
+    def __init__(self, db, kind, name, activity_id=None, command=None):
         db = Path(db).expanduser().resolve()
         self.directory = db.with_name(db.name + '.runtime-logs') if db.name else db / 'runtime-logs'
         self.fields = dict(kind=kind, name=name, id=activity_id or uuid.uuid4().hex, pid=os.getpid())
+        if command is not None: self.fields['command'] = command
         self.started = time.monotonic()
         self.initial = snapshot()
         self.code = 0
         self.result = None
         self.error = None
+        self.db = db
         self.write('start', self.initial)
         from library import json_activity
-        self.db = db
         self.json_delta = 0
         self.token = json_activity.set(self)
 
@@ -55,6 +56,13 @@ class Activity:
                 stream.write((json.dumps(row, ensure_ascii=False) + '\n').encode())
         except OSError as exc:
             print(f'실행 로그 기록 오류: {exc}', file=sys.stderr)
+        if event == 'start' and self.fields['kind'] == 'cli' and self.fields.get('command'):
+            from command_history import remember_command
+            import sqlite3
+            try:
+                remember_command(self.db, row)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f'명령 히스토리 저장 오류: {exc}', file=sys.stderr)
 
     def finish(self, reason):
         from library import json_activity
@@ -78,8 +86,8 @@ class Activity:
 
 
 @contextmanager
-def execution(db, kind, name, *, notify=None):
-    activity = Activity(db, kind, name)
+def execution(db, kind, name, *, notify=None, command=None):
+    activity = Activity(db, kind, name, command=command)
     reason = 'normal'
     previous = {}
 

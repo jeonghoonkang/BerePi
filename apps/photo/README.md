@@ -2245,6 +2245,62 @@ python3 apps/photo_browser/cli.py --db "$DB" db-prune-plan \
 
 알림은 완료·부분 완료·오류·Ctrl+C·SIGTERM 종료 시 한 번 시도합니다. SIGKILL·전원 차단은 알릴 수 없습니다. 설정이 없거나 실행 파일을 찾지 못하거나 15초 안에 전송되지 않으면 stderr에 안내하고 실행 로그에 `notification_failed`를 남깁니다. 알림 실패는 원래 검사·삭제 결과와 종료 코드를 바꾸지 않습니다. 메시지는 최대 3,500자로 요약하고 로그 파일 전체는 전송하지 않습니다. 기존 `--notify-telegram`을 명시한 경우에는 아래 Bot API 방식을 사용하며 `telegram-send`로 중복 전송하지 않습니다.
 
+### 전체 실행 명령 기록과 Bash 히스토리 전달
+
+`source`나 Bash 보조 함수 없이 다음 명령만으로 최근 실행 명령 100개를 최신순으로 조회할 수 있습니다. `apps/photo_browser` 디렉토리에서는 `python3 cli.py --history`로 실행하세요.
+
+```bash
+# BerePi 저장소 루트에서 기본 DB의 최근 명령 조회
+python3 apps/photo_browser/cli.py --history
+
+# 운영 DB를 명시하여 조회
+python3 apps/photo_browser/cli.py --db /home/tinyos/devel/BerePi/apps/photo_browser/db --history
+```
+
+명령 히스토리는 `<DB 이름>.runtime-logs/command-history.sqlite`에 최근 **100개**만 보관하며, 101번째부터 가장 오래된 명령을 제거합니다. 첫 적용 시 기존 실행 로그의 최근 100개를 가져옵니다. `command-history --limit` 범위는 1~100입니다. 일별 실행 감사 로그(JSONL)는 별도 기록으로 기존 보존 방식을 유지합니다.
+
+출력은 작업 디렉토리 이동과 실제 인수 전체를 포함한 명령입니다. 조회 자체는 기록하거나 실행하지 않습니다. `--history`는 하위 명령과 함께 사용하지 않으며, 아래 `command-history`의 `--limit`·`--format`은 상세 조회가 필요할 때 사용합니다. 이 옵션은 CLI가 저장한 실행 기록을 조회하며 부모 Bash의 메모리 내 히스토리 전체를 읽는 옵션은 아닙니다.
+
+`cli.py`는 유효한 명령을 실행할 때 실제 Python 실행 파일·스크립트 경로·전체 인수를 stderr에 출력하고, DB 옆 `<DB 이름>.runtime-logs/YYYY-MM-DD.jsonl`의 시작·종료 기록에 `command` 객체로 저장합니다. DB prune은 진행 로그와 최종 결과의 `completion.command`에도 저장합니다. 기존 명령 그대로 사용할 수 있습니다.
+
+```bash
+DB=/home/tinyos/devel/BerePi/apps/photo_browser/db
+PLAN=/var/tmp/photo-db-prune.sqlite
+python3 apps/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --plan "$PLAN" --server-stopped --resume
+
+# 같은 DB에서 최근 실행 명령 5개 조회 (조회 명령 자체는 새로 기록하지 않음)
+python3 apps/photo_browser/cli.py --db "$DB" command-history --limit 5
+
+# 가장 최근 명령을 작업 디렉토리 복원까지 포함한 Bash 문장으로 출력
+python3 apps/photo_browser/cli.py --db "$DB" command-history --limit 1 --format shell
+```
+
+`command.argv`는 실제 전달된 인수 배열이며 `$DB`, `$PLAN`은 값으로 확장되어 있습니다. `command.command_posix`는 이를 셸 따옴표로 재구성한 명령, `command.cwd`는 원래 작업 디렉토리, `command.replay_posix`는 해당 디렉토리로 이동한 후 실행하는 문장입니다. 조회 결과를 확인한 뒤 직접 실행하세요. `--token`, `--password`, `--api-key` 같은 민감 인수는 마스킹하므로 다시 실행할 때 필요한 값을 넣어야 합니다. 이 기능을 적용한 뒤 새로 시작하는 명령부터 저장되며, 과거 실행 로그에 없던 전체 인수를 복구하지는 못합니다.
+
+**선택 사항: Bash 입력 원문까지 기록하기.** 일반 실행·`--history` 조회에는 아래 설정이 필요하지 않습니다. 입력 원문과 실제 실행 인수는 다릅니다. Python은 부모 Bash의 메모리 내 히스토리를 직접 조회할 수 없습니다. `DB=...; PLAN=...;`와 `$DB` 표현까지 포함한 입력 원문도 원하면, Bash에서 보조 함수를 불러와 실행하세요.
+
+```bash
+source apps/photo_browser/cli_history.bash
+
+# 가상환경을 사용한다면 필요에 따라 Python 경로 지정
+# export PHOTO_BROWSER_PYTHON=/path/to/venv/bin/python3
+
+DB=/home/tinyos/devel/BerePi/apps/photo_browser/db; PLAN=/var/tmp/photo-db-prune.sqlite; photo_browser_cli --db "$DB" db-prune-plan --plan "$PLAN" --server-stopped --resume
+```
+
+함수는 현재 Bash의 `history 1`을 `PHOTO_BROWSER_SHELL_COMMAND` 환경변수로 자식 프로세스에 전달합니다. 원문이 전달되면 `command.shell_command`와 `shell_command_source: "bash_history"`로 구분해 저장합니다. `cli.py`는 전달받은 원문을 한 번 소비하여 다른 자식 실행에 그대로 상속되지 않게 합니다. 보조 함수는 로그인 설정·히스토리 파일·트랩을 변경하지 않습니다.
+
+원문 전달은 **대화형 Bash에서 history가 켜져 있고 `HISTCONTROL`, `HISTIGNORE`가 비어 있을 때** 사용합니다. 필터가 현재 입력을 생략하면 `history 1`이 이전 명령일 수 있기 때문입니다. 기존 히스토리 정책을 바꿔도 되는 환경에서 원문 기록이 필요하다면, 실행 전에 별도 줄로 다음과 같이 설정할 수 있습니다.
+
+```bash
+HISTCONTROL=''
+HISTIGNORE=''
+set -o history
+```
+
+위 조건을 만족하지 않거나 Bash 이외의 셸이면 원문을 생략하고 실제 인수를 계속 기록합니다(`shell_command_source: "not_available"`). Bash 원문은 최대 16,384자이며 민감한 환경변수 대입·옵션 값은 마스킹합니다. 히스토리 문자열은 기록·조회용으로만 사용합니다. Python을 직접 호출한 경우 Bash의 `.bash_history` 파일을 추측해서 읽지 않으며, `command-history --format shell`은 항상 실제 인수에서 재구성한 명령을 출력합니다.
+
 ### 실행 및 명령 로그
 
 `app.py`와 `cli.py`는 DB 디렉토리 옆의 `<DB 이름>.runtime-logs/YYYY-MM-DD.jsonl`에
@@ -2257,7 +2313,7 @@ CLI 명령과 웹 변경 요청(POST/PUT/PATCH/DELETE)은 시작·끝의 프로�
 종료 시 구간 평균 CPU 사용률(코어 하나가 100%)과 네트워크 바이트 차이도 기록합니다.
 웹에서 백그라운드 작업을 시작하면 요청 기록은 HTTP 응답 시점까지이며, 스캔·병합 등의 작업은 작업 ID로 실행 전체 구간을 별도로 기록합니다.
 동시 작업의 CPU와 같은 장치의 다른 네트워크 트래픽도 측정값에 포함됩니다.
-웹 요청은 경로 패턴만, CLI는 하위 명령 이름만 기록합니다. 자원 측정에는
+웹 요청은 경로 패턴만 기록하며, CLI는 하위 명령 이름과 마스킹된 실제 실행 인수·작업 디렉토리를 함께 기록합니다. 자원 측정에는
 `python3 -m pip install -r requirements.txt`로 설치하는 psutil을 사용합니다.
 
 DB 정리 검사(`db-prune-plan`, `--count-only` 포함)와 적용(`db-prune-apply`)의 종료

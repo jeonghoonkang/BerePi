@@ -1,0 +1,1416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo sort</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root {
+  --table: #E9EDF1;
+  --paper: #FFFFFF;
+  --ink: #1F252B;
+  --slate: #66707C;
+  --line: #D3D9E0;
+  --line-strong: #B9C1CB;
+  --action: #2F5BEA;
+  --action-ink: #FFFFFF;
+  --action-soft: #E3EAFD;
+  --trash: #C8423B;
+  --trash-soft: #F8E4E2;
+  --swatch-l: 52%;
+  --swatch-s: 62%;
+  --shadow-lift: 0 10px 28px rgba(31, 37, 43, .18);
+  --radius-card: 10px;
+  --radius-control: 7px;
+  --rail-w: 272px;
+  --font: "Hanken Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --table: #14181C;
+    --paper: #1D2227;
+    --ink: #E6EAEE;
+    --slate: #98A2AE;
+    --line: #2C333A;
+    --line-strong: #3C454E;
+    --action: #7C9BFF;
+    --action-ink: #0F1420;
+    --action-soft: #22304F;
+    --trash: #F0786F;
+    --trash-soft: #3A2221;
+    --swatch-l: 64%;
+    --swatch-s: 58%;
+    --shadow-lift: 0 10px 28px rgba(0, 0, 0, .5);
+    color-scheme: dark;
+  }
+}
+
+* { box-sizing: border-box; }
+html { scroll-padding-top: 88px; }
+body {
+  margin: 0;
+  background: var(--table);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+button, select, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
+svg { display: block; }
+
+/* ---------- Top bar ---------- */
+.top {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; gap: 24px;
+  padding: 14px 28px;
+  background: color-mix(in srgb, var(--table) 88%, transparent);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--line);
+}
+.title-block { min-width: 0; flex: 1; }
+.title-block h1 {
+  margin: 0;
+  font-size: 26px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.meta {
+  display: flex; flex-wrap: wrap; gap: 4px 18px;
+  margin: 4px 0 0; color: var(--slate); font-size: 13.5px;
+}
+.meta strong { color: var(--ink); font-weight: 600; }
+.meta span { min-width: 0; overflow-wrap: anywhere; }
+.meta .path { flex-basis: 100%; }
+.actions { display: flex; gap: 10px; flex-shrink: 0; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 38px; padding: 0 16px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-control);
+  background: var(--paper); font-weight: 600; font-size: 14px;
+}
+.btn:hover { border-color: var(--slate); }
+.btn.primary { background: var(--action); border-color: var(--action); color: var(--action-ink); }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.danger { background: var(--trash); border-color: var(--trash); color: #fff; }
+.btn svg { width: 17px; height: 17px; }
+
+/* ---------- Layout ---------- */
+.layout {
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  gap: 28px;
+  padding: 24px 28px 80px;
+}
+
+/* ---------- Category rail ---------- */
+.rail { position: sticky; top: 92px; align-self: start; max-height: calc(100vh - 110px); overflow-y: auto; }
+.rail-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 10px 10px; }
+.rail-head h2 { margin: 0; font-size: 14px; font-weight: 700; }
+.rail-head span { color: var(--slate); font-size: 13px; }
+.rail ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.rail-item {
+  position: relative;
+  display: grid; grid-template-columns: 10px 1fr auto; align-items: center; gap: 10px;
+  width: 100%; padding: 8px 10px 12px;
+  border: 1px solid transparent; border-radius: var(--radius-control);
+  background: none; text-align: left;
+}
+.rail-item:hover { background: var(--paper); }
+.rail-item .name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-item .count { color: var(--slate); font-size: 13px; font-variant-numeric: tabular-nums; }
+.rail-item .share {
+  position: absolute; left: 30px; right: 10px; bottom: 5px; height: 3px;
+  border-radius: 2px; background: var(--line);
+}
+.rail-item .share i {
+  display: block; height: 100%; border-radius: 2px;
+  background: hsl(var(--hue) var(--swatch-s) var(--swatch-l));
+  transition: width .3s ease;
+}
+.rail-item.is-trash { margin-top: 12px; }
+.rail-item.is-trash::before {
+  content: ""; position: absolute; top: -8px; left: 10px; right: 10px;
+  border-top: 1px solid var(--line);
+}
+.rail-item.drop-hover, .cat.drop-hover .grid {
+  background: var(--action-soft); border-color: var(--action);
+}
+.rail-item.is-trash.drop-hover { background: var(--trash-soft); border-color: var(--trash); }
+.swatch {
+  width: 10px; height: 10px; border-radius: 3px;
+  background: hsl(var(--hue) var(--swatch-s) var(--swatch-l));
+}
+.is-trash .swatch { background: var(--trash); border-radius: 50%; }
+
+/* ---------- Category sections ---------- */
+main { min-width: 0; display: grid; gap: 34px; }
+.cat-head {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 12px; min-height: 36px;
+}
+.collapse {
+  display: grid; place-items: center; width: 28px; height: 28px;
+  border: none; border-radius: 6px; background: none; color: var(--slate);
+}
+.collapse:hover { background: var(--paper); color: var(--ink); }
+.collapse svg { width: 16px; height: 16px; transition: transform .2s ease; }
+.cat.collapsed .collapse svg { transform: rotate(-90deg); }
+.cat-head .swatch { width: 12px; height: 12px; }
+.cat-name {
+  margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.01em;
+  border-radius: 5px; padding: 0 4px;
+}
+.cat-name-input {
+  font-size: 21px; font-weight: 700; letter-spacing: -0.01em;
+  padding: 2px 6px; width: min(360px, 60%);
+  border: 1px solid var(--action); border-radius: 6px; background: var(--paper);
+}
+.cat-count { color: var(--slate); font-size: 15px; font-variant-numeric: tabular-nums; }
+.cat-tools { margin-left: auto; display: flex; gap: 4px; opacity: .55; transition: opacity .15s; }
+.cat-head:hover .cat-tools, .cat-tools:focus-within { opacity: 1; }
+.icon-btn {
+  display: grid; place-items: center; width: 34px; height: 34px;
+  border: 1px solid transparent; border-radius: var(--radius-control);
+  background: none; color: var(--slate);
+}
+.icon-btn:hover:not(:disabled) { background: var(--paper); border-color: var(--line); color: var(--ink); }
+.icon-btn:disabled { opacity: .35; cursor: not-allowed; }
+.icon-btn svg { width: 18px; height: 18px; }
+.icon-btn.trashy:hover:not(:disabled) { color: var(--trash); }
+.cat.collapsed .grid, .cat.collapsed .cat-rule { display: none; }
+.cat-rule {
+  margin: -6px 0 14px 48px; padding: 2px 6px; max-width: 80ch;
+  color: var(--slate); font-size: 14px; border-radius: 5px; cursor: text;
+}
+.cat-rule:hover { background: var(--paper); color: var(--ink); }
+.cat-rule.empty { font-style: italic; }
+.cat-rule-input {
+  display: block; margin: -6px 0 14px 48px; width: min(80ch, calc(100% - 48px));
+  padding: 6px 8px; font-size: 14px; line-height: 1.45; resize: vertical;
+  border: 1px solid var(--action); border-radius: 6px; background: var(--paper);
+}
+.badge-new {
+  padding: 2px 9px; border-radius: 999px;
+  background: var(--action-soft); color: var(--action);
+  font-size: 12px; font-weight: 700;
+}
+.rail-item.is-new .swatch { box-shadow: 0 0 0 2px var(--table), 0 0 0 3.5px var(--action); }
+.field textarea {
+  min-height: 72px; padding: 8px 12px; resize: vertical; line-height: 1.45;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-control);
+  background: var(--table);
+}
+.field-hint { color: var(--slate); font-size: 13px; }
+.cmd {
+  margin: 0; padding: 10px 12px; border-radius: 8px; overflow-x: auto;
+  background: var(--table); border: 1px solid var(--line);
+  font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 14px;
+  min-height: 72px;
+  padding: 2px;
+  border: 1px dashed transparent; border-radius: 12px;
+}
+.empty-note {
+  grid-column: 1 / -1; align-self: center;
+  margin: 0; padding: 18px; color: var(--slate); font-size: 14px;
+  border: 1px dashed var(--line-strong); border-radius: 10px;
+}
+
+/* ---------- Photo cards ---------- */
+.card {
+  position: relative; margin: 0;
+  background: var(--paper);
+  border-radius: var(--radius-card);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.card.dragging { opacity: .35; }
+.card.flash { animation: flash 1s ease; }
+@keyframes flash { from { box-shadow: 0 0 0 3px var(--action); } to { box-shadow: 0 0 0 1px var(--line); } }
+.thumb {
+  display: block; width: 100%; aspect-ratio: 1; padding: 0; border: 0;
+  border-radius: var(--radius-card) var(--radius-card) 0 0;
+  overflow: hidden; background: var(--line); cursor: zoom-in;
+}
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .25s ease; }
+.card:hover .thumb img { transform: scale(1.03); }
+.thumb .broken {
+  display: grid; place-items: center; height: 100%;
+  color: var(--slate); font-size: 13px; padding: 12px; text-align: center;
+}
+.card-trash {
+  position: absolute; top: 8px; right: 8px;
+  display: grid; place-items: center; width: 32px; height: 32px;
+  border: none; border-radius: 8px;
+  background: rgba(20, 24, 28, .62); color: #fff;
+  opacity: 0; transition: opacity .15s, background .15s;
+}
+.card:hover .card-trash, .card-trash:focus-visible { opacity: 1; }
+.card-trash:hover { background: var(--trash); }
+.card-trash.restore:hover { background: var(--action); }
+.card-trash svg { width: 16px; height: 16px; }
+.card-body { padding: 8px 10px 10px; display: grid; gap: 6px; }
+.card-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.fname {
+  flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.info-btn {
+  display: grid; place-items: center; width: 24px; height: 24px; flex-shrink: 0;
+  border: none; border-radius: 6px; background: none; color: var(--slate);
+}
+.info-btn:hover { background: var(--table); color: var(--ink); }
+.info-btn svg { width: 15px; height: 15px; }
+.card-select {
+  width: 100%; height: 30px; padding: 0 8px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: var(--table); font-size: 12.5px;
+}
+.card-select:hover { border-color: var(--line-strong); }
+
+/* ---------- Dialogs ---------- */
+dialog {
+  border: none; padding: 0; border-radius: 14px;
+  background: var(--paper); color: var(--ink);
+  box-shadow: var(--shadow-lift);
+  max-width: min(560px, calc(100vw - 32px));
+}
+dialog::backdrop { background: rgba(10, 13, 16, .55); backdrop-filter: blur(3px); }
+.dlg { padding: 22px 24px 20px; display: grid; gap: 14px; }
+.dlg h3 { margin: 0; font-size: 19px; font-weight: 700; }
+.dlg p { margin: 0; color: var(--slate); }
+.dlg-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
+.field { display: grid; gap: 6px; }
+.field input {
+  height: 40px; padding: 0 12px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-control);
+  background: var(--table);
+}
+.field-error { min-height: 18px; color: var(--trash); font-size: 13px; }
+
+#script-dialog, #save-dialog { max-width: min(920px, calc(100vw - 32px)); width: 100%; }
+.mode-choice { display: flex; flex-wrap: wrap; gap: 8px; }
+#resort-dialog { max-width: min(720px, calc(100vw - 32px)); width: 100%; }
+.badge-resorted {
+  position: absolute; top: 8px; left: 8px;
+  padding: 3px 9px; border-radius: 999px;
+  background: var(--action); color: var(--action-ink);
+  font-size: 11.5px; font-weight: 700;
+}
+.mode-choice label {
+  display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-control);
+  font-size: 14px; font-weight: 600; cursor: pointer;
+}
+.mode-choice label:has(input:checked) { border-color: var(--action); background: var(--action-soft); color: var(--action); }
+.mode-choice input { accent-color: var(--action); margin: 0; }
+#script-text, #save-text {
+  margin: 0; max-height: 52vh; overflow: auto;
+  padding: 14px 16px; border-radius: 10px;
+  background: var(--table); border: 1px solid var(--line);
+  font: 12.5px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  white-space: pre; tab-size: 4;
+}
+.script-note { font-size: 14px; }
+
+#desc-dialog .desc-text { color: var(--ink); max-width: 64ch; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  padding: 3px 10px; border-radius: 999px;
+  background: var(--table); border: 1px solid var(--line);
+  font-size: 12.5px; color: var(--slate);
+}
+
+/* Preview */
+#preview {
+  width: 100vw; height: 100vh; max-width: none; max-height: none;
+  border-radius: 0; background: rgba(10, 12, 15, .96); color: #E8ECF0;
+}
+#preview::backdrop { background: transparent; }
+.pv {
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100%;
+}
+.pv-top, .pv-bottom {
+  display: flex; align-items: center; gap: 14px; padding: 14px 20px;
+}
+.pv-title { flex: 1; min-width: 0; }
+.pv-title strong { display: block; font-size: 16px; }
+.pv-title span { color: #9AA4AF; font-size: 13.5px; }
+.pv-btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px;
+  border: 1px solid #3A424B; border-radius: var(--radius-control);
+  background: #1D2227; color: #E8ECF0; font-weight: 600; font-size: 14px;
+}
+.pv-btn:hover { border-color: #6B7580; }
+.pv-btn.trash:hover { background: #C8423B; border-color: #C8423B; }
+.pv-btn.restore:hover { background: #2F5BEA; border-color: #2F5BEA; }
+.pv-btn svg { width: 17px; height: 17px; }
+.pv-stage { position: relative; display: grid; place-items: center; min-height: 0; padding: 0 76px; overflow: hidden; }
+.pv-stage img { max-width: 100%; max-height: 100%; width: auto; height: auto; min-height: 0; object-fit: contain; border-radius: 6px; }
+.pv-nav {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  display: grid; place-items: center; width: 52px; height: 52px;
+  border: 1px solid #3A424B; border-radius: 50%;
+  background: #1D2227; color: #E8ECF0;
+}
+.pv-nav:hover:not(:disabled) { border-color: #9AA4AF; }
+.pv-nav:disabled { opacity: .3; cursor: default; }
+.pv-nav.prev { left: 14px; } .pv-nav.next { right: 14px; }
+.pv-nav svg { width: 22px; height: 22px; }
+.pv-desc { flex: 1; color: #C4CBD2; font-size: 14px; max-width: 90ch; }
+.pv-pos { color: #9AA4AF; font-size: 13.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+kbd {
+  padding: 1px 6px; border-radius: 4px; border: 1px solid #3A424B;
+  font: 12px var(--font); color: #C4CBD2;
+}
+
+/* Toast and back-to-top */
+#toast {
+  position: fixed; left: 50%; bottom: 26px; z-index: 50;
+  transform: translate(-50%, 20px); opacity: 0; pointer-events: none;
+  padding: 11px 18px; border-radius: 10px;
+  background: var(--ink); color: var(--paper); font-weight: 600; font-size: 14px;
+  box-shadow: var(--shadow-lift);
+  transition: opacity .2s ease, transform .2s ease;
+}
+#toast.show { opacity: 1; transform: translate(-50%, 0); }
+#to-top {
+  position: fixed; right: 24px; bottom: 24px; z-index: 30;
+  display: grid; place-items: center; width: 44px; height: 44px;
+  border: 1px solid var(--line-strong); border-radius: 50%;
+  background: var(--paper); color: var(--ink);
+  opacity: 0; pointer-events: none; transition: opacity .2s;
+}
+#to-top.show { opacity: 1; pointer-events: auto; }
+#to-top svg { width: 20px; height: 20px; }
+
+/* ---------- Narrow screens ---------- */
+@media (max-width: 900px) {
+  .top { flex-wrap: wrap; padding: 12px 16px; gap: 12px; }
+  .title-block h1 { font-size: 21px; }
+  .actions { width: 100%; }
+  .actions .btn { flex: 1; justify-content: center; }
+  .layout { grid-template-columns: 1fr; padding: 14px 16px 80px; gap: 18px; }
+  .rail { position: static; max-height: none; }
+  .rail ul { grid-auto-flow: column; grid-auto-columns: max-content; overflow-x: auto; padding-bottom: 6px; }
+  .rail-item.is-trash { margin-top: 0; }
+  .rail-item.is-trash::before { display: none; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .cat-tools { opacity: 1; }
+  .card-trash { opacity: 1; }
+  .pv-stage { padding: 0 8px; }
+  .pv-nav { top: auto; bottom: 8px; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="title-block">
+    <h1 id="dir-name">Photos</h1>
+    <p class="meta" id="meta"></p>
+  </div>
+  <div class="actions">
+    <button class="btn" id="new-cat-btn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      New category
+    </button>
+    <button class="btn" id="save-cats-btn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/></svg>
+      Save categories
+    </button>
+    <button class="btn primary" id="export-btn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6l2 2h8v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M12 12v5M9.5 14.5 12 17l2.5-2.5"/></svg>
+      Export script
+    </button>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="rail" aria-label="Categories">
+    <div class="rail-head"><h2>Categories</h2><span id="rail-total"></span></div>
+    <ul id="rail-list"></ul>
+  </nav>
+  <main id="sections"></main>
+</div>
+
+<!-- Full-size preview -->
+<dialog id="preview" aria-label="Photo preview">
+  <div class="pv">
+    <div class="pv-top">
+      <div class="pv-title"><strong id="pv-name"></strong><span id="pv-cat"></span></div>
+      <button class="pv-btn trash" id="pv-trash" type="button"></button>
+      <button class="pv-btn" id="pv-close" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        Close
+      </button>
+    </div>
+    <div class="pv-stage">
+      <button class="pv-nav prev" id="pv-prev" type="button" aria-label="Previous photo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
+      <img id="pv-img" alt="">
+      <button class="pv-nav next" id="pv-next" type="button" aria-label="Next photo">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+      </button>
+    </div>
+    <div class="pv-bottom">
+      <p class="pv-desc" id="pv-desc"></p>
+      <span class="pv-pos" id="pv-pos"></span>
+      <span class="pv-pos"><kbd>&larr;</kbd> <kbd>&rarr;</kbd> browse, <kbd>Esc</kbd> close</span>
+    </div>
+  </div>
+</dialog>
+
+<!-- Description -->
+<dialog id="desc-dialog">
+  <div class="dlg">
+    <h3 id="desc-title"></h3>
+    <p class="desc-text" id="desc-text"></p>
+    <div class="chips" id="desc-chips"></div>
+    <div class="dlg-foot"><button class="btn" type="button" data-close>Close</button></div>
+  </div>
+</dialog>
+
+<!-- New category -->
+<dialog id="new-cat-dialog">
+  <form class="dlg" id="new-cat-form" method="dialog">
+    <h3>New category</h3>
+    <label class="field">
+      <span>Name</span>
+      <input id="new-cat-name" maxlength="40" autocomplete="off" placeholder="For example: Birthday 2019">
+    </label>
+    <label class="field">
+      <span>Rule</span>
+      <textarea id="new-cat-rule" maxlength="300" placeholder="Which photos belong here, and which do not. For example: Photos taken at birthday parties. Not everyday family photos."></textarea>
+      <span class="field-hint">The rule tells the model what to put in this category on future runs.</span>
+    </label>
+    <div class="field-error" id="new-cat-error" role="alert"></div>
+    <div class="dlg-foot">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="submit">Create category</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Confirm -->
+<dialog id="confirm-dialog">
+  <div class="dlg">
+    <h3 id="confirm-title"></h3>
+    <p id="confirm-text"></p>
+    <div class="dlg-foot">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="button" id="confirm-ok"></button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Move script -->
+<dialog id="script-dialog">
+  <div class="dlg">
+    <h3>Organize script</h3>
+    <div class="mode-choice" role="radiogroup" aria-label="What the script does">
+      <label><input type="radio" name="script-mode" value="move" checked> Move into folders</label>
+      <label><input type="radio" name="script-mode" value="caption"> Write category into caption</label>
+      <label><input type="radio" name="script-mode" value="both"> Both</label>
+    </div>
+    <p class="script-note" id="script-note"></p>
+    <pre id="script-text"></pre>
+    <div class="dlg-foot">
+      <button class="btn" type="button" data-close>Close</button>
+      <button class="btn" type="button" id="copy-script">Copy script</button>
+      <button class="btn primary" type="button" id="download-script">Download organize_images.sh</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Re-sort a category -->
+<dialog id="resort-dialog">
+  <form class="dlg" id="resort-form" method="dialog">
+    <h3 id="resort-title">Re-sort</h3>
+    <p class="script-note" id="resort-intro"></p>
+    <label class="field">
+      <span>What went wrong</span>
+      <textarea id="resort-note" maxlength="600" placeholder="For example: photos where a face is clearly visible belong in Portraits, even if they are blurry."></textarea>
+      <span class="field-hint">The text model rewrites this into rule changes and shows them to you before anything moves.</span>
+    </label>
+    <div class="mode-choice" role="radiogroup" aria-label="Scope">
+      <label><input type="radio" name="resort-scope" value="rule" checked> Update the saved rules</label>
+      <label><input type="radio" name="resort-scope" value="once"> This re-sort only</label>
+    </div>
+    <div class="field-error" id="resort-error" role="alert"></div>
+    <p class="script-note">After downloading, run:</p>
+    <pre class="cmd" id="resort-cmd"></pre>
+    <div class="dlg-foot">
+      <button class="btn" type="button" data-close>Close</button>
+      <button class="btn primary" type="submit">Download resort.json</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Save categories -->
+<dialog id="save-dialog">
+  <div class="dlg">
+    <h3>Save categories</h3>
+    <p class="script-note" id="save-note"></p>
+    <pre id="save-text"></pre>
+    <p class="script-note">After downloading, replace your saved list with it:</p>
+    <pre class="cmd" id="save-cmd"></pre>
+    <div class="dlg-foot">
+      <button class="btn" type="button" data-close>Close</button>
+      <button class="btn primary" type="button" id="download-cats">Download categories.yaml</button>
+    </div>
+  </div>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<button id="to-top" type="button" aria-label="Back to top">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+</button>
+
+<script>
+const CARD_DATA = {{card_data}};
+const CATEGORIES_DATA = {{categories_data}};
+const META = {{report_meta}};
+
+const TRASH = 'Trash';
+const RESTORED = 'Restored';
+// Holds photos that fit no saved category; not saved unless given a rule
+const UNSORTED = 'Unsorted';
+const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _&'().,-]*$/;
+
+const ICONS = {
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
+  restore: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
+  chevron: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
+  rename: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>',
+  trashAll: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/><path d="M9.5 12.5 12 15l2.5-2.5M12 15v-5"/></svg>',
+  resort: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h7M4 17h5"/><path d="M17 10V20M14 17l3 3 3-3"/></svg>',
+  remove: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+};
+
+// ---------- State ----------
+// cats: name -> { name, hue, section, grid, countEl, nameEl, railItem, railCount, railBar }
+const cats = new Map();
+// cards: filename -> { data, el, select, trashBtn }
+const cards = new Map();
+const cardByEl = new WeakMap();
+// Bumped whenever the category list changes, so open menus rebuild
+let catVersion = 0;
+let hueIndex = 0;
+
+function nextHue() {
+  // Golden-angle steps keep neighbouring categories visually distinct
+  const hue = Math.round((hueIndex * 137.508 + 212) % 360);
+  hueIndex += 1;
+  return hue;
+}
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === 'class') node.className = value;
+    else if (key === 'text') node.textContent = value;
+    else if (key === 'html') node.innerHTML = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  }
+  for (const child of [].concat(children)) if (child) node.append(child);
+  return node;
+}
+
+function imageUrl(filename) {
+  return filename.split('/').map(encodeURIComponent).join('/');
+}
+
+function plural(n, one, many) { return `${n.toLocaleString()} ${n === 1 ? one : many}`; }
+
+// ---------- Header ----------
+function renderHeader() {
+  const dir = META.directory || '';
+  const folder = dir.split('/').filter(Boolean).pop() || 'Photos';
+  document.getElementById('dir-name').textContent = folder;
+  document.getElementById('dir-name').title = dir;
+  document.title = `${folder} - photo sort`;
+
+  const meta = document.getElementById('meta');
+  meta.replaceChildren(
+    el('span', {}, [el('strong', { id: 'meta-photos' }), ' in ', el('strong', { id: 'meta-cats' })]),
+    el('span', { text: `Described with ${META.model || 'unknown model'} on ${META.provider || 'unknown provider'}` }),
+    el('span', { id: 'meta-time' }),
+    el('span', { class: 'path', text: dir, title: 'Photo folder' }),
+  );
+  updateHeaderCounts();
+  updateElapsed();
+  setInterval(updateElapsed, 30000);
+}
+
+function updateHeaderCounts() {
+  const visible = [...cats.values()].filter(c => c.name !== TRASH);
+  document.getElementById('meta-photos').textContent = plural(cards.size, 'photo', 'photos');
+  document.getElementById('meta-cats').textContent = plural(visible.length, 'category', 'categories');
+  document.getElementById('rail-total').textContent = cards.size.toLocaleString();
+}
+
+function updateElapsed() {
+  const node = document.getElementById('meta-time');
+  if (!node || !META.generated) return;
+  const then = new Date(META.generated);
+  const mins = Math.max(0, Math.round((Date.now() - then) / 60000));
+  let ago;
+  if (mins < 1) ago = 'just now';
+  else if (mins < 60) ago = `${mins} min ago`;
+  else if (mins < 60 * 24) ago = plural(Math.round(mins / 60), 'hour', 'hours') + ' ago';
+  else ago = plural(Math.round(mins / 1440), 'day', 'days') + ' ago';
+  const stamp = then.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  node.textContent = `Sorted ${stamp} (${ago})`;
+}
+
+// ---------- Categories ----------
+function ensureCategory(name, definition = {}) {
+  if (cats.has(name)) return cats.get(name);
+  const isTrash = name === TRASH;
+  const cat = { name, hue: isTrash ? 4 : nextHue(), rule: definition.rule || '', status: definition.status || '' };
+
+  // Section
+  cat.nameEl = el('h2', { class: 'cat-name', text: name, tabindex: isTrash ? '-1' : '0' });
+  cat.countEl = el('span', { class: 'cat-count' });
+  cat.grid = el('div', { class: 'grid' });
+  const collapseBtn = el('button', {
+    class: 'collapse', type: 'button', html: ICONS.chevron,
+    'aria-expanded': 'true', 'aria-label': `Collapse ${name}`,
+    onclick: () => {
+      const collapsed = cat.section.classList.toggle('collapsed');
+      collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+    },
+  });
+  const tools = el('div', { class: 'cat-tools' });
+  if (!isTrash) {
+    tools.append(
+      el('button', { class: 'icon-btn', type: 'button', html: ICONS.rename, title: 'Rename category',
+        'aria-label': `Rename ${name}`, onclick: () => startRename(cat) }),
+      el('button', { class: 'icon-btn', type: 'button', html: ICONS.resort, title: 'Re-sort this category',
+        'aria-label': `Re-sort ${name}`, onclick: () => openResort(cat) }),
+      el('button', { class: 'icon-btn trashy', type: 'button', html: ICONS.trashAll, title: 'Move all photos to Trash',
+        'aria-label': `Move all photos in ${name} to Trash`, onclick: () => confirmTrashAll(cat) }),
+    );
+    cat.removeBtn = el('button', { class: 'icon-btn', type: 'button', html: ICONS.remove,
+      'aria-label': `Remove ${name}`, onclick: () => removeCategory(cat) });
+    tools.append(cat.removeBtn);
+    cat.nameEl.addEventListener('dblclick', () => startRename(cat));
+    cat.nameEl.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); startRename(cat); } });
+  }
+  cat.badge = el('span', { class: 'badge-new', text: 'New', title: 'Added by the model on this run. Saving the category list marks it as kept.' });
+  cat.ruleEl = isTrash ? null : el('p', { class: 'cat-rule', tabindex: '0', title: 'Click to edit the rule',
+    onclick: () => startRuleEdit(cat),
+    onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); startRuleEdit(cat); } } });
+  cat.section = el('section', { class: 'cat' + (isTrash ? ' is-trash' : ''), 'aria-label': name }, [
+    el('header', { class: 'cat-head' }, [collapseBtn, el('span', { class: 'swatch' }), cat.nameEl, cat.badge, cat.countEl, tools]),
+    cat.ruleEl,
+    cat.grid,
+  ]);
+  cat.section.style.setProperty('--hue', cat.hue);
+  makeDropTarget(cat.section, () => cat.name);
+
+  // Rail item
+  cat.railName = el('span', { class: 'name', text: name });
+  cat.railCount = el('span', { class: 'count' });
+  cat.railBar = el('i');
+  cat.railItem = el('button', {
+    class: 'rail-item' + (isTrash ? ' is-trash' : ''), type: 'button',
+    onclick: () => { cat.section.classList.remove('collapsed'); cat.section.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
+  }, [el('span', { class: 'swatch' }), cat.railName, cat.railCount, el('span', { class: 'share' }, cat.railBar)]);
+  cat.railItem.style.setProperty('--hue', cat.hue);
+  makeDropTarget(cat.railItem, () => cat.name);
+  cat.railLi = el('li', {}, cat.railItem);
+  renderCategoryInfo(cat);
+
+  // Insert before Trash so Trash stays last
+  const trash = cats.get(TRASH);
+  if (trash && !isTrash) {
+    trash.section.before(cat.section);
+    trash.railLi.before(cat.railLi);
+  } else {
+    document.getElementById('sections').append(cat.section);
+    document.getElementById('rail-list').append(cat.railLi);
+  }
+  cats.set(name, cat);
+  catVersion += 1;
+  return cat;
+}
+
+function refreshCounts() {
+  let max = 1;
+  for (const cat of cats.values()) {
+    cat.count = cat.grid.querySelectorAll('.card').length;
+    if (cat.name !== TRASH) max = Math.max(max, cat.count);
+  }
+  for (const cat of cats.values()) {
+    cat.countEl.textContent = cat.count.toLocaleString();
+    cat.railCount.textContent = cat.count.toLocaleString();
+    cat.railBar.style.width = `${Math.round((cat.count / max) * 100)}%`;
+    if (cat.removeBtn) {
+      cat.removeBtn.disabled = cat.count > 0;
+      cat.removeBtn.title = cat.count > 0 ? 'Move its photos out first to remove this category' : 'Remove category';
+    }
+    let note = cat.grid.querySelector('.empty-note');
+    if (cat.count === 0 && !note) {
+      note = el('p', { class: 'empty-note', text: cat.name === TRASH
+        ? 'Trashed photos appear here. Nothing is deleted: the move script puts them in a Trash folder.'
+        : 'No photos. Drag photos here, or remove this category.' });
+      cat.grid.append(note);
+    } else if (cat.count > 0 && note) {
+      note.remove();
+    }
+  }
+  updateHeaderCounts();
+}
+
+function startRename(cat) {
+  if (cat.name === TRASH || cat.section.querySelector('.cat-name-input')) return;
+  const input = el('input', { class: 'cat-name-input', value: cat.name, maxlength: '40', 'aria-label': 'Category name' });
+  cat.nameEl.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = commit => {
+    if (done) return;
+    done = true;
+    input.replaceWith(cat.nameEl);
+    if (commit) renameCategory(cat, input.value.trim());
+  };
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+function validateName(name) {
+  if (!name) return 'Enter a name.';
+  if (name.length > 40) return 'Use 40 characters or fewer.';
+  if (!NAME_PATTERN.test(name)) return 'Start with a letter or number. Use letters, numbers, spaces and - _ & \' ( ) . , only.';
+  if (name.toLowerCase() === TRASH.toLowerCase()) return 'Trash is reserved. Use the trash button on a photo instead.';
+  return '';
+}
+
+function renderCategoryInfo(cat) {
+  const isNew = cat.status === 'new';
+  cat.badge.hidden = !isNew;
+  cat.railItem.classList.toggle('is-new', isNew);
+  cat.railItem.title = isNew ? `${cat.name} (new, not yet saved as kept)` : cat.name;
+  if (!cat.ruleEl) return;
+  cat.ruleEl.textContent = cat.rule || 'No rule yet. Click to describe which photos belong here.';
+  cat.ruleEl.classList.toggle('empty', !cat.rule);
+}
+
+function startRuleEdit(cat) {
+  if (!cat.ruleEl || cat.section.querySelector('.cat-rule-input')) return;
+  const input = el('textarea', { class: 'cat-rule-input', maxlength: '300', rows: '2', 'aria-label': `Rule for ${cat.name}` });
+  input.value = cat.rule;
+  cat.ruleEl.replaceWith(input);
+  input.focus();
+  let done = false;
+  const finish = commit => {
+    if (done) return;
+    done = true;
+    input.replaceWith(cat.ruleEl);
+    const rule = input.value.trim().replace(/\s+/g, ' ');
+    if (commit && rule !== cat.rule) {
+      cat.rule = rule;
+      renderCategoryInfo(cat);
+      toast(`Updated the rule for ${cat.name}`);
+    }
+  };
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+function findCategoryCI(name) {
+  for (const cat of cats.values()) if (cat.name.toLowerCase() === name.toLowerCase()) return cat;
+  return null;
+}
+
+function renameCategory(cat, newName) {
+  if (newName === cat.name) return;
+  const problem = validateName(newName);
+  if (problem) { toast(problem); return; }
+  const existing = findCategoryCI(newName);
+  if (existing && existing !== cat) {
+    confirmAction(
+      `Merge into ${existing.name}?`,
+      `${existing.name} already exists. Merging moves ${plural(cat.count, 'photo', 'photos')} from ${cat.name} into it and removes ${cat.name}.`,
+      'Merge categories',
+      () => mergeCategories(cat, existing),
+    );
+    return;
+  }
+  const oldName = cat.name;
+  cats.delete(oldName);
+  cat.name = newName;
+  cats.set(newName, cat);
+  cat.nameEl.textContent = newName;
+  cat.railName.textContent = newName;
+  cat.section.setAttribute('aria-label', newName);
+  catVersion += 1;
+  for (const card of cards.values()) {
+    if (card.data.category === oldName) { card.data.category = newName; syncCardControls(card); }
+    if (card.data.originalCategory === oldName) card.data.originalCategory = newName;
+  }
+  toast(`Renamed ${oldName} to ${newName}`);
+}
+
+function mergeCategories(source, target) {
+  const moving = [...cards.values()].filter(c => c.data.category === source.name);
+  for (const card of moving) moveCard(card, target.name, { quiet: true });
+  for (const card of cards.values()) if (card.data.originalCategory === source.name) card.data.originalCategory = target.name;
+  deleteCategory(source);
+  refreshCounts();
+  toast(`Merged ${plural(moving.length, 'photo', 'photos')} from ${source.name} into ${target.name}`);
+}
+
+function removeCategory(cat) {
+  if (cat.count > 0) return;
+  deleteCategory(cat);
+  refreshCounts();
+  toast(`Removed ${cat.name}`);
+}
+
+function deleteCategory(cat) {
+  cat.section.remove();
+  cat.railLi.remove();
+  cats.delete(cat.name);
+  catVersion += 1;
+}
+
+function confirmTrashAll(cat) {
+  if (!cat.count) { toast(`${cat.name} has no photos to trash`); return; }
+  confirmAction(
+    `Move all of ${cat.name} to Trash?`,
+    `${plural(cat.count, 'photo', 'photos')} move to Trash. Each one can be restored to ${cat.name} later.`,
+    'Move to Trash',
+    () => {
+      const moving = [...cards.values()].filter(c => c.data.category === cat.name);
+      for (const card of moving) trashCard(card, { quiet: true });
+      refreshCounts();
+      toast(`Moved ${plural(moving.length, 'photo', 'photos')} from ${cat.name} to Trash`);
+    },
+    true,
+  );
+}
+
+// ---------- Cards ----------
+function createCard(data) {
+  const card = { data };
+  const img = el('img', { alt: data.filename, loading: 'lazy', decoding: 'async', src: imageUrl(data.thumbnail || data.filename) });
+  img.addEventListener('error', () => img.replaceWith(el('span', { class: 'broken', text: 'Image not found next to this report' })), { once: true });
+  const thumb = el('button', { class: 'thumb', type: 'button', 'aria-label': `Open ${data.filename}`, onclick: () => openPreview(card) }, img);
+  card.trashBtn = el('button', { class: 'card-trash', type: 'button',
+    onclick: e => { e.stopPropagation(); card.data.category === TRASH ? restoreCard(card) : trashCard(card); } });
+  card.select = el('select', { class: 'card-select', 'aria-label': `Category for ${data.filename}` });
+  card.select.addEventListener('pointerdown', () => fillSelect(card));
+  card.select.addEventListener('focus', () => fillSelect(card));
+  card.select.addEventListener('keydown', () => fillSelect(card));
+  card.select.addEventListener('change', () => {
+    const value = card.select.value;
+    if (value === card.data.category) return;
+    if (value === TRASH) trashCard(card);
+    else moveCard(card, value);
+  });
+  const resortedFrom = data.metadata && data.metadata.resorted_from;
+  const badge = resortedFrom
+    ? el('span', { class: 'badge-resorted', text: 'Re-sorted', title: `Moved here from ${resortedFrom} by a re-sort. Check it.` })
+    : null;
+  card.el = el('figure', { class: 'card', draggable: 'true' }, [
+    thumb, card.trashBtn, badge,
+    el('figcaption', { class: 'card-body' }, [
+      el('div', { class: 'card-line' }, [
+        el('span', { class: 'fname', text: data.filename, title: data.filename }),
+        el('button', { class: 'info-btn', type: 'button', html: ICONS.info, title: 'Description',
+          'aria-label': `Description of ${data.filename}`, onclick: () => showDescription(card) }),
+      ]),
+      card.select,
+    ]),
+  ]);
+  card.el.addEventListener('dragstart', e => {
+    e.dataTransfer.setData('text/plain', data.filename);
+    e.dataTransfer.effectAllowed = 'move';
+    card.el.classList.add('dragging');
+  });
+  card.el.addEventListener('dragend', () => card.el.classList.remove('dragging'));
+  cards.set(data.filename, card);
+  cardByEl.set(card.el, card);
+  syncCardControls(card);
+  return card;
+}
+
+function syncCardControls(card) {
+  const inTrash = card.data.category === TRASH;
+  card.trashBtn.innerHTML = inTrash ? ICONS.restore : ICONS.trash;
+  card.trashBtn.classList.toggle('restore', inTrash);
+  const label = inTrash ? `Restore ${card.data.filename}` : `Move ${card.data.filename} to Trash`;
+  card.trashBtn.title = inTrash ? 'Restore' : 'Move to Trash';
+  card.trashBtn.setAttribute('aria-label', label);
+  // Keep a single option until the menu is opened; 1,000+ full menus are slow to build
+  card.select.replaceChildren(el('option', { value: card.data.category, text: card.data.category }));
+  card.selectFilled = -1;
+}
+
+function fillSelect(card) {
+  if (card.selectFilled === catVersion) return;
+  const current = card.data.category;
+  const existing = [...cats.keys()].filter(n => n !== TRASH);
+  const suggested = (card.data.suggested_categories || [])
+    .filter(s => s && !findCategoryCI(s) && validateName(s) === '');
+  const opts = [el('option', { value: current, text: `${current} (current)` })];
+  const catGroup = el('optgroup', { label: 'Move to category' });
+  for (const name of existing) if (name !== current) catGroup.append(el('option', { value: name, text: name }));
+  opts.push(catGroup);
+  if (suggested.length) {
+    const sugGroup = el('optgroup', { label: 'New category from suggestions' });
+    for (const name of suggested) sugGroup.append(el('option', { value: name, text: name }));
+    opts.push(sugGroup);
+  }
+  if (current !== TRASH) opts.push(el('optgroup', { label: 'Other' }, el('option', { value: TRASH, text: 'Move to Trash' })));
+  card.select.replaceChildren(...opts);
+  card.select.value = current;
+  card.selectFilled = catVersion;
+}
+
+function moveCard(card, target, { quiet = false } = {}) {
+  const from = card.data.category;
+  if (from === target) return;
+  const cat = ensureCategory(target);
+  card.data.category = target;
+  cat.grid.append(card.el);
+  syncCardControls(card);
+  if (!quiet) {
+    refreshCounts();
+    card.el.classList.remove('flash');
+    void card.el.offsetWidth;
+    card.el.classList.add('flash');
+    toast(`Moved ${card.data.filename} to ${target}`);
+  }
+}
+
+function trashCard(card, { quiet = false } = {}) {
+  if (card.data.category === TRASH) return;
+  card.data.originalCategory = card.data.category;
+  moveCard(card, TRASH, { quiet: true });
+  if (!quiet) { refreshCounts(); toast(`Moved ${card.data.filename} to Trash`); }
+}
+
+function restoreCard(card) {
+  if (card.data.category !== TRASH) return;
+  let target = card.data.originalCategory;
+  if (!target || !cats.has(target)) target = RESTORED;
+  moveCard(card, target, { quiet: true });
+  refreshCounts();
+  toast(target === RESTORED
+    ? `Restored ${card.data.filename} to ${RESTORED}; its original category no longer exists`
+    : `Restored ${card.data.filename} to ${target}`);
+}
+
+// ---------- Drag and drop ----------
+function makeDropTarget(node, getName) {
+  let depth = 0;
+  node.addEventListener('dragenter', e => {
+    if (!e.dataTransfer.types.includes('text/plain')) return;
+    e.preventDefault(); depth += 1; node.classList.add('drop-hover');
+  });
+  node.addEventListener('dragover', e => {
+    if (!e.dataTransfer.types.includes('text/plain')) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+  });
+  node.addEventListener('dragleave', () => { depth = Math.max(0, depth - 1); if (!depth) node.classList.remove('drop-hover'); });
+  node.addEventListener('drop', e => {
+    e.preventDefault(); depth = 0; node.classList.remove('drop-hover');
+    const card = cards.get(e.dataTransfer.getData('text/plain'));
+    const target = getName();
+    if (!card || card.data.category === target) return;
+    if (target === TRASH) trashCard(card);
+    else moveCard(card, target);
+  });
+}
+
+// ---------- Preview ----------
+const preview = document.getElementById('preview');
+let previewCard = null;
+
+function siblingsOf(card) {
+  const cat = cats.get(card.data.category);
+  return [...cat.grid.querySelectorAll('.card')].map(node => cardByEl.get(node));
+}
+
+function openPreview(card) {
+  previewCard = card;
+  renderPreview();
+  if (!preview.open) preview.showModal();
+}
+
+function renderPreview() {
+  const card = previewCard;
+  const list = siblingsOf(card);
+  const index = list.indexOf(card);
+  document.getElementById('pv-img').src = imageUrl(card.data.preview || card.data.filename);
+  document.getElementById('pv-img').alt = card.data.filename;
+  document.getElementById('pv-name').textContent = card.data.filename;
+  document.getElementById('pv-cat').textContent = card.data.category;
+  document.getElementById('pv-desc').textContent = card.data.description || '';
+  document.getElementById('pv-pos').textContent = `${index + 1} of ${list.length} in ${card.data.category}`;
+  document.getElementById('pv-prev').disabled = index <= 0;
+  document.getElementById('pv-next').disabled = index >= list.length - 1;
+  const trashBtn = document.getElementById('pv-trash');
+  const inTrash = card.data.category === TRASH;
+  trashBtn.innerHTML = (inTrash ? ICONS.restore : ICONS.trash) + (inTrash ? 'Restore' : 'Move to Trash');
+  trashBtn.className = 'pv-btn ' + (inTrash ? 'restore' : 'trash');
+}
+
+function stepPreview(delta) {
+  const list = siblingsOf(previewCard);
+  const next = list[list.indexOf(previewCard) + delta];
+  if (!next) { toast(`No more photos in ${previewCard.data.category}`); return; }
+  previewCard = next;
+  renderPreview();
+}
+
+document.getElementById('pv-prev').addEventListener('click', () => stepPreview(-1));
+document.getElementById('pv-next').addEventListener('click', () => stepPreview(1));
+document.getElementById('pv-close').addEventListener('click', () => preview.close());
+document.getElementById('pv-trash').addEventListener('click', () => {
+  // Trashing from the preview advances to the next photo in the same category
+  const card = previewCard;
+  const list = siblingsOf(card);
+  const index = list.indexOf(card);
+  const neighbour = list[index + 1] || list[index - 1];
+  if (card.data.category === TRASH) restoreCard(card); else trashCard(card);
+  if (neighbour) { previewCard = neighbour; renderPreview(); }
+  else { preview.close(); }
+});
+preview.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft') { e.preventDefault(); stepPreview(-1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); stepPreview(1); }
+});
+preview.addEventListener('close', () => {
+  if (previewCard) previewCard.el.querySelector('.thumb').focus({ preventScroll: true });
+});
+
+// ---------- Description ----------
+function showDescription(card) {
+  document.getElementById('desc-title').textContent = card.data.filename;
+  document.getElementById('desc-text').textContent = card.data.description || 'No description.';
+  const chips = document.getElementById('desc-chips');
+  chips.replaceChildren(...(card.data.suggested_categories || []).map(s => el('span', { class: 'chip', text: s })));
+  document.getElementById('desc-dialog').showModal();
+}
+
+// ---------- Dialog helpers ----------
+document.querySelectorAll('dialog [data-close]').forEach(btn =>
+  btn.addEventListener('click', () => btn.closest('dialog').close()));
+document.querySelectorAll('dialog:not(#preview)').forEach(dlg =>
+  dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); }));
+
+let confirmHandler = null;
+function confirmAction(title, text, okLabel, onOk, danger = false) {
+  document.getElementById('confirm-title').textContent = title;
+  document.getElementById('confirm-text').textContent = text;
+  const ok = document.getElementById('confirm-ok');
+  ok.textContent = okLabel;
+  ok.className = 'btn ' + (danger ? 'danger' : 'primary');
+  confirmHandler = onOk;
+  document.getElementById('confirm-dialog').showModal();
+  ok.focus();
+}
+document.getElementById('confirm-ok').addEventListener('click', () => {
+  document.getElementById('confirm-dialog').close();
+  if (confirmHandler) confirmHandler();
+  confirmHandler = null;
+});
+
+// New category
+const newCatDialog = document.getElementById('new-cat-dialog');
+document.getElementById('new-cat-btn').addEventListener('click', () => {
+  document.getElementById('new-cat-name').value = '';
+  document.getElementById('new-cat-rule').value = '';
+  document.getElementById('new-cat-error').textContent = '';
+  newCatDialog.showModal();
+});
+document.getElementById('new-cat-form').addEventListener('submit', e => {
+  const name = document.getElementById('new-cat-name').value.trim();
+  const problem = validateName(name) || (findCategoryCI(name) ? `${findCategoryCI(name).name} already exists.` : '');
+  if (problem) {
+    e.preventDefault();
+    document.getElementById('new-cat-error').textContent = problem;
+    return;
+  }
+  const rule = document.getElementById('new-cat-rule').value.trim().replace(/\s+/g, ' ');
+  const cat = ensureCategory(name, { rule, status: 'kept' });
+  refreshCounts();
+  toast(`Created ${name}. Drag photos into it.`);
+  requestAnimationFrame(() => cat.section.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+});
+
+// ---------- Move script ----------
+function shellQuote(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }
+function folderName(category) { return category.replace(/\//g, '-'); }
+
+const SCRIPT_NOTES = {
+  move: 'Creates one folder per category inside the photo folder and moves each photo into its folder. Trashed photos go to a folder named Trash; nothing is deleted.',
+  caption: 'Writes "Category: <name>" into each photo\'s caption. An existing caption is kept, and a previous "Category:" part is replaced. Photos app search on Mac and iPhone finds captions after import. Requires exiftool (brew install exiftool).',
+  both: 'Writes each photo\'s category into its caption, then moves it into a folder named after its category. Trashed photos go to a Trash folder; nothing is deleted. Requires exiftool (brew install exiftool).',
+};
+
+function scriptMode() {
+  return document.querySelector('input[name="script-mode"]:checked')?.value || 'move';
+}
+
+function buildScript(mode = 'move') {
+  const doMove = mode === 'move' || mode === 'both';
+  const doCaption = mode === 'caption' || mode === 'both';
+  const lines = [
+    '#!/bin/bash',
+    '# Generated by AI Image Categorizer',
+    `# Generated on: ${new Date().toLocaleString()}`,
+    doCaption && doMove ? '# Writes each photo\'s category into its caption, then moves it into a folder named after the category.'
+      : doCaption ? '# Writes each photo\'s category into its caption.'
+      : '# Moves each photo into a folder named after its category.',
+    '',
+    'set -e',
+    '',
+    `SOURCE_DIR=${shellQuote(META.directory || '.')}`,
+    '',
+  ];
+  if (doCaption) {
+    lines.push(
+      'if ! command -v exiftool >/dev/null 2>&1; then',
+      '  echo "exiftool is required to write captions. Install it with: brew install exiftool"',
+      '  exit 1',
+      'fi',
+      '',
+      '# Keep an existing caption; replace only a previous "Category: ..." part',
+      'set_caption() {',
+      '  local file="$1" category="Category: $2" current new',
+      '  current=$(exiftool -s3 -XMP-dc:Description -- "$file" 2>/dev/null || true)',
+      '  [ -z "$current" ] && current=$(exiftool -s3 -IPTC:Caption-Abstract -- "$file" 2>/dev/null || true)',
+      '  current=$(printf \'%s\' "$current" | perl -pe \'s/(^|\\s*\\|\\s*)Category: [^|]*$//\')',
+      '  if [ -n "$current" ]; then new="$current | $category"; else new="$category"; fi',
+      '  exiftool -q -q -overwrite_original -P -charset iptc=utf8 -IPTC:CodedCharacterSet=utf8 \\',
+      '    "-XMP-dc:Description=$new" "-IPTC:Caption-Abstract=$new" "-EXIF:ImageDescription=$new" \\',
+      '    -- "$file" >/dev/null 2>&1 && echo "captioned: $file ($2)" || echo "Failed to caption $file"',
+      '}',
+      '',
+    );
+  }
+  lines.push(
+    'echo "Organizing photos in: ${SOURCE_DIR}"',
+    'read -r -n 1 -s -p "Press any key to continue, or Ctrl+C to abort. "',
+    'echo',
+    'cd "${SOURCE_DIR}"',
+    '',
+  );
+  let count = 0;
+  for (const cat of cats.values()) {
+    const files = [...cat.grid.querySelectorAll('.card')].map(node => cardByEl.get(node).data.filename);
+    if (!files.length) continue;
+    const dir = shellQuote(folderName(cat.name));
+    const catArg = shellQuote(cat.name);
+    lines.push(`# ${cat.name} (${files.length})`);
+    if (doMove) lines.push(`mkdir -p -- ${dir}`);
+    for (const file of files) {
+      const f = shellQuote(file);
+      if (doCaption) lines.push(`set_caption ${f} ${catArg}`);
+      if (doMove) lines.push(`mv -v -- ${f} ${dir}/ || echo "Failed to move" ${f}`);
+      count += 1;
+    }
+    lines.push('');
+  }
+  lines.push(`echo "Done: ${count} photos organized in \${SOURCE_DIR}"`, '');
+  return lines.join('\n');
+}
+
+function renderScript() {
+  const mode = scriptMode();
+  document.getElementById('script-note').textContent = SCRIPT_NOTES[mode];
+  document.getElementById('script-text').textContent = buildScript(mode);
+}
+document.querySelectorAll('input[name="script-mode"]').forEach(r => r.addEventListener('change', renderScript));
+
+document.getElementById('export-btn').addEventListener('click', () => {
+  renderScript();
+  document.getElementById('script-dialog').showModal();
+});
+document.getElementById('copy-script').addEventListener('click', async () => {
+  const text = document.getElementById('script-text').textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied the script');
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById('script-text'));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    toast('Script selected. Press Cmd+C to copy it.');
+  }
+});
+document.getElementById('download-script').addEventListener('click', () => {
+  const blob = new Blob([document.getElementById('script-text').textContent], { type: 'text/x-shellscript' });
+  const link = el('a', { href: URL.createObjectURL(blob), download: 'organize_images.sh' });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  toast('Downloaded organize_images.sh');
+});
+
+// ---------- Re-sort a category ----------
+let resortCat = null;
+
+function openResort(cat) {
+  if (!cat.count) { toast(`${cat.name} has no photos to re-sort`); return; }
+  resortCat = cat;
+  document.getElementById('resort-title').textContent = `Re-sort ${cat.name}`;
+  document.getElementById('resort-intro').textContent =
+    `Re-sorts the ${plural(cat.count, 'photo', 'photos')} in ${cat.name} with your note. ` +
+    'Photos can move to any category; those that fit no other rule stay here. Moved photos are marked Re-sorted in the rebuilt report. ' +
+    'Your other moves and trashed photos in this report are kept.';
+  document.getElementById('resort-note').value = '';
+  document.getElementById('resort-error').textContent = '';
+  document.getElementById('resort-cmd').textContent =
+    `cd ${shellQuote(META.app_dir || '.')}\nuv run python main.py --resort ~/Downloads/resort.json`;
+  document.getElementById('resort-dialog').showModal();
+}
+
+function buildResortRequest(cat, note, scope) {
+  const assignments = {};
+  for (const card of cards.values()) assignments[card.data.filename] = card.data.category;
+  return {
+    version: 1,
+    directory: META.directory,
+    source: cat.name,
+    note,
+    scope,
+    categories: [...cats.values()].filter(c => c.name !== TRASH)
+      .map(c => ({ name: c.name, rule: c.rule, status: c.status || 'kept' })),
+    assignments,
+    files: [...cat.grid.querySelectorAll('.card')].map(node => cardByEl.get(node).data.filename),
+  };
+}
+
+document.getElementById('resort-form').addEventListener('submit', e => {
+  const note = document.getElementById('resort-note').value.trim();
+  if (note.length < 10) {
+    e.preventDefault();
+    document.getElementById('resort-error').textContent = 'Describe which photos were misfiled and where they belong.';
+    return;
+  }
+  const scope = document.querySelector('input[name="resort-scope"]:checked').value;
+  const request = buildResortRequest(resortCat, note, scope);
+  const blob = new Blob([JSON.stringify(request, null, 2)], { type: 'application/json' });
+  const link = el('a', { href: URL.createObjectURL(blob), download: 'resort.json' });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  toast(`Downloaded resort.json for ${resortCat.name}. Run the command to re-sort.`);
+});
+
+// ---------- Save categories ----------
+const yamlString = value => JSON.stringify(String(value));
+
+function savedCategories() {
+  // Restored exists only to catch photos whose category was removed
+  return [...cats.values()].filter(c => c.name !== TRASH && !([RESTORED, UNSORTED].includes(c.name) && !c.rule));
+}
+
+function buildCategoriesYaml() {
+  const lines = [
+    '# Saved category list for AI Image Categorizer',
+    `# Saved from the report on ${new Date().toLocaleString()}`,
+    'categories:',
+  ];
+  for (const cat of savedCategories()) {
+    lines.push(`  - name: ${yamlString(cat.name)}`, `    rule: ${yamlString(cat.rule)}`, '    status: kept');
+  }
+  return lines.join('\n') + '\n';
+}
+
+document.getElementById('save-cats-btn').addEventListener('click', () => {
+  const list = savedCategories();
+  const newCount = list.filter(c => c.status === 'new').length;
+  const noRule = list.filter(c => !c.rule).length;
+  let note = `Saves ${plural(list.length, 'category', 'categories')}, with their rules, as your list for future runs. Every category is saved as kept`;
+  note += newCount ? `, including ${plural(newCount, 'new category', 'new categories')} added on this run.` : '.';
+  if (noRule) note += ` ${plural(noRule, 'category has', 'categories have')} no rule yet; add one so the model knows what belongs there.`;
+  note += ' Categories you removed are left out. Trash is never saved.';
+  document.getElementById('save-note').textContent = note;
+  document.getElementById('save-text').textContent = buildCategoriesYaml();
+  const target = META.categories_file || '~/.config/image-categorizer/categories.yaml';
+  document.getElementById('save-cmd').textContent =
+    `mkdir -p ${shellQuote(target.replace(/\/[^/]*$/, ''))}\nmv ~/Downloads/categories.yaml ${shellQuote(target)}`;
+  document.getElementById('save-dialog').showModal();
+});
+
+document.getElementById('download-cats').addEventListener('click', () => {
+  const blob = new Blob([document.getElementById('save-text').textContent], { type: 'application/x-yaml' });
+  const link = el('a', { href: URL.createObjectURL(blob), download: 'categories.yaml' });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  for (const cat of savedCategories()) { cat.status = 'kept'; renderCategoryInfo(cat); }
+  toast('Downloaded categories.yaml');
+});
+
+// ---------- Toast and back-to-top ----------
+let toastTimer = null;
+function toast(message) {
+  const node = document.getElementById('toast');
+  node.textContent = message;
+  node.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => node.classList.remove('show'), 2600);
+}
+const toTop = document.getElementById('to-top');
+window.addEventListener('scroll', () => toTop.classList.toggle('show', scrollY > 900), { passive: true });
+toTop.addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
+
+// ---------- Build ----------
+function build() {
+  // Largest categories first, Trash last
+  const counts = new Map();
+  for (const data of CARD_DATA) counts.set(data.primary_category, (counts.get(data.primary_category) || 0) + 1);
+  for (const c of CATEGORIES_DATA) if (!counts.has(c.name)) counts.set(c.name, 0);
+  counts.delete(TRASH);
+  const order = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name]) => name);
+  const definitions = new Map(CATEGORIES_DATA.map(c => [c.name, c]));
+  for (const name of order) ensureCategory(name, definitions.get(name));
+  ensureCategory(TRASH);
+
+  for (const data of CARD_DATA) {
+    const card = createCard({ ...data, category: data.primary_category || 'Uncategorized' });
+    ensureCategory(card.data.category).grid.append(card.el);
+  }
+  renderHeader();
+  refreshCounts();
+}
+build();
+</script>
+</body>
+</html>

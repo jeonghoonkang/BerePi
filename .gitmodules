@@ -1,0 +1,3 @@
+[submodule "apps/photo/forks/image-categorizer"]
+	path = apps/photo/forks/image-categorizer
+	url = https://github.com/DrBenedictPorkins/image-categorizer.git
