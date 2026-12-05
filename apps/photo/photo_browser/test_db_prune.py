@@ -333,6 +333,51 @@ class DBPruneTests(unittest.TestCase):
         with self.assertRaises(ValueError): count_prune_json(self.db, '../source')
         with self.assertRaises(ValueError): count_prune_json(self.db, 'media', self.plan, resume=True)
 
+    def test_automatic_preservation_advances_progress_and_does_not_claim_deleted_bytes(self):
+        report = self.prepare()
+        self.old.write_text(self.old.read_text() + ' ')
+        events = []
+        result = self.apply(report, automatic=True, progress=lambda *args: events.append(args))
+        self.assertTrue(self.old.exists())
+        self.assertEqual(result['counts']['kept_after_change']['files'], 1)
+        self.assertEqual(result['deletion']['deleted_bytes'], 0)
+        self.assertIn(('delete', 1, self.old.relative_to(self.db).as_posix()), events)
+
+    def test_apply_limit_reports_this_run_capacity_and_reuses_summary_baseline(self):
+        self.write('second.json', self.item)
+        one_size = self.old.stat().st_size
+        report = self.prepare()
+        events = []
+        result = self.apply(report, max_files=1, progress=lambda *args: events.append(args))
+        self.assertEqual(result['status'], 'partial_apply')
+        self.assertIn(('apply-scope-total', 2, str(self.plan)), events)
+        self.assertIn(('apply-run-total', 1, str(self.plan)), events)
+        self.assertIn(('apply-run-bytes', one_size, str(self.plan)), events)
+        self.assertEqual(result['deletion']['pending_files'], 1)
+        self.assertEqual(result['deletion']['pending_bytes'], one_size)
+        events.clear()
+        result = self.apply(report, progress=lambda *args: events.append(args))
+        self.assertTrue(any(phase == 'apply-finalize-history' for phase, _, _ in events))
+        self.assertEqual(result['deletion']['pending_bytes'], 0)
+
+    def test_apply_reports_targets_before_loading_context_and_streams_final_summary(self):
+        second = self.write('second.json', self.item)
+        expected_bytes = self.old.stat().st_size + second.stat().st_size
+        report = self.prepare()
+        self.assertEqual(report['deletion']['pending_files'], 2)
+        self.assertEqual(report['deletion']['pending_bytes'], expected_bytes)
+        events = []
+        result = self.apply(report, progress=lambda *args: events.append(args))
+        phases = [phase for phase, _, _ in events]
+        self.assertLess(phases.index('apply-run-total'), phases.index('initializing'))
+        self.assertIn(('apply-run-bytes', expected_bytes, str(self.plan)), events)
+        self.assertIn('apply-summary-total', phases)
+        self.assertIn('apply-summary-records', phases)
+        self.assertEqual(result['deletion']['pending_bytes'], 0)
+        self.assertEqual(result['deletion']['deleted_files'], 2)
+        self.assertEqual(result['deletion']['deleted_bytes'], expected_bytes)
+        self.assertGreaterEqual(result['last_apply_summary_seconds'], 0)
+
     def test_cli_plan_status_apply(self):
         def run(args):
             out, error = io.StringIO(), io.StringIO()

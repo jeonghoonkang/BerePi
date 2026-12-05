@@ -93,9 +93,10 @@ class PruneTerminal:
         if not self.enabled:
             return False
         with self.lock:
-            from prune_progress import plan_lines
-            overview = plan_lines(state)
-            rows = 10 + len(overview)
+            from prune_progress import plan_lines, apply_lines, apply_timing_line
+            overview = plan_lines(state) + apply_lines(state)
+            timing = apply_timing_line(state)
+            rows = 10 + len(overview) + bool(timing)
             if rows != self.HEADER_ROWS:
                 self.HEADER_ROWS = rows
                 self.dimensions = None
@@ -132,8 +133,9 @@ class PruneTerminal:
                      f"{state.get('path_label', '로그 파일')}: {state['log_file']}",
                      ram, cache, f"시작: {state['started_at']}",
                      f"현재: {state['current_time']} · 경과 {state['elapsed_minutes']:.2f}분",
-                     f"단계: {state['phase']} · 처리 {state['processed']:,}/{total} ({percent})",
-                     *items, *overview, f'이번 실행 종료 예상: {eta}']
+                     f"단계: {state.get('apply_stage', state['phase'])} · 처리 {state['processed']:,}/{total} ({percent})",
+                     *items, *overview, f'전체 작업 종료 예상: {eta}' if timing else f'이번 실행 종료 예상: {eta}',
+                     *([timing] if timing else [])]
             self.stream.write('\0337')
             for row, line in enumerate(lines, 1):
                 self.stream.write(f'\033[{row};1H\033[2K{clipped(line, size.columns - 1)}')

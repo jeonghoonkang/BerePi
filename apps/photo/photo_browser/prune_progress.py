@@ -26,6 +26,27 @@ def plan_lines(state):
     ]
 
 
+def apply_lines(state):
+    if 'apply_run_files' not in state: return []
+    from db_audit import human_bytes
+    lines = [f"이번 삭제 대상 {state['apply_run_files']:,}개 · 예상 용량 {human_bytes(state.get('apply_run_bytes', 0))}"]
+    if state.get('apply_scope_files') != state['apply_run_files']:
+        lines.append(f"전체 삭제 대기 {state['apply_scope_files']:,}개 · 용량 {human_bytes(state.get('apply_scope_bytes', 0))}")
+    if state.get('apply_finalizing'):
+        total = state.get('apply_summary_total')
+        processed = state.get('apply_summary_processed', 0)
+        percent = (f'{processed * 100 / total:.2f}%' if total else '100.00%' if total == 0 else '전체 수 확인 중')
+        lines.append(f"최종 집계 {processed:,}/{total if total is not None else '?'}개 ({percent})")
+    return lines
+
+
+def apply_timing_line(state):
+    if state.get('operation') != 'db-prune-apply': return None
+    total, remaining = state.get('estimated_total_seconds'), state.get('estimated_remaining_seconds')
+    if total is None or remaining is None: return '전체 예상 소요·남은 시간: 계산 대기 (준비 또는 속도 표본 확인 중)'
+    return f"전체 예상 소요 {total / 60:.2f}분 · 남은 {remaining / 60:.2f}분"
+
+
 class PruneProgress:
     def __init__(self, db, plan, operation, interval=5, log_path=None, files=5, max_bytes=1024 * 1024, terminal=None):
         self.db = Path(db).expanduser().resolve()
@@ -60,6 +81,8 @@ class PruneProgress:
                       'path': str(self.db), 'phase_count': 0, 'processed': 0, 'total': None,
                       'scope': 'current_invocation', 'db': str(self.db), 'plan': str(self.plan), 'log_file': str(self.path)}
         self.samples = deque(maxlen=100)
+        self.summary_samples = deque(maxlen=100)
+        self.summary_started = None
         self.memory_provider = None
         self.baseline_memory = {}
         self.baseline_sampled_at = float('-inf')
@@ -103,6 +126,24 @@ class PruneProgress:
             if self.failure:
                 raise OSError(f'필수 진행 로그 저장 실패: {self.failure}')
             self.state.update(phase=phase, phase_count=count, path=str(path)[-4096:])
+            apply_fields = {'apply-scope-total': 'apply_scope_files', 'apply-scope-bytes': 'apply_scope_bytes',
+                            'apply-run-total': 'apply_run_files', 'apply-run-bytes': 'apply_run_bytes'}
+            if phase in apply_fields: self.state[apply_fields[phase]] = count
+            if phase in {'apply-finalize-scan', 'apply-finalize-history'}:
+                self.state.update(apply_finalize_baseline_seconds=count / 1000,
+                                  apply_finalize_baseline_source='prior_summary' if phase.endswith('history') else 'sql_scan_x2')
+            if phase == 'delete-total': self.state['apply_ready'] = True
+            if phase == 'apply-summary-start':
+                self.state.update(apply_finalizing=True, apply_summary_processed=0, apply_summary_total=None)
+                self.summary_started = time.monotonic()
+                self.summary_samples.clear()
+            elif phase == 'apply-summary-total':
+                self.state['apply_summary_total'] = count
+                self.summary_samples.append((0, time.monotonic()))
+            elif phase in {'apply-summary-records', 'apply-summary-complete'}:
+                self.state['apply_summary_processed'] = count
+                if phase == 'apply-summary-records': self.summary_samples.append((count, time.monotonic()))
+
             if phase in {'plan-initial', 'plan-reconstructed'}:
                 self.state.update(initial_json_files=count, initial_count_reconstructed=phase == 'plan-reconstructed')
             elif phase == 'plan-previous':
@@ -126,6 +167,8 @@ class PruneProgress:
         with self.lock:
             result = dict(self.state)
             samples = list(self.samples)
+            summary_samples = list(self.summary_samples)
+            summary_started = self.summary_started
         elapsed = max(0, current - self.started)
         result.update(current_time=datetime.now(KST).isoformat(), elapsed_seconds=round(elapsed, 2), elapsed_minutes=round(elapsed / 60, 2),
                       progress_percent=None, estimated_remaining_seconds=None, estimated_finish_at=None,
@@ -155,6 +198,8 @@ class PruneProgress:
         if result['phase'] == 'summary' and result['status'] == 'running':
             result.update(estimated_remaining_seconds=None, estimated_finish_at=None,
                           estimated_total_seconds=None, estimate_status='finalizing')
+        if result['operation'] == 'db-prune-apply':
+            self._apply_eta(result, summary_samples, summary_started, current, elapsed)
         if result['status'] in {'failed', 'interrupted'} or (result['status'] != 'running' and (total is None or processed < total)):
             result.update(estimated_remaining_seconds=None, estimated_finish_at=None,
                           estimated_total_seconds=None, estimate_status='stopped')
@@ -166,7 +211,41 @@ class PruneProgress:
                 self.baseline_memory = system_memory()
                 self.baseline_sampled_at = current
             result['memory'] = dict(self.baseline_memory)
+        result['estimated_total_minutes'] = round(result['estimated_total_seconds'] / 60, 2) if result['estimated_total_seconds'] is not None else None
         return result
+
+    def _apply_eta(self, result, samples, started, current, elapsed):
+        result['apply_stage'] = ('최종 결과 집계' if result.get('apply_finalizing') else
+                                 '파일 검증·삭제' if result.get('apply_ready') else '사전 점검·현재 DB 검증')
+        if result['status'] != 'running': return
+        remaining = result['estimated_remaining_seconds']
+        basis = 'recent_file_rate_plus_' + result.get('apply_finalize_baseline_source', 'unknown_summary')
+        if not result.get('apply_ready'):
+            remaining = None
+            basis = 'preparing_apply'
+        elif result.get('apply_finalizing'):
+            total, processed = result.get('apply_summary_total'), result.get('apply_summary_processed', 0)
+            baseline = result.get('apply_finalize_baseline_seconds')
+            if total is not None and processed >= total:
+                remaining = 0
+            elif len(samples) >= 2 and samples[-1][0] > samples[0][0]:
+                average = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0])
+                idle = max(0, current - samples[-1][1])
+                remaining = max(1, (total - processed) * average - idle) if idle <= max(30, average * 3) else None
+                basis = 'summary_stream_rate'
+            elif baseline is not None and started is not None and current - started <= baseline * 2:
+                remaining = max(1, baseline - (current - started))
+                basis = 'summary_baseline'
+            else:
+                remaining = None
+                basis = 'summary_collecting_samples'
+        elif remaining is not None:
+            baseline = result.get('apply_finalize_baseline_seconds')
+            remaining = remaining + baseline if baseline is not None else None
+        result.update(estimated_remaining_seconds=round(remaining, 2) if remaining is not None else None,
+                      estimated_finish_at=(datetime.now(KST) + timedelta(seconds=remaining)).isoformat() if remaining is not None else None,
+                      estimated_total_seconds=round(elapsed + remaining, 2) if remaining is not None else None,
+                      estimate_status=basis)
 
     def write(self):
         result = self.snapshot()
@@ -195,7 +274,9 @@ class PruneProgress:
         eta = result['estimated_finish_at'] or f"계산 대기({result['estimate_status']})"
         from prune_memory import memory_line
         memory = ' · ' + memory_line(result['memory']) if 'memory' in result else ''
-        overall = ''.join(' · ' + line for line in plan_lines(result))
+        overall = ''.join(' · ' + line for line in plan_lines(result) + apply_lines(result))
+        timing = apply_timing_line(result)
+        if timing: overall += ' · ' + timing
         print(f"{result['processed']:,} · [{result['current_time']}] {result['status']} · 시작 {result['started_at']} · {result['phase']}: {result['phase_count']:,}"
               f" · 처리 {result['processed']:,}/{result['total'] if result['total'] is not None else '?'} ({pct}){overall}"
               f" · 경과 {result['elapsed_minutes']:.2f}분 · 종료 예상 {eta} · {result['path']}{memory}", file=sys.stderr, flush=True)
@@ -216,7 +297,7 @@ class PruneProgress:
             self.state['status'] = status
             if result is not None:
                 self.state['result_summary'] = {key: result[key] for key in
-                    ('counts', 'reasons', 'reason_labels', 'total_json_files', 'remaining_json_files') if key in result}
+                    ('counts', 'reasons', 'reason_labels', 'total_json_files', 'remaining_json_files', 'deletion') if key in result}
 
     def __exit__(self, kind, value, traceback):
         self.stop.set()

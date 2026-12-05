@@ -1975,6 +1975,10 @@ DB 폴더 옆의 `<DB 이름>.retention/policy.json`에 설정을 저장하며 `
 
 ### DB prune 상태 조회 진행 화면과 최종 plan_id
 
+상태 조회가 끝나면 JSON 아래에 **삭제 대기 JSON 개수·예상 삭제 용량·누적 삭제 용량**을 사람이 읽기 쉬운 단위와 바이트로 다시 출력합니다. 마지막 줄의 `plan_id` 표시는 유지합니다. stdout JSON에서는 `deletion.pending_files`, `deletion.pending_bytes`, `deletion.pending_human`, `deletion.deleted_bytes`로 확인할 수 있습니다.
+
+예상 삭제 용량은 계획의 `pending`·`deleting` JSON 논리 크기 합계이며 보존 JSON은 제외합니다. 실제 삭제 때 재검증 결과가 달라지거나 파일이 이미 없거나 파일시스템에 스냅샷 등이 있으면 실제 확보되는 공간은 다를 수 있습니다. 사진 원본·관리 사진의 용량은 포함하지 않습니다.
+
 큰 계획 파일은 `db-prune-status`로 결과를 집계할 때도 시간이 걸립니다. 일반 터미널에서는 기본으로 상단 고정 화면을 표시하고 별도 heartbeat가 기본 5초마다 단계·경과 시간·RAM을 갱신합니다. 전체 개수를 확인하는 동안에는 `전체 수 확인 중`으로 표시하며, 확인 후에는 1,000개 단위로 실제 처리 건수·진행률·현재 집계 단계의 예상 종료 시간을 표시합니다. 개수 확인 전에는 퍼센트와 ETA를 임의로 계산하지 않습니다.
 
 ```bash
@@ -1985,6 +1989,27 @@ python3 apps/photo/photo_browser/cli.py db-prune-status \
 상태 조회는 계획을 읽기 전용으로 열고, 파일 수·용량·사유·샘플을 한 번의 제한된 배치 순회에서 집계합니다. 서버 종료·사진 해시 검사·삭제는 하지 않으며 조회용 진행 로그 파일도 만들지 않습니다. 파이프·파일 출력에서는 stdout JSON을 그대로 유지하고 진행 상황은 stderr에 표시합니다.
 
 상태 조회뿐 아니라 검사·삭제도 정상 반환하면 최종 줄에 `plan_id: 실제_ID`를 다시 출력합니다. 이 줄은 터미널 복원과 종료 알림 시도 후 **stderr**로 출력하므로, Bash 도우미와 `json.load` 등 stdout JSON 소비 방식은 유지됩니다. `--count-only`처럼 계획 ID가 없는 결과에는 표시하지 않습니다.
+
+### DB prune apply 진행률과 전체 완료 예상
+
+```bash
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-apply \
+  --plan "$PLAN" --confirm "$PLAN_ID" --server-stopped \
+  --progress-display pretty --progress-interval 5
+```
+
+상단 화면과 기존 진행 로그에 다음 정보를 표시합니다.
+
+- 이번 실행의 삭제 대상 개수·예상 JSON 용량 (`--max-files`를 쓰면 이번 한도에 맞춘 값)
+- 준비·현재 DB 검증, 파일 검증·삭제, 최종 결과 집계 단계
+- 파일 처리 건수·진행률과 최종 집계 자체의 처리 건수·진행률
+- 시작부터의 경과 시간, 전체 예상 소요 시간(분), 남은 시간(분), 작업 종료 예상 시각
+
+서버 정상 종료와 현재 DB·복구 참조 확인 중에도 기본 5초마다 갱신합니다. 준비 단계는 처리량을 예측할 근거가 없어 전체 ETA를 계산 대기로 표시합니다. 파일 처리가 시작되어 최근 완료 표본이 모이면 준비에 이미 쓴 시간과 남은 파일 처리 시간, 최종 집계 예상 시간을 합쳐 종료 시각을 계산합니다.
+
+최종 집계 예상은 이전 apply에서 측정한 시간이 있으면 재사용하고, 처음에는 이번 계획 통계 SQL 순회 시간의 2배를 초기 추정으로 사용합니다. 이는 보장 시간이 아닌 휴리스틱입니다. 최종 집계가 시작되면 실제 1,000개 배치의 처리 속도로 남은 시간을 다시 계산하며 오래 멈춘 I/O에서는 ETA를 해제하고 재산정을 기다립니다. 파일 진행률이 100%여도 최종 결과 집계가 남아 있으면 전체 작업은 아직 끝난 것이 아닙니다. Telegram 전송 대기는 별도이며 최대 15초가 추가될 수 있습니다.
+
+진행 로그에는 `apply_scope_files`, `apply_scope_bytes`, `apply_run_files`, `apply_run_bytes`, `apply_stage`, `apply_summary_total`, `apply_summary_processed`, `apply_finalize_baseline_source`, `estimated_total_seconds`, `estimated_total_minutes`, `estimated_remaining_seconds`, `estimated_finish_at`을 기록합니다. 기존 로그 순환 개수·용량 제한은 유지합니다. 완료 요약의 용량은 실제 계획 상태를 다시 집계한 결과입니다.
 
 ### DB prune 대상 JSON 개수만 확인
 

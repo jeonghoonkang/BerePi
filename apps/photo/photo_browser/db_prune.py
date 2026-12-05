@@ -242,9 +242,10 @@ class DiskItems:
 
 
 @contextmanager
-def working_context(db, maximum, progress, memory_budget_mib):
+def working_context(db, maximum, progress, memory_budget_mib, prepare=None):
     memory = AdaptiveMemory(memory_budget_mib)
     if hasattr(progress, 'set_memory_provider'): progress.set_memory_provider(memory.snapshot)
+    if prepare is not None: prepare()
     # Scratch indexes are rebuilt under the offline lock on every invocation;
     # the durable plan remains independently resumable after a crash.
     with tempfile.TemporaryDirectory(prefix='photo-db-prune-') as temporary:
@@ -505,9 +506,11 @@ def summary(connection, path, progress=None):
             processed += len(batch)
             progress('status-records', processed, str(path))
         progress('status-complete', processed, str(path))
+    from prune_capacity import deletion_summary
     command = [sys.executable, str(Path(__file__).with_name('cli.py')), '--db', meta['db'], 'db-prune-apply',
                '--plan', str(Path(path).resolve()), '--server-stopped', '--confirm', meta['plan_id']]
     return {**meta, 'plan': str(Path(path).resolve()), 'counts': counts, 'reasons': reasons,
+            'deletion': deletion_summary(counts),
             'reason_labels': {reason: REASONS.get(reason, reason) for reason in reasons},
             'next_steps': ['현재 DB·소스·managed 파일이 변경되지 않도록 서버 종료 상태를 유지하세요.',
                            'counts.pending와 samples를 확인하세요. 삭제할 파일 수와 논리 용량입니다.',
@@ -685,7 +688,31 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
         if meta['db'] != str(db) or confirm != meta['plan_id']:
             raise ValueError('DB 경로와 --confirm 계획 ID를 정확히 지정하세요.')
         if progress: progress('waiting-server', 0, str(db))
-        with offline(db, stopped, stop_timeout, automatic=automatic), working_context(db, meta['maximum'], progress, memory_budget_mib) as context:
+        totals = {}
+        def prepare_apply():
+            if progress: progress('delete-counting', 0, str(plan))
+            started = time.monotonic()
+            row = connection.execute("SELECT COUNT(*),COALESCE(SUM(CASE WHEN verdict='eligible' AND state IN ('pending','deleting') THEN 1 ELSE 0 END),0),"
+                                     "COALESCE(SUM(CASE WHEN verdict='eligible' AND state IN ('pending','deleting') THEN size ELSE 0 END),0) FROM files").fetchone()
+            totals.update(rows=row[0], files=row[1], bytes=row[2])
+            run_bytes = row[2]
+            if max_files and row[1] > max_files:
+                run_bytes = connection.execute("SELECT COALESCE(SUM(size),0) FROM (SELECT size FROM files WHERE verdict='eligible' "
+                                               "AND state IN ('pending','deleting') LIMIT ?)", (max_files,)).fetchone()[0]
+            # Previous measured finalization is preferable; SQL scan x2 is an
+            # explicitly marked first-run heuristic, refined during finalization.
+            baseline = meta.get('last_apply_summary_seconds')
+            if not isinstance(baseline, (float, int)) or baseline < 0:
+                baseline = max(.1, (time.monotonic() - started) * 2)
+                source = 'apply-finalize-scan'
+            else:
+                source = 'apply-finalize-history'
+            if progress:
+                for phase, value in (('apply-scope-total', row[1]), ('apply-scope-bytes', row[2]),
+                                     ('apply-run-total', min(row[1], max_files) if max_files else row[1]),
+                                     ('apply-run-bytes', run_bytes), (source, round(baseline * 1000))):
+                    progress(phase, value, str(plan))
+        with offline(db, stopped, stop_timeout, automatic=automatic), working_context(db, meta['maximum'], progress, memory_budget_mib, prepare_apply) as context:
             progress = context.progress
             if context.fingerprint != meta['fingerprint']:
                 raise ValueError('현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')
@@ -693,7 +720,7 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
             set_meta(connection, 'status', 'applying'); connection.commit()
             count, partial = 0, False
             try:
-                total = connection.execute("SELECT COUNT(*) FROM files WHERE verdict='eligible' AND state IN ('pending','deleting')").fetchone()[0]
+                total = totals['files']
                 if progress: progress('delete-total', min(total, max_files) if max_files else total, str(plan))
                 cursor = connection.execute("SELECT path,sha,state,file_signature,dependency_group FROM files WHERE verdict='eligible' AND state IN ('pending','deleting')")
                 while True:
@@ -717,6 +744,8 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                             before = signature(info)
                             if automatic and planned_signature != cache.encoded_signature(info):
                                 connection.execute("UPDATE files SET state='kept_after_change',reason='json_changed_after_plan' WHERE path=?", (relative,))
+                                count += 1
+                                if progress: progress('delete', count, relative)
                                 continue
                             ids = None
                             if not reverify_all and before[1] and planned_signature == cache.encoded_signature(info) and group is not None:
@@ -744,8 +773,17 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                 partial = True
             set_meta(connection, 'last_apply_verification', dict(cache.stats))
             set_meta(connection, 'status', 'partial_apply' if partial else 'completed'); connection.commit()
-            if progress: progress('summary', count, str(plan))
-            return summary(connection, plan)
+            started = time.monotonic()
+            if progress: progress('apply-summary-start', 0, str(plan))
+            def summary_progress(phase, number, path):
+                if phase == 'status-total': progress('apply-summary-total', number, str(plan))
+                elif phase == 'status-records': progress('apply-summary-records', number, str(plan))
+                elif phase == 'status-complete': progress('apply-summary-complete', number, str(plan))
+            result = summary(connection, plan, summary_progress if progress else None)
+            duration = time.monotonic() - started
+            set_meta(connection, 'last_apply_summary_seconds', duration); connection.commit()
+            result['last_apply_summary_seconds'] = duration
+            return result
     finally:
         connection.close()
 

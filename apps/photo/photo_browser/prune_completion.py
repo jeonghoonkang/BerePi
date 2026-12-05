@@ -32,6 +32,8 @@ def completion_text(activity, values):
         lines.append(f"누적 처리: {state['cumulative_json_files']:,}개 · 남은 {state['remaining_json_files']:,}개")
     for key, label in (('total_json_files', '전체 JSON'), ('remaining_json_files', '남은 JSON')):
         if key in summary: lines.append(f"{label}: {summary[key]:,}개")
+    from prune_capacity import capacity_lines
+    lines.extend(capacity_lines(summary))
     labels = {'pending': '삭제 대기', 'kept': '보존', 'kept_after_change': '변경 확인 후 보존',
               'deleted': '삭제', 'deleting': '삭제 진행 중', 'already_missing': '이미 없음',
               'recovered_deleted': '삭제 복구 확인'}

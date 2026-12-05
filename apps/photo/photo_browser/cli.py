@@ -186,6 +186,9 @@ def main(argv=None):
     with execution(args.db, 'cli', args.command, notify=notify, command=command) as activity:
         activity.code = dispatch(args, parser, info, activity)
     if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-status'}:
+        from prune_capacity import capacity_lines
+        for line in capacity_lines(activity.result or {}):
+            print(line, file=sys.stderr, flush=True)
         plan_id = (activity.result or {}).get('plan_id')
         if plan_id:
             print(f'plan_id: {plan_id}', file=sys.stderr, flush=True)

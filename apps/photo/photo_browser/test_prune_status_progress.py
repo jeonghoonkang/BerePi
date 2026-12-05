@@ -111,6 +111,8 @@ class PruneStatusTests(unittest.TestCase):
                 code = main(['--db', str(root / 'db'), 'db-prune-status', '--plan', str(plan), '--progress-display', 'pretty'])
             self.assertEqual(code, 0, err.getvalue())
             self.assertEqual(json.loads(out.getvalue())['plan_id'], 'copy-this-plan-id')
+            self.assertEqual(json.loads(out.getvalue())['deletion']['pending_bytes'], 42)
+            self.assertIn('예상 삭제 용량 42.00 B', err.getvalue())
             self.assertNotIn('\033', out.getvalue())
             self.assertEqual(err.getvalue().splitlines()[-1], 'plan_id: copy-this-plan-id')
             self.assertFalse(any(root.glob('*.progress.log')))
