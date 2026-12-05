@@ -13,7 +13,7 @@ docker info
 저장소 루트에서 Photo Browser를 시작합니다.
 
 ```bash
-python3 apps/photo_browser/app.py \
+python3 apps/photo/photo_browser/app.py \
   --host 0.0.0.0 --port 7078 --root / \
   --nominatim-docker
 ```
@@ -44,7 +44,7 @@ Photo Browser 웹서버는 Nominatim 준비를 기다리지 않고 시작하므�
 DB 구축 완료가 확인되면 `기존 DB 및 가져오기 완료 표시 확인 · 재다운로드 없이 시작 가능`을 출력합니다. DB가 없거나 미완료 상태이면 다운로드·최초 구축 필요 여부를 안내합니다. 사전 점검을 통과하면 **`사전 점검이 완료되어 실행 준비가 되었습니다. Nominatim 실행을 시작합니다.`**를 출력합니다. 이 메시지는 사전 조건 점검 완료를 뜻하며, 실제 서비스 준비 완료는 상태 API 검사 후 별도로 출력합니다. 이미 실행 중인 컨테이너는 재사용 메시지를 표시합니다. DB 파일이 손상되었는지까지 이 사전 검사로 보장하지는 않습니다.
 
 ```bash
-python3 apps/photo_browser/app.py \
+python3 apps/photo/photo_browser/app.py \
   --nominatim-docker \
   --nominatim-image mediagis/nominatim:5.3 \
   --nominatim-volume photo-browser-korea \
@@ -103,24 +103,24 @@ Photo Browser 없이 지도 다운로드·DB 가져오기·조회 API까지 실�
 
 ```bash
 # .env 생성: 임의의 DB 암호를 생성하고 파일 권한을 0600으로 설정
-python3 apps/photo_browser/nominatim/docker_service.py init
+python3 apps/photo/photo_browser/nominatim/docker_service.py init
 
 # 필요한 경우 nominatim/.env에서 포트·지도 URL·자원 설정을 편집한 뒤 실행
-python3 apps/photo_browser/nominatim/docker_service.py up
-python3 apps/photo_browser/nominatim/docker_service.py logs
+python3 apps/photo/photo_browser/nominatim/docker_service.py up
+python3 apps/photo/photo_browser/nominatim/docker_service.py logs
 # 로그 보기 종료는 Ctrl+C; 컨테이너는 계속 실행됨
-python3 apps/photo_browser/nominatim/docker_service.py check
+python3 apps/photo/photo_browser/nominatim/docker_service.py check
 ```
 
 `up`은 백그라운드 실행 요청입니다. 최초 실행은 이미지와 지도 다운로드 및 DB 가져오기에 시간이 걸립니다. `check`가 **지도 DB 준비 완료**를 출력하고 종료 코드 0을 반환해야 조회할 수 있습니다. 가져오기 중에는 준비 검사가 실패하며, 오래 걸리면 Docker health 상태가 `unhealthy`로 표시될 수 있습니다. `logs`로 실제 진행·오류를 확인하세요. Docker health 검사는 HTTP 응답뿐 아니라 Nominatim의 `status: 0`도 확인합니다.
 
 ```bash
-python3 apps/photo_browser/nominatim/docker_service.py status
-python3 apps/photo_browser/nominatim/docker_service.py stop
-python3 apps/photo_browser/nominatim/docker_service.py up
-python3 apps/photo_browser/nominatim/docker_service.py restart
+python3 apps/photo/photo_browser/nominatim/docker_service.py status
+python3 apps/photo/photo_browser/nominatim/docker_service.py stop
+python3 apps/photo/photo_browser/nominatim/docker_service.py up
+python3 apps/photo/photo_browser/nominatim/docker_service.py restart
 # 컨테이너·네트워크 제거, 지도 DB 볼륨은 보존
-python3 apps/photo_browser/nominatim/docker_service.py down
+python3 apps/photo/photo_browser/nominatim/docker_service.py down
 ```
 
 DB는 Compose 프로젝트 `photo-browser-nominatim`의 `map-data` 영구 볼륨에 저장됩니다. `down` 후 `up`, 컨테이너 재생성 시에도 완료된 DB를 재사용합니다. `docker compose down -v`나 볼륨 삭제는 데이터를 지우므로 사용하지 마세요. `.env`만 복사해서는 DB가 옮겨지지 않습니다. Photo Browser의 사진 백업에도 이 Docker 볼륨은 포함되지 않습니다. 가져오기를 중간에 중단한 DB는 정상 완료 DB와 다르므로 로그를 확인하고 복구 여부를 판단해야 합니다.
@@ -141,7 +141,7 @@ DB는 Compose 프로젝트 `photo-browser-nominatim`의 `map-data` 영구 볼륨
 직접 Compose로 실행할 수도 있습니다.
 
 ```bash
-cd apps/photo_browser/nominatim
+cd apps/photo/photo_browser/nominatim
 docker compose --env-file .env -f compose.yaml up -d
 docker compose --env-file .env -f compose.yaml ps --all
 docker compose --env-file .env -f compose.yaml down
@@ -151,7 +151,7 @@ Docker 서비스가 준비된 뒤 Photo Browser를 실행하세요. 별도 서�
 
 ```bash
 PHOTO_BROWSER_REVERSE_GEOCODER_URL=http://127.0.0.1:8080/reverse \
-  python3 apps/photo_browser/app.py
+  python3 apps/photo/photo_browser/app.py
 ```
 
 다른 서비스가 8080 포트를 사용 중이면 `.env`의 `HTTP_PORT`를 변경하고 위 조회 주소도 같은 포트로 맞추세요. 독립 Compose 서비스의 DB 볼륨은 Photo Browser의 `--nominatim-docker` 볼륨과 별개입니다.

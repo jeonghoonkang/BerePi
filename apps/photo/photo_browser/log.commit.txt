@@ -1,3 +1,9 @@
+2026-12-05  Photo Browser 하위 디렉토리 경로 복구
+
+    Photo Browser 파일을 apps/photo/photo_browser로 이동하고 category와 forks는
+    apps/photo 아래에 유지했다. 실행·설치·테스트 문서와 참고 경로를 새 위치로 정리했다.
+    기존 로컬 가상환경 및 실행 로그도 Photo Browser와 함께 이동했다.
+
 2026-12-05  사진 앱 경로 통합 및 이미지 분류 코드 도입
 
     apps/photo_browser를 apps/photo로 이동했다.

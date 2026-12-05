@@ -20,7 +20,7 @@
 웹의 `소스·스캔·병합` 화면에서 디렉토리를 등록하거나, 실행 시 `--directory`를 여러 번 지정합니다.
 
 ```bash
-python apps/photo_browser/app.py \
+python apps/photo/photo_browser/app.py \
   --root /data --db /data/photo_db \
   --directory /data/photos \
   --directory /data/phone \

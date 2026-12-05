@@ -170,21 +170,21 @@ ZIP 최상위의 `manifest.json`은 백업 전체의 설명서이자 파일 검�
 가상환경이 없다면 먼저 준비합니다.
 
 ```bash
-python3 -m venv apps/photo_browser/.venv
-apps/photo_browser/.venv/bin/pip install -r apps/photo_browser/requirements.txt
+python3 -m venv apps/photo/photo_browser/.venv
+apps/photo/photo_browser/.venv/bin/pip install -r apps/photo/photo_browser/requirements.txt
 ```
 
 설정 확인:
 
 ```bash
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   --db /data/photo-library/db --root /data config
 ```
 
 ZIP 백업 생성:
 
 ```bash
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   --db /data/photo-library/db --root /data \
   backup --format zip --destination /backup/photo-library-20261022.zip
 ```
@@ -209,7 +209,7 @@ apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
 백업 ZIP을 별도로 압축 해제하지 않고 검증합니다.
 
 ```bash
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   backup-check --backup /backup/photo-library-20261022.zip
 ```
 
@@ -230,7 +230,7 @@ ZIP은 파일 하나 전체를 옮깁니다. 폴더 형식이라면 `manifest.js
 복원할 경로의 상위 디렉토리에 쓰기 권한과 공간이 있어야 합니다. 예제의 `/data/restored-photos`는 **아직 존재하지 않는 새 디렉토리**여야 합니다. 백업 ZIP과 복원 경로는 서로 포함되지 않아야 합니다.
 
 ```bash
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   restore --backup /backup/photo-library-20261022.zip \
   --destination /data/restored-photos
 ```
@@ -278,14 +278,14 @@ apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
 설정 확인:
 
 ```bash
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   --db /data/restored-photos/db --root /data/restored-photos config
 ```
 
 서버 실행:
 
 ```bash
-apps/photo_browser/.venv/bin/python apps/photo_browser/app.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/app.py \
   --root /data/restored-photos \
   --db /data/restored-photos/db \
   --directory /data/restored-photos/managed
@@ -327,16 +327,16 @@ apps/photo_browser/.venv/bin/python apps/photo_browser/app.py \
 
 ```powershell
 # ZIP 백업
-.\apps\photo_browser\.venv\Scripts\python.exe apps/photo_browser/cli.py --db E:/photo_db --root E:/ backup --destination F:/backups/photo-library-20261022.zip
+.\apps\photo\photo_browser\.venv\Scripts\python.exe apps/photo/photo_browser/cli.py --db E:/photo_db --root E:/ backup --destination F:/backups/photo-library-20261022.zip
 
 # 검증
-.\apps\photo_browser\.venv\Scripts\python.exe apps/photo_browser/cli.py backup-check --backup F:/backups/photo-library-20261022.zip
+.\apps\photo\photo_browser\.venv\Scripts\python.exe apps/photo/photo_browser/cli.py backup-check --backup F:/backups/photo-library-20261022.zip
 
 # 새 경로로 복원. E:/restored-photos는 존재하지 않아야 함
-.\apps\photo_browser\.venv\Scripts\python.exe apps/photo_browser/cli.py restore --backup F:/backups/photo-library-20261022.zip --destination E:/restored-photos
+.\apps\photo\photo_browser\.venv\Scripts\python.exe apps/photo/photo_browser/cli.py restore --backup F:/backups/photo-library-20261022.zip --destination E:/restored-photos
 
 # 복원한 DB로 실행
-.\apps\photo_browser\.venv\Scripts\python.exe apps/photo_browser/app.py --root E:/restored-photos --db E:/restored-photos/db --directory E:/restored-photos/managed
+.\apps\photo\photo_browser\.venv\Scripts\python.exe apps/photo/photo_browser/app.py --root E:/restored-photos --db E:/restored-photos/db --directory E:/restored-photos/managed
 ```
 
 ## 13. 폴더 형식으로 백업하기
@@ -344,14 +344,14 @@ apps/photo_browser/.venv/bin/python apps/photo_browser/app.py \
 압축하지 않는 디렉토리 백업도 사용할 수 있습니다. 아래 백업 디렉토리는 미리 만들지 않습니다.
 
 ```bash
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   --db /data/photo-library/db --root /data \
   backup --format directory --destination /backup/photo-library-20261022
 
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   backup-check --backup /backup/photo-library-20261022
 
-apps/photo_browser/.venv/bin/python apps/photo_browser/cli.py \
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/cli.py \
   restore --backup /backup/photo-library-20261022 \
   --destination /data/restored-photos
 ```

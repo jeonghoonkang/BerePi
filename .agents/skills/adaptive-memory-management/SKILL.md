@@ -57,7 +57,7 @@ description: 대용량 처리 소프트웨어에 자동 메모리 예산, 적응
 
 ## 참고 구현과 근거
 
-이 저장소에서는 `apps/photo_browser/prune_memory.py`, `apps/photo_browser/db_prune.py` 및 관련 `test_prune_memory.py`, `test_db_prune.py`가 적용 예시다. 다른 프로젝트에 사용할 때 파일이 없으면 자체 구현하며 Photo Browser에 종속시키지 않는다.
+이 저장소에서는 `apps/photo/photo_browser/prune_memory.py`, `apps/photo/photo_browser/db_prune.py` 및 관련 `test_prune_memory.py`, `test_db_prune.py`가 적용 예시다. 다른 프로젝트에 사용할 때 파일이 없으면 자체 구현하며 Photo Browser에 종속시키지 않는다.
 
 - [Linux /proc 지표](https://docs.kernel.org/filesystems/proc.html)
 - [cgroup v2 메모리 제어](https://docs.kernel.org/admin-guide/cgroup-v2.html)

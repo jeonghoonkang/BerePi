@@ -76,7 +76,7 @@ class ServerRestartTests(unittest.TestCase):
             self.assertEqual(job['status'], 'stopped')
 
     def test_captured_python_flags_cwd_environment_and_safe_exec(self):
-        original = ['python3', '-u', '-X', 'utf8', 'apps/photo_browser/app.py', '--port', '7007']
+        original = ['python3', '-u', '-X', 'utf8', 'apps/photo/photo_browser/app.py', '--port', '7007']
         with patch('server_restart.sys.orig_argv', original), patch.dict(os.environ, {'RESTART_TEST_MARKER': 'initial'}):
             restart = ServerRestart()
             restart.capture()
