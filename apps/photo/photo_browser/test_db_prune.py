@@ -303,6 +303,13 @@ class DBPruneTests(unittest.TestCase):
         self.prepare(progress=lambda *args: events.append(args))
         self.assertIn(('prep-total-files', len(references) + len(chunks), str(self.db)), events)
         self.assertIn(('prep-total-bytes', total_bytes, str(self.db)), events)
+        from prune_capacity import allocated_size
+        allocated = sum(allocated_size(path.stat())[0] for path in references + chunks)
+        duplicates = [path for path in references if path.relative_to(self.db).parts[0] == 'duplicates']
+        self.assertIn(('prep-total-allocated', allocated, str(self.db)), events)
+        self.assertIn(('prep-duplicates-files', len(duplicates), str(self.db)), events)
+        self.assertIn(('prep-duplicates-allocated', sum(allocated_size(path.stat())[0] for path in duplicates), str(self.db)), events)
+        self.assertIn(('prep-file-bytes', large.stat().st_size, 'duplicates/large.json'), events)
         work = [count for phase, count, _ in events if phase == 'prep-work']
         self.assertEqual(work, sorted(work))
         self.assertEqual(work[-1], total_bytes)

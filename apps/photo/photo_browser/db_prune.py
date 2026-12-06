@@ -308,10 +308,16 @@ class Context:
         connection.execute('CREATE TABLE current(path TEXT PRIMARY KEY, size INTEGER) WITHOUT ROWID')
         connection.execute('CREATE TABLE refs(path TEXT PRIMARY KEY, size INTEGER) WITHOUT ROWID')
         progress('prep-discovery', 0, str(self.db))
-        current_files = current_bytes = 0
+        from prune_capacity import allocated_size
+        current_files = current_bytes = allocated_bytes = 0
+        allocation_estimated = False
         for path in self.audit.current:
             self.protected.add(reference_key(path))
-            size = self.audit.safe_file(path).stat().st_size
+            info = self.audit.safe_file(path).stat()
+            size = info.st_size
+            disk_bytes, estimated = allocated_size(info)
+            allocated_bytes += disk_bytes
+            allocation_estimated |= estimated
             current_files += 1; current_bytes += size
             connection.execute('INSERT INTO current VALUES (?,?)', (path, size))
             progress('discovering-references', current_files, path)
@@ -319,6 +325,7 @@ class Context:
         self.audit.current.clear()
         self.audit.manifest = None
         reference_files = reference_bytes = 0
+        duplicate_files = duplicate_bytes = duplicate_allocated = 0
         discovered = current_files
         def inventory(path):
             nonlocal discovered
@@ -328,9 +335,20 @@ class Context:
             if path.suffix.lower() in {'.json', '.jsonl'}:
                 connection.execute('INSERT INTO refs VALUES (?,?)', (path.relative_to(self.db).as_posix(), info.st_size))
                 reference_files += 1; reference_bytes += info.st_size
+                disk_bytes, estimated = allocated_size(info)
+                allocated_bytes += disk_bytes
+                allocation_estimated |= estimated
+                if path.relative_to(self.db).parts[0] == 'duplicates':
+                    duplicate_files += 1
+                    duplicate_bytes += info.st_size
+                    duplicate_allocated += disk_bytes
         connection.commit()
         progress('prep-total-files', current_files + reference_files, str(self.db))
         progress('prep-total-bytes', current_bytes + reference_bytes, str(self.db))
+        for phase, value in (('prep-total-allocated', allocated_bytes), ('prep-allocation-estimated', int(allocation_estimated)),
+                             ('prep-duplicates-files', duplicate_files), ('prep-duplicates-bytes', duplicate_bytes),
+                             ('prep-duplicates-allocated', duplicate_allocated)):
+            progress(phase, value, str(self.db))
         completed_files = completed_bytes = 0
         progress('prep-reference-start', 0, str(self.db))
         def reference_read(size):
@@ -342,6 +360,7 @@ class Context:
             relative = path.relative_to(self.db).as_posix()
             if progress: progress('references', len(self.protected), relative)
             before = signature(path.stat())
+            progress('prep-file-bytes', before[2], relative)
             fingerprint.update(relative.encode()); fingerprint.update(b'\0' + str(before[2]).encode() + b'\0')
             for value in strings(path, maximum, fingerprint, reference_read):
                 value = value.replace('\\', '/')
@@ -359,6 +378,7 @@ class Context:
             if progress: progress('references', len(self.protected), relative)
         progress('prep-current-start', 0, str(self.db))
         for relative, inventory_size in connection.execute('SELECT path,size FROM current ORDER BY path'):
+            progress('prep-file-bytes', inventory_size, relative)
             if progress: progress('current', len(self.items), relative)
             data = self.audit.read_bytes(relative)
             fingerprint.update(relative.encode()); fingerprint.update(hashlib.sha256(data).digest())

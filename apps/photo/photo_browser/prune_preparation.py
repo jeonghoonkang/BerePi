@@ -14,6 +14,7 @@ class PreparationProgress:
         self.label = '계획·삭제 대상 확인'
         self.discovered = self.files = self.items = self.work = 0
         self.total_files = self.total_bytes = None
+        self.capacity = {}
         self.samples = deque(maxlen=100)
 
     def _stage(self, step, label, now):
@@ -22,8 +23,15 @@ class PreparationProgress:
             self.samples.append((self.work, now))
         self.step, self.label = step, label
 
-    def update(self, phase, count, now):
+    def update(self, phase, count, now, path=None):
         if self.finished is not None: return
+        fields = {'prep-total-allocated': 'prep_allocated_bytes', 'prep-duplicates-files': 'prep_duplicates_files',
+                  'prep-duplicates-bytes': 'prep_duplicates_bytes', 'prep-duplicates-allocated': 'prep_duplicates_allocated_bytes',
+                  'prep-file-bytes': 'prep_current_file_bytes'}
+        if phase in fields:
+            self.capacity[fields[phase]] = count
+            if phase == 'prep-file-bytes': self.capacity['prep_current_file'] = path
+        elif phase == 'prep-allocation-estimated': self.capacity['prep_allocation_estimated'] = bool(count)
         if phase == 'prep-discovery': self._stage(2, '검증 목록 수집', now)
         elif phase == 'discovering-references': self.discovered = count
         elif phase == 'prep-total-files': self.total_files = count
@@ -63,7 +71,7 @@ class PreparationProgress:
                     remaining = max(1, (self.total_bytes - self.work) * duration / units - idle)
                     basis = 'recent_byte_work_rate'
                 else: basis = 'long_running_step'
-        return dict(prep_step=self.step, prep_steps=4, prep_label=self.label,
+        return dict(self.capacity, prep_step=self.step, prep_steps=4, prep_label=self.label,
                     prep_discovered_paths=self.discovered, prep_processed_files=self.files,
                     prep_total_files=self.total_files, prep_processed_bytes=self.work, prep_total_bytes=self.total_bytes,
                     prep_items_processed=self.items, prep_percent=percent, prep_completed=self.finished is not None,
@@ -82,10 +90,23 @@ def preparation_lines(state):
     if state.get('operation') != 'db-prune-apply' or 'prep_step' not in state: return []
     if not preparing(state):
         if not state.get('prep_completed'): return []
-        return [f"사전 검증 완료 · 소요 {state['prep_elapsed_seconds'] / 60:.2f}분 · 파일 {state['prep_processed_files']:,}개"]
+        disk = state.get('prep_allocated_bytes')
+        suffix = ' · 디스크 ' + ('~' if state.get('prep_allocation_estimated') else '') + human_bytes(disk) if disk is not None else ''
+        return [f"사전 검증 완료 · 소요 {state['prep_elapsed_seconds'] / 60:.2f}분 · 파일 {state['prep_processed_files']:,}개{suffix}"]
     total = state.get('prep_total_files')
     if total is None: return [f"검증 목록 확인 경로 {state['prep_discovered_paths']:,}개 · 경과 {state['prep_elapsed_seconds'] / 60:.2f}분"]
-    return [f"사전 검증 파일 {state['prep_processed_files']:,}/{total:,}개 · 현재 DB 항목 {state['prep_items_processed']:,}개"]
+    lines = [f"사전 검증 파일 {state['prep_processed_files']:,}/{total:,}개 · 현재 DB 항목 {state['prep_items_processed']:,}개"]
+    disk = state.get('prep_allocated_bytes')
+    if disk is not None:
+        prefix = '~' if state.get('prep_allocation_estimated') else ''
+        lines.append(f"사전 검증 용량: 논리 {human_bytes(state['prep_total_bytes'])} · 디스크 {prefix}{human_bytes(disk)}")
+        duplicates = state.get('prep_duplicates_allocated_bytes')
+        details = []
+        if duplicates is not None: details.append(f"duplicates JSON 디스크 {prefix}{human_bytes(duplicates)}")
+        if state.get('prep_current_file_bytes') is not None:
+            details.append('현재 파일 ' + human_bytes(state['prep_current_file_bytes']))
+        if details: lines.append(' · '.join(details))
+    return lines
 
 
 def preparation_header(state):

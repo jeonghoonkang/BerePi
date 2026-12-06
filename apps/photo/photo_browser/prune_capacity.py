@@ -2,6 +2,12 @@
 from db_audit import human_bytes
 
 
+def allocated_size(info):
+    """du-style allocated bytes; report a logical fallback when unsupported."""
+    blocks = getattr(info, 'st_blocks', None)
+    return (info.st_size, True) if blocks is None or blocks < 0 else (blocks * 512, False)
+
+
 def deletion_summary(counts):
     def amount(states, field): return sum(counts.get(state, {}).get(field, 0) or 0 for state in states)
     pending_bytes = amount(('pending', 'deleting'), 'bytes')

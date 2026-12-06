@@ -144,7 +144,7 @@ class PruneProgress:
                 raise OSError(f'필수 진행 로그 저장 실패: {self.failure}')
             self.state.update(phase=phase, phase_count=count, path=str(path)[-4096:])
             if self.preparation is not None:
-                self.preparation.update(phase, count, time.monotonic())
+                self.preparation.update(phase, count, time.monotonic(), str(path))
             apply_fields = {'apply-scope-total': 'apply_scope_files', 'apply-scope-bytes': 'apply_scope_bytes',
                             'apply-run-total': 'apply_run_files', 'apply-run-bytes': 'apply_run_bytes',
                             'apply-previous-total': 'apply_previous_processed_files',

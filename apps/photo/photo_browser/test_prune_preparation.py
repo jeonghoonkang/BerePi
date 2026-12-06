@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from prune_preparation import PreparationProgress, preparation_header
+from prune_preparation import PreparationProgress, preparation_header, preparation_lines
 from prune_progress import PruneProgress, KST
 from prune_terminal import PruneTerminal
 
@@ -71,12 +71,17 @@ class PreparationTests(unittest.TestCase):
                     monitor('prep-discovery', 0, 'db')
                     monitor('prep-total-files', 20, 'db')
                     monitor('prep-total-bytes', 2 * 1024 * 1024, 'db')
+                    monitor('prep-total-allocated', 1024 * 1024, 'db')
+                    monitor('prep-duplicates-allocated', 4096, 'db')
+                    monitor('prep-file-bytes', 2048, 'large.json')
                     monitor('prep-reference-start', 0, 'db')
                     threading.Event().wait(.02)
                     monitor('prep-work', 1024 * 1024, 'large.json')
                     monitor('prep-files', 10, 'large.json')
                     threading.Event().wait(.07)  # Independent heartbeat with no callbacks.
                     state = json.loads(monitor.path.read_text())
+                    self.assertEqual(state['prep_allocated_bytes'], 1024 * 1024)
+                    self.assertEqual(state['prep_current_file_bytes'], 2048)
                     self.assertEqual(state['processed'], 0)
                     self.assertIsNone(state['total'])
                     self.assertEqual(state['prep_percent'], 50)
@@ -85,10 +90,34 @@ class PreparationTests(unittest.TestCase):
             text = out.getvalue()
         self.assertIn('사전 검증 종료 예상:', text)
         self.assertIn('50.00%', text)
+        self.assertIn('duplicates JSON 디스크', text)
+        self.assertIn('현재 파일 2.00 KiB', text)
         self.assertIn('사전 검증 예상 소요', text)
         self.assertIn('1.00 MiB ·', text)
         self.assertIn('사전 검증 파일 10/20개', text)
         self.assertNotIn('처리 0/?', text)
+
+    def test_capacity_distinguishes_logical_allocated_and_current_file_sizes(self):
+        from types import SimpleNamespace
+        from prune_capacity import allocated_size
+        self.assertEqual(allocated_size(SimpleNamespace(st_size=8192, st_blocks=2)), (1024, False))
+        self.assertEqual(allocated_size(SimpleNamespace(st_size=8192, st_blocks=0)), (0, False))
+        self.assertEqual(allocated_size(SimpleNamespace(st_size=8192)), (8192, True))
+        tracker = PreparationProgress(0)
+        for phase, count in [('prep-total-files', 5), ('prep-total-bytes', 8192),
+                             ('prep-total-allocated', 4096), ('prep-allocation-estimated', 1),
+                             ('prep-duplicates-files', 2), ('prep-duplicates-bytes', 4096),
+                             ('prep-duplicates-allocated', 2048), ('prep-file-bytes', 1024)]:
+            tracker.update(phase, count, 1, 'duplicates/current.json')
+        state = dict(tracker.snapshot(2, KST), operation='db-prune-apply')
+        text = '\n'.join(preparation_lines(state))
+        self.assertIn('논리 8.00 KiB · 디스크 ~4.00 KiB', text)
+        self.assertIn('duplicates JSON 디스크 ~2.00 KiB · 현재 파일 1.00 KiB', text)
+        self.assertEqual(state['prep_current_file'], 'duplicates/current.json')
+        self.assertEqual(state['prep_duplicates_files'], 2)
+        tracker.update('prep-complete', 5, 3)
+        completed = dict(tracker.snapshot(4, KST), operation='db-prune-apply', apply_ready=True)
+        self.assertIn('디스크 ~4.00 KiB', preparation_lines(completed)[0])
 
     def test_stopped_operation_drops_future_preparation_eta(self):
         with tempfile.TemporaryDirectory() as folder:
