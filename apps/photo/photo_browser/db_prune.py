@@ -30,6 +30,7 @@ REASONS = {'verified': '현재 DB 정보 및 실제 소스·managed SHA-256 일�
            'invalid_or_empty_chunk': '미디어 JSON 형식 오류 또는 빈 청크',
            'source_not_verified': '실제 로컬 원본의 존재·SHA-256을 확인할 수 없음 (원격 포함)',
            'managed_not_verified': '현재 managed의 존재·SHA-256을 확인할 수 없음',
+           'missing_during_refresh': '계획 갱신 중 후보 파일이 없음을 확인',
            'unreadable_or_invalid_json': 'JSON 읽기·형식·읽기 한도 문제', 'json_changed_after_plan': '계획 후 과거 JSON 내용 변경'}
 
 
@@ -641,6 +642,8 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
     db = Path(db).expanduser().resolve()
     if not db.is_dir(): raise ValueError('DB 디렉토리가 없습니다.')
     plan = validate_plan_path(db, plan)
+    if not resume and plan.exists():
+        raise ValueError('계획 파일이 이미 있습니다. --resume 또는 새 파일명을 사용하세요. DB 변경 시 db-prune-refresh로 갱신하세요.')
     under = DBAudit.reference(under)
     if under != 'media' and not under.startswith('media/'):
         raise ValueError('--under는 media 또는 그 하위 디렉토리여야 합니다.')
@@ -745,6 +748,8 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
     connection = connect_plan(plan)
     try:
         meta = metadata(connection)
+        if meta['status'] in {'refreshing', 'partial_refresh'}:
+            raise ValueError('계획 갱신이 완료되지 않았습니다. db-prune-refresh --resume으로 완료한 후 적용하세요.')
         if meta['db'] != str(db) or confirm != meta['plan_id']:
             raise ValueError('DB 경로와 --confirm 계획 ID를 정확히 지정하세요.')
         if progress: progress('waiting-server', 0, str(db))

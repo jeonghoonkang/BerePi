@@ -2036,6 +2036,51 @@ duplicates JSON 디스크 480.00 MiB · 현재 파일 8.00 MiB
 
 진행 로그에는 `prep_step`, `prep_label`, `prep_discovered_paths`, `prep_total_files`, `prep_processed_files`, `prep_total_bytes`, `prep_processed_bytes`, `prep_percent`, `prep_items_processed`, `prep_elapsed_seconds`, `prep_estimated_total_seconds`, `prep_remaining_seconds`, `prep_estimated_finish_at`, `prep_completed`, `prep_estimate_status`를 함께 기록합니다. 기존 최대 5개 순환 로그 정책은 유지합니다.
 
+### 기존 계획·검증 캐시로 삭제 대기 후보만 갱신
+
+기존 계획 생성에 오래 걸렸고 이후 DB가 변경되어 `apply` 또는 `plan --resume`이 거부된다면 `db-prune-refresh`를 사용합니다. **원래 계획을 변경하지 않고 새 SQLite 파일로 복사**한 뒤 새 `plan_id`와 현재 DB 파일별 스냅샷을 저장합니다. 이전 버전 계획에 파일별 스냅샷이 없어도 갱신할 수 있습니다.
+
+- 기존의 `eligible`이면서 `pending`/`deleting`인 후보만 현재 DB 기준으로 재검증합니다. 과거 JSON의 계획 당시 SHA-256이 같은지, 현재 메타데이터가 과거 정보를 포함하는지, 복구 참조로 보호되는지, 원본·관리 사진이 검증되는지를 확인합니다.
+- `kept`·`kept_after_change` 및 삭제·누락 확인이 끝난 기록은 그대로 보존합니다. 새로 생긴 JSON이나 기존 계획에서 검사하지 않은 파일은 추가로 수집하지 않으므로, 전체 DB의 새 삭제 가능 파일을 찾으려면 별도 전체 계획이 필요합니다.
+- 기존 `physical_checks` 해시 검증 캐시를 복사합니다. 사진의 예상 SHA-256, 장치·inode·크기·mtime·ctime이 일치할 때만 검증 결과를 재사용하며, 변경된 사진은 다시 해시 검사합니다. 과거 JSON의 메타데이터 포함 여부는 현재 DB로 다시 확인합니다.
+- 새 계획을 만드는 갱신 작업은 실제 JSON·사진을 삭제하지 않습니다. 변경·오류·보호 대상은 보존하며, 누락된 후보는 누락 상태로 기록합니다. 갱신 완료 전 `apply`는 거부합니다.
+
+```bash
+# 실행 중인 plan 작업은 Ctrl+C 한 번 후 종료를 기다립니다.
+# 저장소 루트에서 업데이트. 기존 DB·계획 파일은 유지합니다.
+git pull
+DB=/home/tinyos/devel/BerePi/apps/photo_browser/db
+CLI=/home/tinyos/devel/BerePi/apps/photo/photo_browser/cli.py
+OLD_PLAN=/var/tmp/photo-db-prune.sqlite
+NEW_PLAN=/var/tmp/photo-db-prune-refreshed.sqlite
+
+# NEW_PLAN은 존재하지 않는 새 경로여야 합니다.
+python3 "$CLI" --db "$DB" db-prune-refresh \
+  --from-plan "$OLD_PLAN" --plan "$NEW_PLAN" \
+  --server-stopped --progress-display pretty
+
+# 중단되거나 --max-files로 부분 갱신한 경우, 같은 원본·출력으로 재개
+python3 "$CLI" --db "$DB" db-prune-refresh \
+  --from-plan "$OLD_PLAN" --plan "$NEW_PLAN" --resume \
+  --server-stopped --progress-display pretty
+
+# 새 계획의 삭제 예정 용량·최종 plan_id 확인
+python3 "$CLI" --db "$DB" db-prune-status \
+  --plan "$NEW_PLAN" --progress-display pretty
+
+# 갱신 완료 후 출력된 새 ID로 적용
+NEW_ID='출력된_새_plan_id'
+python3 "$CLI" --db "$DB" db-prune-apply \
+  --plan "$NEW_PLAN" --confirm "$NEW_ID" \
+  --server-stopped --progress-display pretty
+```
+
+`--resume`은 새 출력 계획이 만들어진 후의 갱신 중단에 사용합니다. 초기 SQLite 복사 중 중단되어 출력 파일이 없다면 `--resume` 없이 처음 갱신 명령을 실행하세요. 출력 계획은 고유 ID·갱신 대기 상태를 저장한 뒤에만 게시되며 원래 계획을 덮어쓰지 않습니다. 재개 중 현재 DB가 다시 변경됐다면 중단하고, 원래 계획에서 다른 출력 파일명으로 갱신하세요. 완료한 갱신 계획은 `--resume`하지 않고 `status` 확인 후 적용합니다.
+
+진행 화면·5초 로그·RAM 표시·ETA·종료 알림은 기존 prune 명령과 같습니다. 검증 준비 단계의 용량과 진행률을 먼저 표시하며, 후보 재검증 단계에서는 이번 갱신 대상 수와 처리율·예상 종료 시간을 표시합니다. 결과에는 `refresh_source_plan`, `refresh_source_plan_id`, `refresh_total_files`, `refresh_processed_files`, `refresh_remaining_files`, `last_refresh_verification`을 포함합니다. 해시 재사용 건수는 `media_hash_reused`, 실제 재해시 건수는 `media_rehashed`입니다. 준비 단계의 현재 DB·참조 JSON 전체 읽기는 계속 필요하므로 기존 32시간 전체 반복을 줄이지만 즉시 끝나는 동작은 아닙니다.
+
+`db-prune-plan --plan 기존파일`을 `--resume` 없이 실행하면 기존 파일을 덮어쓰지 않고 **사전 검증 전에 즉시 오류**를 출력합니다. DB 변경 후의 갱신에는 위 `db-prune-refresh`를 사용하세요.
+
 ### 사전 검증 실패 시 변경 파일 진단
 
 새로 생성하는 계획은 검증 대상 파일별 **DB 상대 경로, 역할(`reference` 또는 `current`), 논리 크기, SHA-256**을 계획 SQLite의 `reference_snapshot` 테이블에 저장합니다. 대상은 기존 전체 검증 해시에 포함되는 참조 JSON/JSONL 및 현재 인덱스의 미디어 청크입니다. 원본 사진·관리 사진의 바이너리는 이 스냅샷에 저장하지 않습니다. 해시는 기존 읽기 과정에서 함께 계산하며 파일을 다시 읽지 않습니다. 목록과 비교는 SQLite 및 순차 읽기로 처리합니다.

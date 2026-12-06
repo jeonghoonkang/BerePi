@@ -5,7 +5,7 @@ import sys
 
 STATUS_LABELS = {'ready': '검사 완료 · 삭제 대기', 'completed': '삭제 완료',
                  'counted': '개수 집계 완료', 'partial': '부분 검사 완료',
-                 'partial_apply': '부분 삭제 완료', 'failed': '실패', 'interrupted': '중단'}
+                 'partial_refresh': '부분 갱신 완료 · 재개 필요', 'partial_apply': '부분 삭제 완료', 'failed': '실패', 'interrupted': '중단'}
 
 
 def completion_text(activity, values):

@@ -85,7 +85,15 @@ def main(argv=None):
     apply.add_argument('--max-files', type=bounded_number(1, 1000000000), help='이번 실행에서 처리할 최대 후보 수')
     apply.add_argument('--reverify-all', action='store_true', help='저장된 검증 캐시를 재사용하지 않고 JSON과 실제 파일 내용을 다시 검증')
     apply.add_argument('--progress-interval', type=refresh_interval, default=5)
-    for command in (prune, apply):
+    refresh = commands.add_parser('db-prune-refresh', help='기존 계획·검증 캐시를 복사하고 삭제 대기 후보만 현재 DB 기준으로 재검증')
+    refresh.add_argument('--from-plan', required=True, help='보존할 기존 SQLite 계획 파일')
+    refresh.add_argument('--plan', required=True, help='갱신 결과를 저장할 새 SQLite 계획 파일')
+    refresh.add_argument('--resume', action='store_true', help='중단된 갱신을 같은 출력 계획에서 재개')
+    refresh.add_argument('--server-stopped', action='store_true')
+    refresh.add_argument('--server-stop-timeout', type=bounded_number(1, 86400), default=120)
+    refresh.add_argument('--max-files', type=bounded_number(1, 1000000000), help='이번 실행에서 재검증할 최대 후보 수')
+    refresh.add_argument('--progress-interval', type=refresh_interval, default=5)
+    for command in (prune, apply, refresh):
         command.add_argument('--no-telegram-send', action='store_true',
                              help='기본 telegram-send 종료 알림을 보내지 않음 (종료 요약 출력은 유지)')
         command.add_argument('--notify-telegram', action='store_true',
@@ -177,7 +185,7 @@ def main(argv=None):
         if not token or not chat_id:
             parser.error('--notify-telegram에는 TELEGRAM_BOT_TOKEN과 TELEGRAM_CHAT_ID가 필요합니다.')
         notify = TelegramNotification(token, chat_id)
-    if args.command in {'db-prune-plan', 'db-prune-apply'}:
+    if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-refresh'}:
         from prune_completion import PruneCompletion
         notify = PruneCompletion(telegram_send=not args.no_telegram_send, api_notify=notify)
     from command_history import capture_command
@@ -185,7 +193,7 @@ def main(argv=None):
     print('실행 명령: ' + command['command_posix'], file=sys.stderr, flush=True)
     with execution(args.db, 'cli', args.command, notify=notify, command=command) as activity:
         activity.code = dispatch(args, parser, info, activity)
-    if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-status'}:
+    if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-refresh', 'db-prune-status'}:
         from prune_capacity import capacity_lines
         for line in capacity_lines(activity.result or {}):
             print(line, file=sys.stderr, flush=True)
@@ -215,7 +223,7 @@ def dispatch(args, parser, info, activity):
                 if not args.watch:
                     return 1 if result.get('status') in ('failed', 'busy', 'partial_apply') else 0
                 time.sleep(60)
-        if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-status'}:
+        if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-refresh', 'db-prune-status'}:
             import sqlite3
             from db_prune import plan_prune, apply_prune, prune_status, count_prune_json
             from prune_memory import MemoryBudgetError
@@ -243,6 +251,11 @@ def dispatch(args, parser, info, activity):
                             with monitor:
                                 if count_only:
                                     result = count_prune_json(args.db, args.under, args.plan, args.resume, args.max_files, monitor)
+                                elif args.command == 'db-prune-refresh':
+                                    from prune_refresh import refresh_prune
+                                    result = refresh_prune(args.db, args.from_plan, args.plan, args.server_stopped,
+                                                           args.resume, args.max_files, monitor,
+                                                           stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib)
                                 elif args.command == 'db-prune-plan':
                                     result = plan_prune(args.db, args.plan, args.server_stopped, args.resume,
                                                         args.max_json_mib * 1024 * 1024, args.max_files, args.under, monitor,
@@ -261,7 +274,7 @@ def dispatch(args, parser, info, activity):
                         result['completion'] = monitor.final_state
                         activity.result = result
                         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
-                return 2 if result['status'] in {'partial', 'partial_apply'} else 0
+                return 2 if result['status'] in {'partial', 'partial_apply', 'partial_refresh'} else 0
             except KeyboardInterrupt:
                 print('검사를 중단했습니다. 계획 상태를 확인하고 이어서 실행하세요.', file=sys.stderr)
                 return 130

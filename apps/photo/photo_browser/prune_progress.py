@@ -92,7 +92,7 @@ class PruneProgress:
         self.stop = threading.Event()
         self.failure = None
         self.started = time.monotonic()
-        self.preparation = PreparationProgress(self.started) if operation == 'db-prune-apply' else None
+        self.preparation = PreparationProgress(self.started) if operation in {'db-prune-apply', 'db-prune-refresh'} else None
         self.state = {'format': FORMAT, 'operation': operation, 'status': 'running',
                       'started_at': datetime.now(KST).isoformat(), 'phase': 'starting',
                       'path': str(self.db), 'phase_count': 0, 'processed': 0, 'total': None,
@@ -155,6 +155,8 @@ class PruneProgress:
             if phase in {'apply-finalize-scan', 'apply-finalize-history'}:
                 self.state.update(apply_finalize_baseline_seconds=count / 1000,
                                   apply_finalize_baseline_source='prior_summary' if phase.endswith('history') else 'sql_scan_x2')
+            if phase in {'plan-total', 'refresh-copy-total'} and self.state['operation'] == 'db-prune-refresh': self.state['refresh_ready'] = True
+            if phase == 'refresh-previous': self.state['refresh_previous_files'] = count
             if phase == 'delete-total': self.state['apply_ready'] = True
             if phase == 'apply-summary-start':
                 self.state.update(apply_finalizing=True, apply_summary_processed=0, apply_summary_total=None)
@@ -173,13 +175,13 @@ class PruneProgress:
                 self.state['previous_json_files'] = count
             elif phase == 'plan-scope':
                 self.state['current_json_files'] = count
-            elif phase in {'plan-total', 'delete-total', 'count-total'}:
+            elif phase in {'plan-total', 'delete-total', 'count-total', 'refresh-copy-total'}:
                 self.state.update(total=count, processed=0)
                 self.samples.clear()
                 self.samples.append((0, time.monotonic()))
-            elif phase in {'plan', 'delete', 'plan-check', 'delete-check', 'count'}:
+            elif phase in {'plan', 'delete', 'plan-check', 'delete-check', 'count', 'refresh-copy'}:
                 self.state['processed'] = count
-                if phase in {'plan', 'delete', 'count'}:
+                if phase in {'plan', 'delete', 'count', 'refresh-copy'}:
                     self.samples.append((count, time.monotonic()))
 
     def set_memory_provider(self, provider):

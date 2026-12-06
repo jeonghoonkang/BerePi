@@ -83,11 +83,12 @@ class PreparationProgress:
 
 
 def preparing(state):
-    return state.get('operation') == 'db-prune-apply' and not state.get('apply_ready')
+    return ((state.get('operation') == 'db-prune-apply' and not state.get('apply_ready')) or
+            (state.get('operation') == 'db-prune-refresh' and not state.get('refresh_ready')))
 
 
 def preparation_lines(state):
-    if state.get('operation') != 'db-prune-apply' or 'prep_step' not in state: return []
+    if state.get('operation') not in {'db-prune-apply', 'db-prune-refresh'} or 'prep_step' not in state: return []
     if not preparing(state):
         if not state.get('prep_completed'): return []
         disk = state.get('prep_allocated_bytes')
