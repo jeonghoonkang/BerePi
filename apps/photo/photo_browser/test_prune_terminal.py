@@ -123,8 +123,9 @@ class PruneTerminalTests(unittest.TestCase):
             plan = Path(folder) / 'plan.sqlite'
             with patch('db_prune.plan_prune', return_value={'status': 'ready'}), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = main(['--db', str(db), 'db-prune-plan', '--plan', str(plan),
-                             '--server-stopped', '--progress-display', 'pretty'])
+                with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=Path(folder) / 'review.sqlite'):
+                    code = main(['--db', str(db), 'db-prune-plan', '--plan', str(plan),
+                                 '--server-stopped', '--progress-display', 'pretty'])
             self.assertEqual(code, 0, err.getvalue())
             result = json.loads(out.getvalue())
             self.assertEqual(result['status'], 'ready')

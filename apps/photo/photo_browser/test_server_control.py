@@ -107,7 +107,9 @@ class ServerControlProcessTests(unittest.TestCase):
     def test_cli_stops_real_server_saves_running_scan_and_reuses_history(self):
         wrapper = self.root / 'start.py'
         wrapper.write_text(
-            'import sys, time\n'
+            'import sys, time, socket\n'
+            # The loopback fixture does not require a reverse DNS lookup.
+            'socket.getfqdn = lambda name="": "localhost"\n'
             f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
             'from library import Library\n'
             'original_scan = Library.scan\n'
@@ -144,11 +146,12 @@ class ServerControlProcessTests(unittest.TestCase):
                     job_id = json.load(response)['job_id']
                 # Exercise recovery via local history when the live record was lost.
                 (self.db / RUNTIME).unlink()
+                environment.update(HOME=str(self.root), USERPROFILE=str(self.root))
                 cli = Path(__file__).with_name('cli.py')
                 result = subprocess.run([sys.executable, str(cli), '--db', str(self.db), 'db-prune-plan',
                                          '--plan', str(self.plan), '--under', self.folder, '--server-stopped',
                                          '--server-stop-timeout', '15'], env=environment,
-                                        capture_output=True, text=True, encoding='utf-8', timeout=25)
+                                        capture_output=True, text=True, encoding='utf-8', timeout=25, input='y\n')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('서버 종료 확인 완료', result.stderr)
                 process.wait(timeout=10)
@@ -161,7 +164,7 @@ class ServerControlProcessTests(unittest.TestCase):
                 report = json.loads(result.stdout)
                 result = subprocess.run([sys.executable, str(cli), '--db', str(self.db), 'db-prune-apply',
                                          '--plan', str(self.plan), '--server-stopped', '--confirm', report['plan_id']],
-                                        env=environment, capture_output=True, text=True, encoding='utf-8', timeout=20)
+                                        env=environment, capture_output=True, text=True, encoding='utf-8', timeout=20, input='y\n')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(self.old.exists())
                 self.assertTrue((self.source / 'photo.jpg').exists())

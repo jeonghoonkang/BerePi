@@ -107,9 +107,10 @@ class DBPruneTests(unittest.TestCase):
         plan_id = prune_status(self.plan)['plan_id']
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main(['--db', str(self.db), 'db-prune-apply', '--plan', str(self.plan),
-                         '--confirm', plan_id, '--server-stopped', '--no-telegram-send',
-                         '--progress-display', 'plain'])
+            with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=self.root / 'review.sqlite'):
+                code = main(['--db', str(self.db), 'db-prune-apply', '--plan', str(self.plan),
+                             '--confirm', plan_id, '--server-stopped', '--no-telegram-send',
+                             '--progress-display', 'plain'])
         self.assertEqual(code, 1)
         self.assertIn('added.json', err.getvalue())
         self.assertIn('변경 진단 보고서:', err.getvalue())
@@ -470,7 +471,8 @@ class DBPruneTests(unittest.TestCase):
         with patch('db_prune.offline', side_effect=AssertionError('must not stop server')), \
              patch('db_prune.working_context', side_effect=AssertionError('must not load metadata')), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main(['--db', str(self.db), 'db-prune-plan', '--count-only', '--under', self.folder, '--max-files', '1'])
+            with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=self.root / 'review.sqlite'):
+                code = main(['--db', str(self.db), 'db-prune-plan', '--count-only', '--under', self.folder, '--max-files', '1'])
         self.assertEqual(code, 0, err.getvalue())
         report = json.loads(out.getvalue())
         self.assertEqual(report['total_json_files'], 2)
@@ -545,7 +547,8 @@ class DBPruneTests(unittest.TestCase):
         def run(args):
             out, error = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(error):
-                code = main(['--db', str(self.db), *args])
+                with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=self.root / 'review.sqlite'):
+                    code = main(['--db', str(self.db), *args])
             self.assertEqual(code, 0, error.getvalue())
             return json.loads(out.getvalue())
         report = run(['db-prune-plan', '--plan', str(self.plan), '--server-stopped', '--under', self.folder])
@@ -558,8 +561,9 @@ class DBPruneTests(unittest.TestCase):
             self.write(f'extra-{i}.json', self.item)
         out, error = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(error):
-            code = main(['--db', str(self.db), 'db-prune-plan', '--plan', str(self.plan),
-                         '--server-stopped', '--under', self.folder, '--max-files', '1000', '--progress-log-files', '1'])
+            with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=self.root / 'review.sqlite'):
+                code = main(['--db', str(self.db), 'db-prune-plan', '--plan', str(self.plan),
+                             '--server-stopped', '--under', self.folder, '--max-files', '1000', '--progress-log-files', '1'])
         self.assertEqual(code, 2, error.getvalue())
         report = json.loads(out.getvalue())
         log = Path(report['progress_log'])

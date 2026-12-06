@@ -62,7 +62,8 @@ class CommandHistoryTests(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             arguments = ['--db', str(db), 'db-prune-plan', '--count-only', '--no-telegram-send', '--progress-log-files', '1']
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                self.assertEqual(main(arguments), 0, err.getvalue())
+                with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=Path(folder) / 'review.sqlite'):
+                    self.assertEqual(main(arguments), 0, err.getvalue())
             result = json.loads(out.getvalue())
             final = json.loads(Path(result['progress_log']).read_text())
             self.assertEqual(final['command']['argv'][2:], arguments)

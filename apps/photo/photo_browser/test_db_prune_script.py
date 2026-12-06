@@ -32,7 +32,7 @@ class DBPruneScriptTests(unittest.TestCase):
         test_db_prune.DBPruneTests.setUp(self)
         self.bash = find_bash()
         self.script = Path(__file__).with_name('db_prune.sh').resolve()
-        self.env = dict(os.environ, PYTHON=sys.executable.replace('\\', '/'), PYTHONUTF8='1')
+        self.env = dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root), PYTHON=sys.executable.replace('\\', '/'), PYTHONUTF8='1')
         if os.name == 'nt':
             self.env['PATH'] = str(Path(self.bash).parent) + os.pathsep + self.env['PATH']
             version = subprocess.run([self.bash, '--version'], capture_output=True, text=True).stdout
@@ -48,6 +48,8 @@ class DBPruneScriptTests(unittest.TestCase):
                 self.env['PYTHON'] = shim.as_posix()
 
     def run_script(self, *args, input=''):
+        if args and args[0] == 'plan':
+            input += 'y\n'
         result = subprocess.run([self.bash, self.script.as_posix(), *args,
                                  '--db', self.db.as_posix(), '--plan', self.plan.as_posix()],
                                 input=input.encode('utf-8'), capture_output=True,
@@ -63,12 +65,12 @@ class DBPruneScriptTests(unittest.TestCase):
         log = Path(report['progress_log'])
         state = json.loads(log.read_text().splitlines()[-1])
         self.assertEqual(state['memory']['user_ceiling_bytes'], 1024 * 1024)
-        result = self.run_script('apply', '--server-stopped', '--memory-budget-mib', '1', input=report['plan_id'] + '\n')
+        result = self.run_script('apply', '--server-stopped', '--memory-budget-mib', '1', input=report['plan_id'] + '\ny\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.old.exists())
 
     def test_default_run_accepts_partial_plan_and_cancel_preserves_files(self):
-        result = self.run_script('--max-files', '1', '--under', self.folder, input='yes\n\n')
+        result = self.run_script('--max-files', '1', '--under', self.folder, input='yes\ny\n\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(prune_status(self.plan)['status'], 'partial')
         self.assertTrue(self.old.exists())
@@ -80,7 +82,7 @@ class DBPruneScriptTests(unittest.TestCase):
         source = self.source / 'photo.jpg'
         managed = Path(self.item['locations'][-1]['path'])
         contents = (source.read_bytes(), managed.read_bytes())
-        result = self.run_script(input='yes\n' + report['plan_id'] + '\n')
+        result = self.run_script(input='yes\n' + report['plan_id'] + '\ny\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('기존 계획을 재사용', result.stdout)
         self.assertFalse(self.old.exists())

@@ -160,6 +160,32 @@ class RefreshTests(unittest.TestCase):
                 plan_prune(self.db, self.source, stopped=True)
         self.assertEqual(self.source.read_bytes(), self.original_bytes)
 
+    def test_old_history_migrates_and_plan_and_apply_compare_independently(self):
+        history = self.root / 'history.sqlite'
+        with contextlib.closing(sqlite3.connect(history)) as db:
+            db.execute('CREATE TABLE runs(id INTEGER PRIMARY KEY, started, db_path, settings, approved, outcome, finished)')
+            db.execute("INSERT INTO runs VALUES (1,'before',?,'{}',1,'completed','before')", (str(self.db),))
+            db.commit()
+        def review(command, *options):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(['--db', str(self.db), command, '--plan', str(self.output),
+                             '--server-stopped', '--no-telegram-send', *options])
+            return code, err.getvalue()
+
+        with patch('refresh_history.history_path', return_value=history), \
+                patch('builtins.input', side_effect=['y', 'y', '', 'n']), \
+                patch('cli.dispatch', return_value=0) as run:
+            self.assertIn('처음 사용하는 DB', review('db-prune-plan')[1])
+            self.assertIn('처음 사용하는 DB', review('db-prune-apply', '--confirm', 'old')[1])
+            code, output = review('db-prune-apply', '--confirm', 'new')
+            self.assertEqual(code, 130)
+            self.assertIn('--confirm  "old" → "new"', output)
+            self.assertIn('--under  "media" → "media/photos"', review('db-prune-plan', '--under', 'media/photos')[1])
+            self.assertEqual(run.call_count, 2)
+        with contextlib.closing(sqlite3.connect(history)) as db:
+            self.assertEqual(db.execute('SELECT operation FROM runs WHERE id=1').fetchone()[0], 'db-prune-refresh')
+
     def test_refresh_review_tracks_changes_and_refuses_eof(self):
         history = self.root / 'history.sqlite'
         args = ['--db', str(self.db), 'db-prune-refresh', '--from-plan', str(self.source),

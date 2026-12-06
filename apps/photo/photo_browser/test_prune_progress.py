@@ -122,7 +122,8 @@ class PruneProgressTests(unittest.TestCase):
             return {'status': 'ready'}
         out, err = io.StringIO(), io.StringIO()
         with patch('db_prune.plan_prune', side_effect=operation), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main(['--db', str(self.db), 'db-prune-plan', '--plan', str(self.plan), '--server-stopped'])
+            with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=self.root / 'review.sqlite'):
+                code = main(['--db', str(self.db), 'db-prune-plan', '--plan', str(self.plan), '--server-stopped'])
         self.assertEqual(code, 0, err.getvalue())
         path = Path(json.loads(out.getvalue())['progress_log'])
         data = self.latest(path)

@@ -72,8 +72,9 @@ class PruneCompletionTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with patch('db_prune.plan_prune', side_effect=operation), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main(['--db', str(db), 'db-prune-plan', '--plan', str(root / 'plan.sqlite'),
-                         '--server-stopped', '--progress-log-files', '1', *options])
+            with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=root / 'review.sqlite'):
+                code = main(['--db', str(db), 'db-prune-plan', '--plan', str(root / 'plan.sqlite'),
+                             '--server-stopped', '--progress-log-files', '1', *options])
         return code, out.getvalue(), err.getvalue()
 
     def test_cli_default_sends_once_and_preserves_stdout_json(self):
