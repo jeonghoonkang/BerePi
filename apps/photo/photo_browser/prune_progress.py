@@ -347,6 +347,9 @@ class PruneProgress:
                 with self.lock:
                     interrupted = kind is KeyboardInterrupt or (kind is SystemExit and value.code in {130, 143})
                     self.state.update(status='interrupted' if interrupted else 'failed', error=str(value)[-4096:])
+                    diagnostics = getattr(value, 'reference_diagnostics', None)
+                    if diagnostics is not None:
+                        self.state['reference_diagnostics'] = diagnostics
             with self.lock:
                 if not kind and self.state['status'] == 'running':
                     self.state['status'] = 'completed'

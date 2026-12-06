@@ -2036,6 +2036,48 @@ duplicates JSON 디스크 480.00 MiB · 현재 파일 8.00 MiB
 
 진행 로그에는 `prep_step`, `prep_label`, `prep_discovered_paths`, `prep_total_files`, `prep_processed_files`, `prep_total_bytes`, `prep_processed_bytes`, `prep_percent`, `prep_items_processed`, `prep_elapsed_seconds`, `prep_estimated_total_seconds`, `prep_remaining_seconds`, `prep_estimated_finish_at`, `prep_completed`, `prep_estimate_status`를 함께 기록합니다. 기존 최대 5개 순환 로그 정책은 유지합니다.
 
+### 사전 검증 실패 시 변경 파일 진단
+
+새로 생성하는 계획은 검증 대상 파일별 **DB 상대 경로, 역할(`reference` 또는 `current`), 논리 크기, SHA-256**을 계획 SQLite의 `reference_snapshot` 테이블에 저장합니다. 대상은 기존 전체 검증 해시에 포함되는 참조 JSON/JSONL 및 현재 인덱스의 미디어 청크입니다. 원본 사진·관리 사진의 바이너리는 이 스냅샷에 저장하지 않습니다. 해시는 기존 읽기 과정에서 함께 계산하며 파일을 다시 읽지 않습니다. 목록과 비교는 SQLite 및 순차 읽기로 처리합니다.
+
+`db-prune-apply` 또는 `db-prune-plan --resume`에서 전체 검증 해시가 달라지면 **삭제를 시작하지 않고** 추가(`added`)·삭제(`removed`)·내용 변경(`content_changed`) 건수와 파일명을 출력합니다. 크기가 같더라도 SHA-256이 다르면 내용 변경으로 진단하며, 수정 시각만 바뀐 파일은 내용 변경으로 취급하지 않습니다. 화면에는 최대 20건을 표시하고, 전체 내역은 계획 파일 옆에 고유 이름의 `계획파일명.changes-*.jsonl`로 저장합니다.
+
+```text
+변경 진단: 추가 1개 · 삭제 0개 · 내용 변경 1개
+전체 변경 내역(JSONL): /var/tmp/photo-db-prune-new.sqlite.changes-xxxx.jsonl
+추가 [reference]: "sources/new.json"
+내용 변경 [reference]: "config.json"
+```
+
+보고서 각 줄에는 `path`, `role`, `reason`, `before`, `after`가 있으며 이전·현재의 `size`와 `sha256`을 확인할 수 있습니다. 진행 로그의 `reference_diagnostics`에도 건수와 보고서 경로를 저장하며 종료 요약에 보고서 경로를 출력합니다. 보고서는 실패마다 별도로 생성되며 자동 삭제하지 않습니다. 진단은 변경 원인 프로세스나 사용자까지 추적하지 않으며, 잘못된 JSON·읽기 실패 등으로 검증 목록 구성이 완료되지 못한 경우에는 해당 오류가 우선 출력됩니다.
+
+**이전 버전에서 만든 계획에는 파일별 스냅샷이 없습니다.** 전체 해시가 일치하면 기존처럼 사용할 수 있지만, 불일치하면 상세 진단 불가 안내 후 중단합니다. 과거 기준 정보를 현재 값으로 덮어쓰지 않습니다. 상세 진단을 사용하려면 기존 계획을 보존하고 새 파일명으로 계획을 생성해야 합니다.
+
+```bash
+# BerePi 저장소 루트에서 실행. 기존 DB 경로는 그대로 유지합니다.
+git pull
+DB=/home/tinyos/devel/BerePi/apps/photo_browser/db
+PLAN="/var/tmp/photo-db-prune-$(date +%Y%m%d-%H%M%S).sqlite"
+
+# 새 계획 생성 전 서버와 다른 DB 수정 작업을 중지하세요.
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --plan "$PLAN" --server-stopped --progress-display pretty
+
+# 삭제 예정 용량과 마지막 줄의 plan_id 확인
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-status \
+  --plan "$PLAN" --progress-display pretty
+
+# 확인한 새 계획 ID를 입력. 불일치 시 변경 진단이 자동 실행됩니다.
+PLAN_ID='위에서_확인한_새_plan_id'
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-apply \
+  --plan "$PLAN" --confirm "$PLAN_ID" --server-stopped --progress-display pretty
+
+# 오류 출력의 실제 보고서 경로를 지정해 전체 변경 목록 확인
+cat /var/tmp/photo-db-prune-new.sqlite.changes-xxxx.jsonl
+```
+
+별도의 진단 옵션은 필요하지 않습니다. 진단이 추가되어도 기존 사전 검증 전체 읽기는 수행하므로 오래 걸리는 검증 시간이 줄어드는 기능은 아닙니다. 변경을 확인한 뒤에는 DB 수정 작업을 중지한 상태에서 새 계획을 생성하고 그 계획 ID로 적용하세요. 새 계획 생성에는 기존과 같은 검증 시간이 필요합니다.
+
 ### DB prune apply 중단 후 재개와 누적 처리 수
 
 `db-prune-apply`는 같은 DB·계획·확인 ID로 다시 실행하면 **파일별 상태에 따라 미처리 대상부터 자동 재개**합니다. 삭제 완료·누락 확인·적용 중 보존 판정이 확정된 행은 건너뜁니다. 새 계획을 만들거나 `--resume`을 붙일 필요가 없습니다. 서버 종료 확인과 현재 DB·복구 참조 검증은 재개 시에도 수행합니다.

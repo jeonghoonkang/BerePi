@@ -26,6 +26,9 @@ def completion_text(activity, values):
              f"진행 로그: {result.get('progress_log', state.get('log_file', '생성 전 중단'))}"]
     if state.get('plan') and not result.get('read_only'):
         lines.append(f"계획 파일: {state['plan']}")
+    diagnostics = state.get('reference_diagnostics') or {}
+    if diagnostics.get('report'):
+        lines.append('변경 진단 보고서: ' + diagnostics['report'])
     if state.get('total') is not None:
         lines.append(f"이번 처리: {state['processed']:,}/{state['total']:,}개 ({state.get('progress_percent', 0):.2f}%)")
     if 'cumulative_json_files' in state:

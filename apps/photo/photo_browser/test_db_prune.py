@@ -47,6 +47,79 @@ class DBPruneTests(unittest.TestCase):
     def apply(self, report=None, **kwargs):
         return apply_prune(self.db, self.plan, (report or prune_status(self.plan))['plan_id'], stopped=True, **kwargs)
 
+    def test_reference_snapshot_hashes_and_mismatch_report_preserve_plan_and_candidates(self):
+        import hashlib
+        import sqlite3
+        ref = self.db / 'diagnostic.json'
+        ref.write_text('{"value":1}')
+        removed = self.db / 'removed.json'; removed.write_text('{}')
+        report = self.prepare()
+        with sqlite3.connect(self.plan) as connection:
+            rows = connection.execute('SELECT role,path,size,sha256 FROM reference_snapshot').fetchall()
+        self.assertTrue(any(role == 'current' for role, *_ in rows))
+        for role, path, size, sha in rows:
+            data = (self.db / path).read_bytes()
+            self.assertEqual(size, len(data))
+            self.assertEqual(sha, hashlib.sha256(data).hexdigest())
+        ref.write_text('{"value":2}')  # Same size: SHA must detect the change.
+        removed.unlink()
+        added = self.db / 'added.json'; added.write_text('{}')
+        current = next(path for role, path, *_ in rows if role == 'current')
+        page = json.loads((self.db / current).read_text())
+        page['diagnostic_note'] = 'changed'
+        (self.db / current).write_text(json.dumps(page))
+        from prune_diagnostics import ReferenceMismatch
+        with self.assertRaises(ReferenceMismatch) as error:
+            self.apply(report)
+        diagnostics = error.exception.reference_diagnostics
+        changes = [json.loads(line) for line in Path(diagnostics['report']).read_text().splitlines()]
+        actual = {(row['path'], row['reason']) for row in changes}
+        for expected in [('diagnostic.json', 'content_changed'), ('removed.json', 'removed'),
+                         ('added.json', 'added'), (current, 'content_changed')]:
+            self.assertIn(expected, actual)
+        changed = next(row for row in changes if row['path'] == 'diagnostic.json')
+        self.assertEqual(changed['before']['size'], changed['after']['size'])
+        self.assertNotEqual(changed['before']['sha256'], changed['after']['sha256'])
+        self.assertTrue(self.old.exists())
+        self.assertEqual(prune_status(self.plan)['counts']['pending']['files'], 1)
+        self.assertIn('전체 변경 내역(JSONL):', str(error.exception))
+        with self.assertRaises(ReferenceMismatch):
+            self.prepare(resume=True)
+        with sqlite3.connect(self.plan) as connection:
+            self.assertEqual(connection.execute('SELECT role,path,size,sha256 FROM reference_snapshot').fetchall(), rows)
+
+    def test_legacy_plan_mismatch_explains_unavailable_snapshot(self):
+        import sqlite3
+        report = self.prepare()
+        with sqlite3.connect(self.plan) as connection:
+            connection.execute('DROP TABLE reference_snapshot')
+        # Matching legacy plans remain usable.
+        self.prepare(resume=True)
+        (self.db / 'added.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, '파일별 검증 정보가 없어'):
+            self.apply(report)
+        self.assertTrue(self.old.exists())
+        self.assertFalse(list(self.root.glob('*.changes-*.jsonl')))
+
+    def test_cli_mismatch_persists_diagnostic_path_and_prints_completion(self):
+        self.prepare()
+        (self.db / 'added.json').write_text('{}')
+        plan_id = prune_status(self.plan)['plan_id']
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(['--db', str(self.db), 'db-prune-apply', '--plan', str(self.plan),
+                         '--confirm', plan_id, '--server-stopped', '--no-telegram-send',
+                         '--progress-display', 'plain'])
+        self.assertEqual(code, 1)
+        self.assertIn('added.json', err.getvalue())
+        self.assertIn('변경 진단 보고서:', err.getvalue())
+        log = next(self.root.glob('*.progress.log'))
+        state = json.loads(log.read_text().splitlines()[-1])
+        diagnostics = state['reference_diagnostics']
+        self.assertTrue(Path(diagnostics['report']).is_file())
+        self.assertEqual(diagnostics['counts']['added'], 1)
+        self.assertTrue(self.old.exists())
+
     def test_verified_deletion_only_removes_old_json_and_prints_commands(self):
         original = (self.source / 'photo.jpg').read_bytes()
         managed = Path(self.item['locations'][-1]['path'])

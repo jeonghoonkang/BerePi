@@ -14,6 +14,7 @@ import time
 import tempfile
 
 from prune_memory import AdaptiveMemory
+from prune_diagnostics import HashPair, create_snapshot, save_snapshot, mismatch_error
 
 from db_audit import DBAudit, link
 from db_locks import exclusive_file_lock
@@ -304,6 +305,7 @@ class Context:
             raise ValueError('DB와 managed 경로가 겹쳐 정리할 수 없습니다.')
         self.items = DiskItems(connection, memory)
         fingerprint = hashlib.sha256()
+        create_snapshot(connection, 'observed_references')
         self.protected = DiskSet(connection)
         connection.execute('CREATE TABLE current(path TEXT PRIMARY KEY, size INTEGER) WITHOUT ROWID')
         connection.execute('CREATE TABLE refs(path TEXT PRIMARY KEY, size INTEGER) WITHOUT ROWID')
@@ -362,7 +364,8 @@ class Context:
             before = signature(path.stat())
             progress('prep-file-bytes', before[2], relative)
             fingerprint.update(relative.encode()); fingerprint.update(b'\0' + str(before[2]).encode() + b'\0')
-            for value in strings(path, maximum, fingerprint, reference_read):
+            file_hash = hashlib.sha256()
+            for value in strings(path, maximum, HashPair(fingerprint, file_hash), reference_read):
                 value = value.replace('\\', '/')
                 position = value.lower().find('media/')
                 if value.lower().endswith('.json') and position >= 0 and (position == 0 or value[position - 1] == '/'):
@@ -373,6 +376,8 @@ class Context:
                     except ValueError: raise ValueError(f'안전하게 해석할 수 없는 미디어 참조: {relative}')
             if signature(path.stat()) != before:
                 raise ValueError('참조 기록이 검사 중 변경되었습니다. 서버·작업을 종료하세요.')
+            connection.execute('INSERT INTO observed_references VALUES (?,?,?,?)',
+                               ('reference', relative, before[2], file_hash.hexdigest()))
             completed_files += 1
             progress('prep-files', completed_files, relative)
             if progress: progress('references', len(self.protected), relative)
@@ -381,7 +386,10 @@ class Context:
             progress('prep-file-bytes', inventory_size, relative)
             if progress: progress('current', len(self.items), relative)
             data = self.audit.read_bytes(relative)
-            fingerprint.update(relative.encode()); fingerprint.update(hashlib.sha256(data).digest())
+            file_hash = hashlib.sha256(data)
+            fingerprint.update(relative.encode()); fingerprint.update(file_hash.digest())
+            connection.execute('INSERT INTO observed_references VALUES (?,?,?,?)',
+                               ('current', relative, len(data), file_hash.hexdigest()))
             page = json.loads(data)
             if not isinstance(page.get('items'), list):
                 raise ValueError(f'현재 청크 items 형식 오류: {relative}')
@@ -652,14 +660,17 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
             cache = context.verification_cache = VerificationCache(connection, context.memory)
             if resume:
                 meta = metadata(connection)
-                if meta['db'] != str(db) or meta['fingerprint'] != context.fingerprint or meta['under'] != under:
-                    raise ValueError('DB·참조 기록 또는 대상 경로가 변경되었습니다. 새 계획을 만드세요.')
+                if meta['db'] != str(db) or meta['under'] != under:
+                    raise ValueError('DB 또는 대상 경로가 변경되었습니다. 원래 경로를 확인하거나 새 계획을 만드세요.')
+                if meta['fingerprint'] != context.fingerprint:
+                    raise mismatch_error(connection, context, plan, 'DB·참조 기록이 계획 이후 변경되었습니다. 새 계획을 만드세요.')
                 if meta['status'] not in {'planning', 'partial', 'ready'}:
                     raise ValueError('삭제를 시작한 계획은 미리보기 이어하기를 할 수 없습니다.')
             else:
                 for key, value in {'format': FORMAT, 'plan_id': uid(), 'db': str(db), 'under': under,
                                    'fingerprint': context.fingerprint, 'maximum': maximum, 'status': 'planning'}.items():
                     set_meta(connection, key, value)
+                save_snapshot(connection, context.connection)
                 connection.commit()
             count, partial = 0, False
             try:
@@ -775,7 +786,7 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
         with offline(db, stopped, stop_timeout, automatic=automatic), working_context(db, meta['maximum'], progress, memory_budget_mib, prepare_apply) as context:
             progress = context.progress
             if context.fingerprint != meta['fingerprint']:
-                raise ValueError('현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')
+                raise mismatch_error(connection, context, plan, '현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')
             cache = context.verification_cache = VerificationCache(connection, context.memory, force=reverify_all)
             count, partial = 0, False
             current_path = ''
