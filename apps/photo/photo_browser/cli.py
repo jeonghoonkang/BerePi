@@ -191,8 +191,27 @@ def main(argv=None):
     from command_history import capture_command
     command = capture_command(arguments, __file__)
     print('실행 명령: ' + command['command_posix'], file=sys.stderr, flush=True)
-    with execution(args.db, 'cli', args.command, notify=notify, command=command) as activity:
-        activity.code = dispatch(args, parser, info, activity)
+    refresh_record = None
+    if args.command == 'db-prune-refresh':
+        import sqlite3
+        from refresh_history import confirm_refresh, finish_refresh
+        try:
+            refresh_record = confirm_refresh(args)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            print(f'갱신 이력을 확인할 수 없어 중지했습니다. {exc}', file=sys.stderr)
+            return 1
+        if refresh_record is None:
+            return 130
+    activity = None
+    try:
+        with execution(args.db, 'cli', args.command, notify=notify, command=command) as activity:
+            activity.code = dispatch(args, parser, info, activity)
+    finally:
+        if refresh_record:
+            try:
+                finish_refresh(refresh_record, activity.code if activity else 1)
+            except (OSError, sqlite3.Error) as exc:
+                print(f'갱신 종료 이력 기록 실패. {exc}', file=sys.stderr)
     if args.command in {'db-prune-plan', 'db-prune-apply', 'db-prune-refresh', 'db-prune-status'}:
         from prune_capacity import capacity_lines
         for line in capacity_lines(activity.result or {}):

@@ -110,7 +110,7 @@ def execution(db, kind, name, *, notify=None, command=None):
             signal.signal(sig, handler)
         if activity.code:
             reason = {130: 'ctrl_c', 143: 'sigterm'}.get(activity.code, 'error')
-            if activity.code == 2 and (activity.result or {}).get('status') in {'partial', 'partial_apply'}:
+            if activity.code == 2 and (activity.result or {}).get('status') in {'partial', 'partial_apply', 'partial_refresh'}:
                 reason = 'partial'
         values = activity.finish(reason)
         if notify is not None:

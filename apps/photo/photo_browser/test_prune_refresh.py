@@ -160,12 +160,38 @@ class RefreshTests(unittest.TestCase):
                 plan_prune(self.db, self.source, stopped=True)
         self.assertEqual(self.source.read_bytes(), self.original_bytes)
 
+    def test_refresh_review_tracks_changes_and_refuses_eof(self):
+        history = self.root / 'history.sqlite'
+        args = ['--db', str(self.db), 'db-prune-refresh', '--from-plan', str(self.source),
+                '--plan', str(self.output), '--server-stopped', '--no-telegram-send']
+        err = io.StringIO()
+        with patch('refresh_history.history_path', return_value=history), contextlib.redirect_stderr(err), \
+                patch('builtins.input', side_effect=['y', 'n', EOFError(), 'n']) as prompt, \
+                patch('cli.dispatch', return_value=0) as run:
+            self.assertEqual(main(args), 0)
+            self.assertEqual(main(args + ['--max-files', '30']), 130)
+            self.assertIn('--max-files  전체 → 30', err.getvalue())
+            self.assertEqual(main(['--db', str(self.root / 'other'), *args[2:]]), 130)
+            self.assertIn('DB 변경', err.getvalue())
+            self.assertEqual(main(args), 130)
+            self.assertIn('기존에 승인한 조건', err.getvalue())
+            self.assertEqual(prompt.call_count, 4)
+            run.assert_called_once()
+        with contextlib.closing(sqlite3.connect(history)) as conn:
+            self.assertEqual([r[0] for r in conn.execute('SELECT outcome FROM runs ORDER BY id')],
+                             ['completed', 'cancelled', 'cancelled', 'cancelled'])
+        self.assertFalse(self.output.exists())
+
     def test_cli_outputs_new_id_and_uses_refresh_progress_logs(self):
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                patch('refresh_history.history_path', return_value=self.root / 'history.sqlite'), \
+                patch('builtins.input', return_value='네') as prompt:
             code = main(['--db', str(self.db), 'db-prune-refresh', '--from-plan', str(self.source),
                          '--plan', str(self.output), '--server-stopped', '--no-telegram-send',
                          '--progress-display', 'plain'])
+        prompt.assert_called_once()
+        self.assertIn('처음 사용하는 DB', err.getvalue())
         self.assertEqual(code, 0, err.getvalue())
         result = json.loads(out.getvalue())
         self.assertIn('plan_id: ' + result['plan_id'], err.getvalue())
