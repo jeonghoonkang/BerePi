@@ -244,20 +244,38 @@ class DiskItems:
 
 
 @contextmanager
-def working_context(db, maximum, progress, memory_budget_mib, prepare=None):
+def working_context(db, maximum, progress, memory_budget_mib, prepare=None, *, full_preflight=False, fingerprint_version=2):
+    from prune_preflight_cache import PreflightCache, CacheInvalid
+    if fingerprint_version not in {1, 2}: raise ValueError('지원하지 않는 사전 검증 해시 버전입니다.')
     memory = AdaptiveMemory(memory_budget_mib)
     if hasattr(progress, 'set_memory_provider'): progress.set_memory_provider(memory.snapshot)
     if prepare is not None: prepare()
-    # Scratch indexes are rebuilt under the offline lock on every invocation;
-    # the durable plan remains independently resumable after a crash.
-    with tempfile.TemporaryDirectory(prefix='photo-db-prune-') as temporary:
-        connection = sqlite3.connect(str(Path(temporary) / 'lookup.sqlite'))
-        try:
-            tune_sqlite(connection)
-            connection.execute('PRAGMA journal_mode=OFF')
-            yield Context(db, maximum, progress, connection, memory)
-        finally:
-            connection.close()
+    for attempt in range(2):
+        cache = None
+        connection = None
+        with tempfile.TemporaryDirectory(prefix='photo-db-prune-') as temporary:
+            try:
+                cache = PreflightCache(db, maximum, force=full_preflight or fingerprint_version == 1 or attempt > 0)
+                connection = sqlite3.connect(str(Path(temporary) / 'lookup.sqlite'))
+                tune_sqlite(connection)
+                connection.execute('PRAGMA journal_mode=OFF')
+                if progress: progress('prep-cache-path', 0, str(cache.path))
+                context = Context(db, maximum, progress, connection, memory, cache, fingerprint_version)
+            except CacheInvalid:
+                if cache: cache.close(); cache = None
+                if attempt: raise
+                PreflightCache.remove(Path(db) / '.prune-preflight.sqlite')
+                if progress: progress('prep-cache-rebuild', 0, str(db))
+                continue
+            else:
+                # Exceptions from deletion/planning must never trigger a retry.
+                try: yield context
+                finally:
+                    if cache: cache.close(); cache = None
+                return
+            finally:
+                if cache: cache.close()
+                if connection: connection.close()
 
 
 def tune_sqlite(connection):
@@ -287,7 +305,7 @@ class PruneAudit(DBAudit):
 
 
 class Context:
-    def __init__(self, db, maximum, progress, connection, memory):
+    def __init__(self, db, maximum, progress, connection, memory, cache, fingerprint_version):
         self.connection, self.memory = connection, memory
         original_progress = progress
         def report(phase, count, path):
@@ -306,6 +324,7 @@ class Context:
             raise ValueError('DB와 managed 경로가 겹쳐 정리할 수 없습니다.')
         self.items = DiskItems(connection, memory)
         fingerprint = hashlib.sha256()
+        self.fingerprint_version = fingerprint_version
         create_snapshot(connection, 'observed_references')
         self.protected = DiskSet(connection)
         connection.execute('CREATE TABLE current(path TEXT PRIMARY KEY, size INTEGER) WITHOUT ROWID')
@@ -358,57 +377,92 @@ class Context:
             nonlocal completed_bytes
             completed_bytes += size
             progress('prep-work', completed_bytes, relative)
+        def cache_progress():
+            progress('prep-cache-reused', cache.stats['reused'], str(cache.path))
+            progress('prep-cache-rechecked', cache.stats['rechecked'], str(cache.path))
         for relative, inventory_size in connection.execute('SELECT path,size FROM refs ORDER BY path'):
-            path = self.db / relative
-            relative = path.relative_to(self.db).as_posix()
+            path = self.audit.safe_file(relative)
             if progress: progress('references', len(self.protected), relative)
-            before = signature(path.stat())
+            info = path.stat()
+            before = signature(info)
             progress('prep-file-bytes', before[2], relative)
-            fingerprint.update(relative.encode()); fingerprint.update(b'\0' + str(before[2]).encode() + b'\0')
-            file_hash = hashlib.sha256()
-            for value in strings(path, maximum, HashPair(fingerprint, file_hash), reference_read):
-                value = value.replace('\\', '/')
-                position = value.lower().find('media/')
-                if value.lower().endswith('.json') and position >= 0 and (position == 0 or value[position - 1] == '/'):
-                    self.protected.add(reference_key(self.audit.reference(value[position:])))
-                # Preserve explicit references anywhere in operation/recovery JSON.
-                for match in re.finditer(r'(?:^|/)(media/[^\s"<>]*?\.json)(?=$|[\s"<>])', value, re.I):
-                    try: self.protected.add(reference_key(self.audit.reference(match.group(1))))
-                    except ValueError: raise ValueError(f'안전하게 해석할 수 없는 미디어 참조: {relative}')
-            if signature(path.stat()) != before:
-                raise ValueError('참조 기록이 검사 중 변경되었습니다. 서버·작업을 종료하세요.')
-            connection.execute('INSERT INTO observed_references VALUES (?,?,?,?)',
-                               ('reference', relative, before[2], file_hash.hexdigest()))
+            sha = cache.hit('reference', relative, info)
+            if sha is not None:
+                for target, _ in cache.rows('reference', relative): self.protected.add(target)
+                completed_bytes += before[2]
+                progress('prep-work', completed_bytes, relative)
+            else:
+                cache.begin('reference', relative, info)
+                file_hash = hashlib.sha256()
+                if fingerprint_version == 1:
+                    fingerprint.update(relative.encode()); fingerprint.update(b'\0' + str(before[2]).encode() + b'\0')
+                def protect(target):
+                    self.protected.add(target)
+                    cache.add('reference', relative, target)
+                hasher = HashPair(fingerprint, file_hash) if fingerprint_version == 1 else file_hash
+                for value in strings(path, maximum, hasher, reference_read):
+                    value = value.replace('\\', '/')
+                    position = value.lower().find('media/')
+                    if value.lower().endswith('.json') and position >= 0 and (position == 0 or value[position - 1] == '/'):
+                        protect(reference_key(self.audit.reference(value[position:])))
+                    for match in re.finditer(r'(?:^|/)(media/[^\s"<>]*?\.json)(?=$|[\s"<>])', value, re.I):
+                        try: protect(reference_key(self.audit.reference(match.group(1))))
+                        except ValueError: raise ValueError(f'안전하게 해석할 수 없는 미디어 참조: {relative}')
+                sha = file_hash.hexdigest()
+                if signature(path.stat()) != before:
+                    raise ValueError('참조 기록이 검사 중 변경되었습니다. 서버·작업을 종료하세요.')
+                cache.finish('reference', relative, sha)
+            if signature(path.stat()) != before: raise ValueError(f'참조 기록이 검사 중 변경되었습니다: {relative}')
+            connection.execute('INSERT INTO observed_references VALUES (?,?,?,?)', ('reference', relative, before[2], sha))
             completed_files += 1
+            cache_progress()
             progress('prep-files', completed_files, relative)
-            if progress: progress('references', len(self.protected), relative)
         progress('prep-current-start', 0, str(self.db))
         for relative, inventory_size in connection.execute('SELECT path,size FROM current ORDER BY path'):
-            progress('prep-file-bytes', inventory_size, relative)
-            if progress: progress('current', len(self.items), relative)
-            data = self.audit.read_bytes(relative)
-            file_hash = hashlib.sha256(data)
-            fingerprint.update(relative.encode()); fingerprint.update(file_hash.digest())
-            connection.execute('INSERT INTO observed_references VALUES (?,?,?,?)',
-                               ('current', relative, len(data), file_hash.hexdigest()))
-            page = json.loads(data)
-            if not isinstance(page.get('items'), list):
-                raise ValueError(f'현재 청크 items 형식 오류: {relative}')
-            for item_number, item in enumerate(page['items'], 1):
-                mid = item['media_id']
-                if mid in self.items:
-                    raise ValueError('현재 DB에 중복 media_id가 있어 정리를 중단합니다.')
-                self.items[mid] = item
+            path = self.audit.safe_file(relative)
+            info = path.stat()
+            before = signature(info)
+            if info.st_size > maximum: raise ValueError('JSON 읽기 한도를 초과했습니다.')
+            progress('prep-file-bytes', info.st_size, relative)
+            sha = cache.hit('current', relative, info)
+            if sha is None:
+                cache.begin('current', relative, info)
+                data = self.audit.read_bytes(relative)
+                sha = hashlib.sha256(data).hexdigest()
+                page = json.loads(data)
+                if not isinstance(page.get('items'), list): raise ValueError(f'현재 청크 items 형식 오류: {relative}')
+                rows = ((item['media_id'], json.dumps(item, ensure_ascii=True)) for item in page['items'])
+            else:
+                page = data = None
+                rows = cache.rows('current', relative)
+            for item_number, (mid, value) in enumerate(rows, 1):
+                if mid in self.items: raise ValueError('현재 DB에 중복 media_id가 있어 정리를 중단합니다.')
+                connection.execute('INSERT INTO items VALUES (?,?)', (mid, value))
+                self.items.count += 1
+                if page is not None: cache.add('current', relative, mid, value)
                 if len(self.items) % 1000 == 0:
                     progress('current', len(self.items), relative)
-                    progress('prep-work', completed_bytes + inventory_size * item_number // len(page['items']), relative)
+                    if page is not None:
+                        progress('prep-work', completed_bytes + inventory_size * item_number // len(page['items']), relative)
+            if signature(path.stat()) != before: raise ValueError(f'현재 청크가 검사 중 변경되었습니다: {relative}')
+            if page is not None: cache.finish('current', relative, sha)
+            if fingerprint_version == 1:
+                fingerprint.update(relative.encode()); fingerprint.update(bytes.fromhex(sha))
+            connection.execute('INSERT INTO observed_references VALUES (?,?,?,?)', ('current', relative, info.st_size, sha))
             completed_bytes += inventory_size
             completed_files += 1
+            cache_progress()
             progress('prep-work', completed_bytes, relative)
             progress('prep-files', completed_files, relative)
-            del page, data
-            item = None
-            if progress: progress('current', len(self.items), relative)
+            page = data = rows = None
+            progress('current', len(self.items), relative)
+        if fingerprint_version == 2:
+            # A versioned file-hash manifest supports reuse; raw SHA state cannot
+            # be reconstructed from per-file digests used by legacy plans.
+            for row in connection.execute('SELECT role,path,size,sha256 FROM observed_references ORDER BY role,path'):
+                fingerprint.update(json.dumps(row, ensure_ascii=True).encode() + b'\n')
+        cache.complete()
+        self.preflight_cache_stats = dict(cache.stats)
         self.fingerprint = fingerprint.hexdigest()
         connection.commit()
         self.verification_cache = None
@@ -520,6 +574,13 @@ def connect_plan(path, create=False, readonly=False):
         connection.executescript('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);'
                                 'CREATE TABLE files(path TEXT PRIMARY KEY,sha TEXT,size INTEGER,verdict TEXT,reason TEXT,state TEXT);')
     return connection
+
+
+@contextmanager
+def contextmanager_plan(path):
+    connection = connect_plan(path, readonly=True)
+    try: yield connection
+    finally: connection.close()
 
 
 def set_meta(connection, key, value):
@@ -638,7 +699,7 @@ def count_prune_json(db, under='media', plan=None, resume=False, max_files=None,
         if connection: connection.close()
 
 
-def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, max_files=None, under='media', progress=None, stop_timeout=120, memory_budget_mib=None, *, retention=None):
+def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, max_files=None, under='media', progress=None, stop_timeout=120, memory_budget_mib=None, *, retention=None, full_preflight=False):
     db = Path(db).expanduser().resolve()
     if not db.is_dir(): raise ValueError('DB 디렉토리가 없습니다.')
     plan = validate_plan_path(db, plan)
@@ -648,7 +709,11 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
     if under != 'media' and not under.startswith('media/'):
         raise ValueError('--under는 media 또는 그 하위 디렉토리여야 합니다.')
     if progress: progress('waiting-server', 0, str(db))
-    with offline(db, stopped, stop_timeout, automatic=retention is not None), working_context(db, maximum, progress, memory_budget_mib) as context:
+    fingerprint_version = 2
+    if resume:
+        with contextmanager_plan(plan) as existing:
+            fingerprint_version = metadata(existing).get('fingerprint_version', 1)
+    with offline(db, stopped, stop_timeout, automatic=retention is not None), working_context(db, maximum, progress, memory_budget_mib, full_preflight=full_preflight, fingerprint_version=fingerprint_version) as context:
         progress = context.progress
         for source in context.config.get('sources', []):
             if source.get('protocol', 'file') == 'file' and plan.is_relative_to(Path(source['root']).expanduser().resolve()):
@@ -671,7 +736,7 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
                     raise ValueError('삭제를 시작한 계획은 미리보기 이어하기를 할 수 없습니다.')
             else:
                 for key, value in {'format': FORMAT, 'plan_id': uid(), 'db': str(db), 'under': under,
-                                   'fingerprint': context.fingerprint, 'maximum': maximum, 'status': 'planning'}.items():
+                                   'fingerprint': context.fingerprint, 'fingerprint_version': 2, 'maximum': maximum, 'status': 'planning'}.items():
                     set_meta(connection, key, value)
                 save_snapshot(connection, context.connection)
                 connection.commit()
@@ -741,7 +806,7 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
             connection.close()
 
 
-def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None, reverify_all=False, *, automatic=False):
+def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None, reverify_all=False, *, automatic=False, full_preflight=False):
     db = Path(db).expanduser().resolve()
     plan = validate_plan_path(db, plan)
     if progress: progress('opening-plan', 0, str(plan))
@@ -788,7 +853,7 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                                      ('apply-run-total', min(row[1], max_files) if max_files else row[1]),
                                      ('apply-run-bytes', run_bytes), (source, round(baseline * 1000))):
                     progress(phase, value, str(plan))
-        with offline(db, stopped, stop_timeout, automatic=automatic), working_context(db, meta['maximum'], progress, memory_budget_mib, prepare_apply) as context:
+        with offline(db, stopped, stop_timeout, automatic=automatic), working_context(db, meta['maximum'], progress, memory_budget_mib, prepare_apply, full_preflight=full_preflight or reverify_all, fingerprint_version=meta.get('fingerprint_version', 1)) as context:
             progress = context.progress
             if context.fingerprint != meta['fingerprint']:
                 raise mismatch_error(connection, context, plan, '현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')

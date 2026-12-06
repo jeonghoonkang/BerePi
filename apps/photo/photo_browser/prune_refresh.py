@@ -7,7 +7,7 @@ import tempfile
 
 
 def refresh_prune(db, source_plan, plan, stopped=False, resume=False, max_files=None, progress=None,
-                  stop_timeout=120, memory_budget_mib=None):
+                  stop_timeout=120, memory_budget_mib=None, full_preflight=False):
     from db_prune import (validate_plan_path, connect_plan, metadata, offline, working_context,
                           VerificationCache, reference_key, signature, set_meta, summary, uid)
     from prune_diagnostics import save_snapshot, mismatch_error
@@ -27,8 +27,13 @@ def refresh_prune(db, source_plan, plan, stopped=False, resume=False, max_files=
             raise ValueError('기존 계획의 DB 경로와 --db가 다릅니다.')
         if original['status'] in {'refreshing', 'partial_refresh'}:
             raise ValueError('갱신 중인 계획은 --from-plan으로 사용할 수 없습니다. 원래 계획과 --resume을 사용하세요.')
+        fingerprint_version = 2
+        if resume:
+            from db_prune import contextmanager_plan
+            with contextmanager_plan(plan) as existing:
+                fingerprint_version = metadata(existing).get('fingerprint_version', 1)
         if progress: progress('waiting-server', 0, str(db))
-        with offline(db, stopped, stop_timeout), working_context(db, original['maximum'], progress, memory_budget_mib) as context:
+        with offline(db, stopped, stop_timeout), working_context(db, original['maximum'], progress, memory_budget_mib, full_preflight=full_preflight, fingerprint_version=fingerprint_version) as context:
             progress = context.progress
             # Both files must stay outside all actual media roots.
             for target in (source_plan, plan):
@@ -70,7 +75,7 @@ def refresh_prune(db, source_plan, plan, stopped=False, resume=False, max_files=
                     total = staged.execute('SELECT COUNT(*) FROM refresh_queue').fetchone()[0]
                     for key in ('last_apply_run', 'last_apply_verification'):
                         staged.execute('DELETE FROM meta WHERE key=?', (key,))
-                    for key, value in dict(plan_id=uid(), fingerprint=context.fingerprint, status='refreshing',
+                    for key, value in dict(plan_id=uid(), fingerprint=context.fingerprint, fingerprint_version=2, status='refreshing',
                                            refresh_source_plan=str(source_plan), refresh_source_plan_id=original['plan_id'],
                                            refresh_total_files=total, refresh_processed_files=0).items():
                         set_meta(staged, key, value)

@@ -94,6 +94,7 @@ def main(argv=None):
     refresh.add_argument('--max-files', type=bounded_number(1, 1000000000), help='이번 실행에서 재검증할 최대 후보 수')
     refresh.add_argument('--progress-interval', type=refresh_interval, default=5)
     for command in (prune, apply, refresh):
+        command.add_argument('--full-preflight', action='store_true', help='사전 검증 JSON 캐시를 사용하지 않고 전체 내용·해시·참조·사진 정보를 다시 검사')
         command.add_argument('--no-telegram-send', action='store_true',
                              help='기본 telegram-send 종료 알림을 보내지 않음 (종료 요약 출력은 유지)')
         command.add_argument('--notify-telegram', action='store_true',
@@ -274,15 +275,15 @@ def dispatch(args, parser, info, activity):
                                     from prune_refresh import refresh_prune
                                     result = refresh_prune(args.db, args.from_plan, args.plan, args.server_stopped,
                                                            args.resume, args.max_files, monitor,
-                                                           stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib)
+                                                           stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib, full_preflight=args.full_preflight)
                                 elif args.command == 'db-prune-plan':
                                     result = plan_prune(args.db, args.plan, args.server_stopped, args.resume,
                                                         args.max_json_mib * 1024 * 1024, args.max_files, args.under, monitor,
-                                                        stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib)
+                                                        stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib, full_preflight=args.full_preflight)
                                 else:
                                     result = apply_prune(args.db, args.plan, args.confirm, args.server_stopped, args.max_files, monitor,
                                                          stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib,
-                                                         reverify_all=args.reverify_all)
+                                                         reverify_all=args.reverify_all, full_preflight=args.full_preflight)
                                 monitor.finish(result['status'], result)
                         finally:
                             # Keep the last persisted progress record on failures too.

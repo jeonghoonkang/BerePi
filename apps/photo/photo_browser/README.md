@@ -2032,9 +2032,51 @@ duplicates JSON 디스크 480.00 MiB · 현재 파일 8.00 MiB
 
 진행 로그에도 `prep_allocated_bytes`, `prep_allocation_estimated`, `prep_duplicates_files`, `prep_duplicates_bytes`, `prep_duplicates_allocated_bytes`, `prep_current_file`, `prep_current_file_bytes`를 저장합니다.
 
-사전 검증 건수는 삭제 처리 건수와 합산하지 않습니다. 검증 완료 후에는 실제 소요 시간을 남기고 삭제 대상 진행률로 전환합니다. 삭제·최종 집계까지의 전체 작업 ETA는 삭제 처리 속도 표본이 모이면 계산하며, 실제 사전 검증에 이미 쓴 시간을 전체 예상 소요 시간에 포함합니다. 재개 실행도 사전 검증을 수행하며, 이번 변경은 참조 검증 결과를 재사용하는 최적화를 추가한 것은 아닙니다.
+사전 검증 건수는 삭제 처리 건수와 합산하지 않습니다. 검증 완료 후에는 실제 소요 시간을 남기고 삭제 대상 진행률로 전환합니다. 삭제·최종 집계까지의 전체 작업 ETA는 삭제 처리 속도 표본이 모이면 계산하며, 실제 사전 검증에 이미 쓴 시간을 전체 예상 소요 시간에 포함합니다. 재개 실행도 사전 검증을 수행하며, 검증 결과 재사용 여부는 아래 사전 검증 JSON 캐시 정책을 따릅니다.
 
 진행 로그에는 `prep_step`, `prep_label`, `prep_discovered_paths`, `prep_total_files`, `prep_processed_files`, `prep_total_bytes`, `prep_processed_bytes`, `prep_percent`, `prep_items_processed`, `prep_elapsed_seconds`, `prep_estimated_total_seconds`, `prep_remaining_seconds`, `prep_estimated_finish_at`, `prep_completed`, `prep_estimate_status`를 함께 기록합니다. 기존 최대 5개 순환 로그 정책은 유지합니다.
+
+### 사전 검증 JSON 캐시와 전체 재검증
+
+`db-prune-plan`, `db-prune-refresh`, `db-prune-apply`는 기본적으로 사전 검증 결과를 **`$DB/.prune-preflight.sqlite`** 한 파일에 저장합니다. 해시·추출한 복구 참조·현재 사진 항목을 파일별로 저장하며, 재사용 시 현재 사진 항목은 JSON을 다시 파싱하지 않고 SQLite에서 복원합니다. `index.json`과 `config.json`은 초기 경로·현재 청크 목록 확인을 위해 계속 읽습니다. 전체 파일 목록 탐색·stat 조회·SQLite 복원 시간은 남습니다.
+
+장치·inode·논리 크기·나노초 mtime·ctime이 모두 일치하고 파서 버전·DB 경로·읽기 한도가 같을 때만 재사용합니다. inode·시각 정보가 부족하면 다시 읽습니다. 신규·변경 파일은 해시와 내용 검증을 다시 수행하고, 기존에 추출한 참조·사진 항목을 파일 단위로 교체합니다. 삭제되거나 현재 인덱스에서 빠진 파일의 정보는 다음 실행에 복원하지 않고 캐시에서도 제거합니다. 현재 DB의 중복 사진 ID 검사는 재사용 경로에서도 유지합니다.
+
+실행은 서버·쓰기 잠금 안에서 진행하고 파일 검증 전후 식별 정보를 비교합니다. 파일 단위 트랜잭션으로 완료한 캐시만 재사용하므로 중단된 파일은 다음 실행에 다시 검사합니다. 저장된 추출 결과에는 체크섬을 두며, 캐시 손상·파서 버전 변경 시 전체 재검증으로 재구축합니다. 디스크 부족·입출력 실패 등은 삭제를 진행하지 않고 오류로 중단합니다. 이 캐시는 삭제 승인 정보가 아니며, 계획 ID·현재 참조 보호·후보 JSON·실제 사진 검증은 계속 적용합니다.
+
+**최초 실행은 캐시 구축 때문에 기존처럼 오래 걸릴 수 있습니다.** 이후 변경이 적으면 큰 참조 JSON의 읽기·파싱을 생략합니다. 화면과 진행 로그에는 재사용·내용 재검증 파일 수를 표시하며, 로그 필드는 `prep_cache_reused_files`, `prep_cache_rechecked_files`, `prep_cache_file`입니다. 캐시가 재사용된 바이트도 완료 작업량에 포함하므로 진행률은 실제 디스크 읽기량과 다릅니다.
+
+이전 형식 계획의 전체 해시는 원문 바이트를 이어서 계산한 값이어서 파일별 SHA-256만으로 재현할 수 없습니다. **기존 계획을 그대로 apply/resume하면 기존 전체 읽기를 유지합니다.** 새 계획·새 갱신 계획은 `fingerprint_version: 2`의 파일별 해시 목록을 사용합니다. 기존 32시간 계획을 재사용하려면 원래 계획에서 `db-prune-refresh`로 새 파일을 만들면 됩니다. 새 갱신 계획의 이후 재개·적용부터 증분 사전 검증을 사용할 수 있습니다. 기존 계획의 ID·해시를 강제로 바꾸지 않습니다.
+
+```bash
+DB=/home/tinyos/devel/BerePi/apps/photo_browser/db
+CLI=/home/tinyos/devel/BerePi/apps/photo/photo_browser/cli.py
+OLD_PLAN=/var/tmp/photo-db-prune.sqlite
+NEW_PLAN=/var/tmp/photo-db-prune-cached.sqlite
+
+# 기존 계획은 보존하고 새 계획으로 갱신. 기본값이 증분 사전 검증입니다.
+python3 "$CLI" --db "$DB" db-prune-refresh \
+  --from-plan "$OLD_PLAN" --plan "$NEW_PLAN" \
+  --server-stopped --progress-display pretty
+
+# 출력 계획 생성 이후 갱신이 중단된 경우
+python3 "$CLI" --db "$DB" db-prune-refresh \
+  --from-plan "$OLD_PLAN" --plan "$NEW_PLAN" --resume \
+  --server-stopped --progress-display pretty
+
+# 전체 사전 검증을 강제하려면 위 plan/refresh/apply 명령에 추가
+# --full-preflight
+
+# 새 계획의 plan_id를 확인한 뒤 전체 사전 검증으로 적용하는 예
+NEW_ID='새_plan_id'
+python3 "$CLI" --db "$DB" db-prune-apply \
+  --plan "$NEW_PLAN" --confirm "$NEW_ID" \
+  --server-stopped --progress-display pretty --full-preflight
+```
+
+`--full-preflight`는 캐시 재사용을 끄고 모든 사전 검증 JSON을 다시 읽어 캐시도 갱신합니다. 삭제 대상 후보와 실제 사진까지 모두 재검증하려면 apply의 기존 `--reverify-all`을 사용하며, 이 옵션은 이제 전체 사전 검증도 포함합니다. 파일 시각을 임의로 복원하는 관리자 작업이나 속성 정보가 신뢰되지 않는 NFS/SMB 등에서는 `--full-preflight`를 사용하세요. 속성 기반 재사용은 매번 모든 원문을 해시하는 것과 동일한 변경 감지 보장을 제공하지 않습니다.
+
+캐시는 사진 정보를 포함하므로 일반 사용자 읽기 권한을 제한합니다(0600). 실행을 모두 중지한 뒤 캐시 SQLite를 삭제하면 다음 실행에서 재구축할 수 있으며 기존 계획은 유지됩니다. 삭제된 행의 공간은 SQLite가 재사용하므로 캐시 파일 크기가 즉시 줄지는 않습니다.
 
 ### 기존 계획·검증 캐시로 삭제 대기 후보만 갱신
 
@@ -2081,7 +2123,7 @@ python3 "$CLI" --db "$DB" db-prune-apply \
 
 `--resume`은 새 출력 계획이 만들어진 후의 갱신 중단에 사용합니다. 초기 SQLite 복사 중 중단되어 출력 파일이 없다면 `--resume` 없이 처음 갱신 명령을 실행하세요. 출력 계획은 고유 ID·갱신 대기 상태를 저장한 뒤에만 게시되며 원래 계획을 덮어쓰지 않습니다. 재개 중 현재 DB가 다시 변경됐다면 중단하고, 원래 계획에서 다른 출력 파일명으로 갱신하세요. 완료한 갱신 계획은 `--resume`하지 않고 `status` 확인 후 적용합니다.
 
-진행 화면·5초 로그·RAM 표시·ETA·종료 알림은 기존 prune 명령과 같습니다. 검증 준비 단계의 용량과 진행률을 먼저 표시하며, 후보 재검증 단계에서는 이번 갱신 대상 수와 처리율·예상 종료 시간을 표시합니다. 결과에는 `refresh_source_plan`, `refresh_source_plan_id`, `refresh_total_files`, `refresh_processed_files`, `refresh_remaining_files`, `last_refresh_verification`을 포함합니다. 해시 재사용 건수는 `media_hash_reused`, 실제 재해시 건수는 `media_rehashed`입니다. 준비 단계의 현재 DB·참조 JSON 전체 읽기는 계속 필요하므로 기존 32시간 전체 반복을 줄이지만 즉시 끝나는 동작은 아닙니다.
+진행 화면·5초 로그·RAM 표시·ETA·종료 알림은 기존 prune 명령과 같습니다. 검증 준비 단계의 용량과 진행률을 먼저 표시하며, 후보 재검증 단계에서는 이번 갱신 대상 수와 처리율·예상 종료 시간을 표시합니다. 결과에는 `refresh_source_plan`, `refresh_source_plan_id`, `refresh_total_files`, `refresh_processed_files`, `refresh_remaining_files`, `last_refresh_verification`을 포함합니다. 해시 재사용 건수는 `media_hash_reused`, 실제 재해시 건수는 `media_rehashed`입니다. 사전 검증은 위 JSON 캐시 정책을 따르며, 최초 구축·이전 형식 계획·전체 재검증에서는 전체 읽기가 필요합니다. 캐시가 있어도 파일 탐색·속성 확인·SQLite 복원과 삭제 대기 후보 재검증 시간은 남습니다.
 
 `db-prune-plan --plan 기존파일`을 `--resume` 없이 실행하면 기존 파일을 덮어쓰지 않고 **사전 검증 전에 즉시 오류**를 출력합니다. DB 변경 후의 갱신에는 위 `db-prune-refresh`를 사용하세요.
 
@@ -2125,7 +2167,7 @@ python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-apply \
 cat /var/tmp/photo-db-prune-new.sqlite.changes-xxxx.jsonl
 ```
 
-별도의 진단 옵션은 필요하지 않습니다. 진단이 추가되어도 기존 사전 검증 전체 읽기는 수행하므로 오래 걸리는 검증 시간이 줄어드는 기능은 아닙니다. 변경을 확인한 뒤에는 DB 수정 작업을 중지한 상태에서 새 계획을 생성하고 그 계획 ID로 적용하세요. 새 계획 생성에는 기존과 같은 검증 시간이 필요합니다.
+별도의 진단 옵션은 필요하지 않습니다. 사전 검증은 위 JSON 캐시 정책을 따릅니다. 변경 파일 진단 자체가 검증을 생략하지는 않습니다. 변경을 확인한 뒤에는 DB 수정 작업을 중지한 상태에서 새 계획을 생성하고 그 계획 ID로 적용하세요. 새 계획 생성에는 기존과 같은 검증 시간이 필요합니다.
 
 ### DB prune apply 중단 후 재개와 누적 처리 수
 

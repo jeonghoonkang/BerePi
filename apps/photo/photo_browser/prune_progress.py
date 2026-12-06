@@ -18,10 +18,13 @@ KST = timezone(timedelta(hours=9), 'KST')
 
 
 def plan_lines(state):
+    cache = []
+    if state.get('operation') == 'db-prune-plan' and 'prep_cache_reused_files' in state:
+        cache.append(f"검증 캐시 재사용 {state['prep_cache_reused_files']:,}개 · 내용 재검증 {state.get('prep_cache_rechecked_files', 0):,}개")
     if 'current_json_files' not in state:
-        return []
+        return cache
     label = '최초(재집계)' if state['initial_count_reconstructed'] else '최초'
-    return [
+    return cache + [
         f"{label} {state['initial_json_files']:,} · 현재 전체 {state['current_json_files']:,} · 이전 완료 {state['previous_json_files']:,}",
         f"누적 완료 {state['cumulative_json_files']:,} ({state['overall_percent']:.2f}%) · 남은 {state['remaining_json_files']:,}개",
     ]
@@ -143,6 +146,9 @@ class PruneProgress:
             if self.failure:
                 raise OSError(f'필수 진행 로그 저장 실패: {self.failure}')
             self.state.update(phase=phase, phase_count=count, path=str(path)[-4096:])
+            if phase == 'prep-cache-reused': self.state['prep_cache_reused_files'] = count
+            if phase == 'prep-cache-rechecked': self.state['prep_cache_rechecked_files'] = count
+            if phase == 'prep-cache-path': self.state['prep_cache_file'] = str(path)
             if self.preparation is not None:
                 self.preparation.update(phase, count, time.monotonic(), str(path))
             apply_fields = {'apply-scope-total': 'apply_scope_files', 'apply-scope-bytes': 'apply_scope_bytes',

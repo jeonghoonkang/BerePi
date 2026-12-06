@@ -96,7 +96,8 @@ class PruneStatusTests(unittest.TestCase):
                 arguments = ['--db', str(root / 'db'), operation, '--plan', str(root / 'plan.sqlite'), '--server-stopped']
                 if operation == 'db-prune-apply': arguments.extend(['--confirm', 'final-plan-id'])
                 out, err = io.StringIO(), io.StringIO()
-                with patch(function, return_value=result), patch('prune_completion.send_telegram', side_effect=OSError('offline')), \
+                with patch('builtins.input', return_value='y'), patch('refresh_history.history_path', return_value=root / 'review.sqlite'), \
+                        patch(function, return_value=result), patch('prune_completion.send_telegram', side_effect=OSError('offline')), \
                         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     code = main(arguments)
                 self.assertEqual(code, 0, err.getvalue())

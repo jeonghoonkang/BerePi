@@ -405,7 +405,7 @@ class DBPruneTests(unittest.TestCase):
         for chunk in sorted(json.loads((self.db / 'index.json').read_bytes())['chunks'], key=lambda c: c['path']):
             expected.update(chunk['path'].encode())
             expected.update(hashlib.sha256((self.db / chunk['path']).read_bytes()).digest())
-        with working_context(self.db, 64 * 1024 * 1024, None, 1) as context:
+        with working_context(self.db, 64 * 1024 * 1024, None, 1, fingerprint_version=1) as context:
             self.assertEqual(context.fingerprint, expected.hexdigest())
             self.assertNotIsInstance(context.items, dict)
             self.assertNotIsInstance(context.protected, set)

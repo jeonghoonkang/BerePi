@@ -25,14 +25,20 @@ class PreparationProgress:
 
     def update(self, phase, count, now, path=None):
         if self.finished is not None: return
-        fields = {'prep-total-allocated': 'prep_allocated_bytes', 'prep-duplicates-files': 'prep_duplicates_files',
+        fields = {'prep-cache-reused': 'prep_cache_reused_files', 'prep-cache-rechecked': 'prep_cache_rechecked_files',
+                  'prep-total-allocated': 'prep_allocated_bytes', 'prep-duplicates-files': 'prep_duplicates_files',
                   'prep-duplicates-bytes': 'prep_duplicates_bytes', 'prep-duplicates-allocated': 'prep_duplicates_allocated_bytes',
                   'prep-file-bytes': 'prep_current_file_bytes'}
         if phase in fields:
             self.capacity[fields[phase]] = count
             if phase == 'prep-file-bytes': self.capacity['prep_current_file'] = path
         elif phase == 'prep-allocation-estimated': self.capacity['prep_allocation_estimated'] = bool(count)
-        if phase == 'prep-discovery': self._stage(2, '검증 목록 수집', now)
+        if phase == 'prep-cache-rebuild':
+            self.discovered = self.files = self.items = self.work = 0
+            self.total_files = self.total_bytes = None
+            self.capacity.clear(); self.samples.clear()
+            self._stage(1, '캐시 오류 · 전체 재검증 준비', now)
+        elif phase == 'prep-discovery': self._stage(2, '검증 목록 수집', now)
         elif phase == 'discovering-references': self.discovered = count
         elif phase == 'prep-total-files': self.total_files = count
         elif phase == 'prep-total-bytes':
@@ -93,10 +99,14 @@ def preparation_lines(state):
         if not state.get('prep_completed'): return []
         disk = state.get('prep_allocated_bytes')
         suffix = ' · 디스크 ' + ('~' if state.get('prep_allocation_estimated') else '') + human_bytes(disk) if disk is not None else ''
+        if 'prep_cache_reused_files' in state:
+            suffix += f" · 캐시 {state['prep_cache_reused_files']:,} / 재검증 {state.get('prep_cache_rechecked_files', 0):,}개"
         return [f"사전 검증 완료 · 소요 {state['prep_elapsed_seconds'] / 60:.2f}분 · 파일 {state['prep_processed_files']:,}개{suffix}"]
     total = state.get('prep_total_files')
     if total is None: return [f"검증 목록 확인 경로 {state['prep_discovered_paths']:,}개 · 경과 {state['prep_elapsed_seconds'] / 60:.2f}분"]
     lines = [f"사전 검증 파일 {state['prep_processed_files']:,}/{total:,}개 · 현재 DB 항목 {state['prep_items_processed']:,}개"]
+    if 'prep_cache_reused_files' in state:
+        lines.append(f"검증 캐시 재사용 {state['prep_cache_reused_files']:,}개 · 내용 재검증 {state.get('prep_cache_rechecked_files', 0):,}개")
     disk = state.get('prep_allocated_bytes')
     if disk is not None:
         prefix = '~' if state.get('prep_allocation_estimated') else ''
