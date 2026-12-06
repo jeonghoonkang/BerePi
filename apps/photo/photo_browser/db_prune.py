@@ -110,7 +110,7 @@ def meaningful(item):
     return result
 
 
-def walk(root, skip_media=False, on_path=None):
+def walk(root, skip_media=False, on_path=None, with_stat=False):
     # Keep one directory iterator per depth, not a list of every pending folder.
     root = Path(root)
     stack = []
@@ -133,7 +133,7 @@ def walk(root, skip_media=False, on_path=None):
                     if on_path: on_path(child)
                     stack.append((child, os.scandir(child)))
             elif stat.S_ISREG(info.st_mode):
-                yield Path(entry.path)
+                yield (Path(entry.path), info) if with_stat else Path(entry.path)
     finally:
         for _, entries in stack: entries.close()
 
@@ -146,7 +146,6 @@ def strings(path, maximum, hasher=None, on_read=None):
         while True:
             data = stream.read(1024 * 1024)
             if not data: break
-            if on_read: on_read()
             if hasher is not None: hasher.update(data)
             position = 0
             if escaped:
@@ -169,6 +168,7 @@ def strings(path, maximum, hasher=None, on_read=None):
                     escaped = True
                 else:
                     token.append(data[position]); position += 1
+            if on_read: on_read(len(data))
         if inside:
             raise ValueError(f'미완성 JSON 문자열이 있어 참조 확인을 중단합니다: {path}')
 
@@ -305,26 +305,45 @@ class Context:
         self.items = DiskItems(connection, memory)
         fingerprint = hashlib.sha256()
         self.protected = DiskSet(connection)
-        connection.execute('CREATE TABLE current(path TEXT PRIMARY KEY) WITHOUT ROWID')
-        connection.execute('CREATE TABLE refs(path TEXT PRIMARY KEY) WITHOUT ROWID')
+        connection.execute('CREATE TABLE current(path TEXT PRIMARY KEY, size INTEGER) WITHOUT ROWID')
+        connection.execute('CREATE TABLE refs(path TEXT PRIMARY KEY, size INTEGER) WITHOUT ROWID')
+        progress('prep-discovery', 0, str(self.db))
+        current_files = current_bytes = 0
         for path in self.audit.current:
             self.protected.add(reference_key(path))
-            connection.execute('INSERT INTO current VALUES (?)', (path,))
+            size = self.audit.safe_file(path).stat().st_size
+            current_files += 1; current_bytes += size
+            connection.execute('INSERT INTO current VALUES (?,?)', (path, size))
+            progress('discovering-references', current_files, path)
         # Release index item-ID lists and path sets before reading photo chunks.
         self.audit.current.clear()
         self.audit.manifest = None
-        for path in walk(self.db, skip_media=True,
-                         on_path=lambda path: progress('discovering-references', 0, str(path))):
+        reference_files = reference_bytes = 0
+        discovered = current_files
+        def inventory(path):
+            nonlocal discovered
+            discovered += 1
+            progress('discovering-references', discovered, str(path))
+        for path, info in walk(self.db, skip_media=True, on_path=inventory, with_stat=True):
             if path.suffix.lower() in {'.json', '.jsonl'}:
-                connection.execute('INSERT INTO refs VALUES (?)', (path.relative_to(self.db).as_posix(),))
+                connection.execute('INSERT INTO refs VALUES (?,?)', (path.relative_to(self.db).as_posix(), info.st_size))
+                reference_files += 1; reference_bytes += info.st_size
         connection.commit()
-        for (relative,) in connection.execute('SELECT path FROM refs ORDER BY path'):
+        progress('prep-total-files', current_files + reference_files, str(self.db))
+        progress('prep-total-bytes', current_bytes + reference_bytes, str(self.db))
+        completed_files = completed_bytes = 0
+        progress('prep-reference-start', 0, str(self.db))
+        def reference_read(size):
+            nonlocal completed_bytes
+            completed_bytes += size
+            progress('prep-work', completed_bytes, relative)
+        for relative, inventory_size in connection.execute('SELECT path,size FROM refs ORDER BY path'):
             path = self.db / relative
             relative = path.relative_to(self.db).as_posix()
             if progress: progress('references', len(self.protected), relative)
             before = signature(path.stat())
             fingerprint.update(relative.encode()); fingerprint.update(b'\0' + str(before[2]).encode() + b'\0')
-            for value in strings(path, maximum, fingerprint, lambda: progress('references-read', len(self.protected), relative)):
+            for value in strings(path, maximum, fingerprint, reference_read):
                 value = value.replace('\\', '/')
                 position = value.lower().find('media/')
                 if value.lower().endswith('.json') and position >= 0 and (position == 0 or value[position - 1] == '/'):
@@ -335,20 +354,29 @@ class Context:
                     except ValueError: raise ValueError(f'안전하게 해석할 수 없는 미디어 참조: {relative}')
             if signature(path.stat()) != before:
                 raise ValueError('참조 기록이 검사 중 변경되었습니다. 서버·작업을 종료하세요.')
+            completed_files += 1
+            progress('prep-files', completed_files, relative)
             if progress: progress('references', len(self.protected), relative)
-        for (relative,) in connection.execute('SELECT path FROM current ORDER BY path'):
+        progress('prep-current-start', 0, str(self.db))
+        for relative, inventory_size in connection.execute('SELECT path,size FROM current ORDER BY path'):
             if progress: progress('current', len(self.items), relative)
             data = self.audit.read_bytes(relative)
             fingerprint.update(relative.encode()); fingerprint.update(hashlib.sha256(data).digest())
             page = json.loads(data)
             if not isinstance(page.get('items'), list):
                 raise ValueError(f'현재 청크 items 형식 오류: {relative}')
-            for item in page['items']:
+            for item_number, item in enumerate(page['items'], 1):
                 mid = item['media_id']
                 if mid in self.items:
                     raise ValueError('현재 DB에 중복 media_id가 있어 정리를 중단합니다.')
                 self.items[mid] = item
-                if len(self.items) % 1000 == 0: progress('current', len(self.items), relative)
+                if len(self.items) % 1000 == 0:
+                    progress('current', len(self.items), relative)
+                    progress('prep-work', completed_bytes + inventory_size * item_number // len(page['items']), relative)
+            completed_bytes += inventory_size
+            completed_files += 1
+            progress('prep-work', completed_bytes, relative)
+            progress('prep-files', completed_files, relative)
             del page, data
             item = None
             if progress: progress('current', len(self.items), relative)
@@ -356,6 +384,7 @@ class Context:
         connection.commit()
         self.verification_cache = None
         self.last_ids = None
+        progress('prep-complete', completed_files, str(self.db))
 
     def physical(self, location, item, role):
         if location.get('protocol') != 'file' or not location.get('path'):

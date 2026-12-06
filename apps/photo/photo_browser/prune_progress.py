@@ -11,6 +11,7 @@ from pathlib import Path
 
 from db_locks import exclusive_file_lock
 from prune_memory import system_memory
+from prune_preparation import PreparationProgress, preparing, preparation_lines
 
 FORMAT = 'photo-browser-db-prune-progress-v1'
 KST = timezone(timedelta(hours=9), 'KST')
@@ -51,6 +52,12 @@ def apply_lines(state):
 
 def apply_timing_line(state):
     if state.get('operation') != 'db-prune-apply': return None
+    if preparing(state):
+        total, remaining = state.get('prep_estimated_total_seconds'), state.get('prep_remaining_seconds')
+        elapsed = state.get('prep_elapsed_seconds', state.get('elapsed_seconds', 0))
+        if total is None or remaining is None:
+            return f'사전 검증 경과 {elapsed / 60:.2f}분 · 남은 시간 계산 중 (목록·속도 표본 확인)'
+        return f'사전 검증 예상 소요 {total / 60:.2f}분 · 남은 {remaining / 60:.2f}분'
     total, remaining = state.get('estimated_total_seconds'), state.get('estimated_remaining_seconds')
     if total is None or remaining is None: return '전체 예상 소요·남은 시간: 계산 대기 (준비 또는 속도 표본 확인 중)'
     return f"전체 예상 소요 {total / 60:.2f}분 · 남은 {remaining / 60:.2f}분"
@@ -85,6 +92,7 @@ class PruneProgress:
         self.stop = threading.Event()
         self.failure = None
         self.started = time.monotonic()
+        self.preparation = PreparationProgress(self.started) if operation == 'db-prune-apply' else None
         self.state = {'format': FORMAT, 'operation': operation, 'status': 'running',
                       'started_at': datetime.now(KST).isoformat(), 'phase': 'starting',
                       'path': str(self.db), 'phase_count': 0, 'processed': 0, 'total': None,
@@ -135,6 +143,8 @@ class PruneProgress:
             if self.failure:
                 raise OSError(f'필수 진행 로그 저장 실패: {self.failure}')
             self.state.update(phase=phase, phase_count=count, path=str(path)[-4096:])
+            if self.preparation is not None:
+                self.preparation.update(phase, count, time.monotonic())
             apply_fields = {'apply-scope-total': 'apply_scope_files', 'apply-scope-bytes': 'apply_scope_bytes',
                             'apply-run-total': 'apply_run_files', 'apply-run-bytes': 'apply_run_bytes',
                             'apply-previous-total': 'apply_previous_processed_files',
@@ -182,6 +192,8 @@ class PruneProgress:
             samples = list(self.samples)
             summary_samples = list(self.summary_samples)
             summary_started = self.summary_started
+            if self.preparation is not None:
+                result.update(self.preparation.snapshot(current, KST))
         elapsed = max(0, current - self.started)
         result.update(current_time=datetime.now(KST).isoformat(), elapsed_seconds=round(elapsed, 2), elapsed_minutes=round(elapsed / 60, 2),
                       progress_percent=None, estimated_remaining_seconds=None, estimated_finish_at=None,
@@ -219,6 +231,8 @@ class PruneProgress:
         if result['status'] in {'failed', 'interrupted'} or (result['status'] != 'running' and (total is None or processed < total)):
             result.update(estimated_remaining_seconds=None, estimated_finish_at=None,
                           estimated_total_seconds=None, estimate_status='stopped')
+        if self.preparation is not None and result['status'] != 'running' and not result.get('prep_completed'):
+            result.update(prep_remaining_seconds=None, prep_estimated_finish_at=None, prep_estimated_total_seconds=None)
         if self.memory_provider is not None:
             result['memory'] = self.memory_provider()
         else:
@@ -288,14 +302,22 @@ class PruneProgress:
             return result
         pct = ('미확정' if result['progress_percent'] is None else f"{result['progress_percent']:.2f}%")
         eta = result['estimated_finish_at'] or f"계산 대기({result['estimate_status']})"
+        if preparing(result): eta = result.get('prep_estimated_finish_at') or '사전 검증 목록·속도 확인 중'
         from prune_memory import memory_line
         memory = ' · ' + memory_line(result['memory']) if 'memory' in result else ''
-        overall = ''.join(' · ' + line for line in plan_lines(result) + apply_lines(result))
+        overall = ''.join(' · ' + line for line in plan_lines(result) + preparation_lines(result) + apply_lines(result))
         timing = apply_timing_line(result)
         if timing: overall += ' · ' + timing
-        print(f"{result['processed']:,} · [{result['current_time']}] {result['status']} · 시작 {result['started_at']} · {result['phase']}: {result['phase_count']:,}"
-              f" · 처리 {result['processed']:,}/{result['total'] if result['total'] is not None else '?'} ({pct}){overall}"
-              f" · 경과 {result['elapsed_minutes']:.2f}분 · 종료 예상 {eta} · {result['path']}{memory}", file=sys.stderr, flush=True)
+        counter = f"처리 {result['processed']:,}/{result['total'] if result['total'] is not None else '?'} ({pct})"
+        prefix = f"{result['processed']:,}"
+        if preparing(result):
+            from prune_preparation import preparation_header
+            counter = preparation_header(result)
+            prefix = '사전 검증'
+        eta_label = '사전 검증 종료 예상' if preparing(result) else '종료 예상'
+        print(f"{prefix} · [{result['current_time']}] {result['status']} · 시작 {result['started_at']} · {result['phase']}: {result['phase_count']:,}"
+              f" · {counter}{overall}"
+              f" · 경과 {result['elapsed_minutes']:.2f}분 · {eta_label} {eta} · {result['path']}{memory}", file=sys.stderr, flush=True)
         return result
 
     def _heartbeat(self):

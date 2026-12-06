@@ -291,6 +291,26 @@ class DBPruneTests(unittest.TestCase):
         self.apply(report)
         self.assertTrue((self.old.parent / 'broken.json').exists())
 
+    def test_preparation_reports_work_totals_and_large_reference_blocks(self):
+        large = self.db / 'duplicates' / 'large.json'
+        large.parent.mkdir(exist_ok=True)
+        large.write_text(json.dumps({'description': 'x' * (2 * 1024 * 1024 + 123)}))
+        references = [path for path in self.db.rglob('*') if path.is_file() and
+                      path.relative_to(self.db).parts[0] != 'media' and path.suffix.lower() in {'.json', '.jsonl'}]
+        chunks = [self.db / entry['path'] for entry in json.loads((self.db / 'index.json').read_bytes())['chunks']]
+        total_bytes = sum(path.stat().st_size for path in references + chunks)
+        events = []
+        self.prepare(progress=lambda *args: events.append(args))
+        self.assertIn(('prep-total-files', len(references) + len(chunks), str(self.db)), events)
+        self.assertIn(('prep-total-bytes', total_bytes, str(self.db)), events)
+        work = [count for phase, count, _ in events if phase == 'prep-work']
+        self.assertEqual(work, sorted(work))
+        self.assertEqual(work[-1], total_bytes)
+        blocks = [count for phase, count, path in events if phase == 'prep-work' and path == 'duplicates/large.json']
+        self.assertGreaterEqual(len(blocks), 3)
+        self.assertEqual(events[-1][0], 'summary')
+        self.assertTrue(any(phase == 'prep-complete' for phase, _, _ in events))
+
     def test_sqlite_indexes_and_low_budget_keep_deletion_and_fingerprint_semantics(self):
         import hashlib
         from db_prune import working_context, signature

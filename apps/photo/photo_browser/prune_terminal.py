@@ -94,7 +94,9 @@ class PruneTerminal:
             return False
         with self.lock:
             from prune_progress import plan_lines, apply_lines, apply_timing_line
-            overview = plan_lines(state) + apply_lines(state)
+            from prune_preparation import preparing, preparation_lines, preparation_header
+            is_preparing = preparing(state)
+            overview = plan_lines(state) + preparation_lines(state) + apply_lines(state)
             timing = apply_timing_line(state)
             rows = 10 + len(overview) + bool(timing)
             if rows != self.HEADER_ROWS:
@@ -111,6 +113,9 @@ class PruneTerminal:
             percent = '미확정' if state['progress_percent'] is None else f"{state['progress_percent']:.2f}%"
             eta = state['estimated_finish_at'] or f"계산 대기 ({state['estimate_status']})"
             remaining = state['estimated_remaining_seconds']
+            if is_preparing:
+                eta = state.get('prep_estimated_finish_at') or '목록·속도 표본 확인 중'
+                remaining = state.get('prep_remaining_seconds')
             if remaining is not None:
                 eta += f' · 남은 {remaining / 60:.2f}분'
             memory = state.get('memory', {})
@@ -120,21 +125,27 @@ class PruneTerminal:
             cache = (f"캐시: {mib(memory.get('cache_used_bytes'))}/{mib(memory.get('cache_budget_bytes'))} MiB"
                      f" · {memory.get('adjustment', '예산 계산 준비 중')}")
             cache = state.get('cache_line', cache)
-            item = (state['processed'], state['path'], state['phase'])
+            item_count = state['processed']
+            if is_preparing:
+                from db_audit import human_bytes
+                item_count = human_bytes(state.get('prep_processed_bytes', 0)) if state.get('prep_total_bytes') is not None else f"경로 {state.get('prep_discovered_paths', 0):,}개"
+            item = (item_count, state['path'], state['phase'])
             # Keep the previous displayed item visible until a new one arrives.
             # Heartbeats and phase changes for the same file must not evict it.
-            if self.recent_items and self.recent_items[-1][:2] == item[:2]:
+            if self.recent_items and (self.recent_items[-1][:2] == item[:2] or (is_preparing and self.recent_items[-1][1] == item[1])):
                 self.recent_items[-1] = item
             else:
                 self.recent_items.append(item)
             items = [''] * (2 - len(self.recent_items)) + [
-                f"{count:,} · {phase} · {path}" for count, path, phase in self.recent_items]
+                f"{count if isinstance(count, str) else format(count, ',')} · {phase} · {path}" for count, path, phase in self.recent_items]
+            stage_line = preparation_header(state) if is_preparing else f"단계: {state.get('apply_stage', state['phase'])} · 처리 {state['processed']:,}/{total} ({percent})"
+            eta_label = '사전 검증 종료 예상' if is_preparing else '전체 작업 종료 예상' if timing else '이번 실행 종료 예상'
             lines = [f"DB prune · {state['operation']} · {state['status']}",
                      f"{state.get('path_label', '로그 파일')}: {state['log_file']}",
                      ram, cache, f"시작: {state['started_at']}",
                      f"현재: {state['current_time']} · 경과 {state['elapsed_minutes']:.2f}분",
-                     f"단계: {state.get('apply_stage', state['phase'])} · 처리 {state['processed']:,}/{total} ({percent})",
-                     *items, *overview, f'전체 작업 종료 예상: {eta}' if timing else f'이번 실행 종료 예상: {eta}',
+                     stage_line,
+                     *items, *overview, f'{eta_label}: {eta}',
                      *([timing] if timing else [])]
             self.stream.write('\0337')
             for row, line in enumerate(lines, 1):

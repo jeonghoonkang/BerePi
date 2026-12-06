@@ -78,7 +78,7 @@ class ApplyEstimateTests(unittest.TestCase):
     def test_pretty_display_includes_capacity_and_whole_run_timing(self):
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc).isoformat()
-        state = dict(operation='db-prune-apply', status='running', started_at=now, current_time=now,
+        state = dict(operation='db-prune-apply', apply_ready=True, status='running', started_at=now, current_time=now,
                      log_file='/tmp/progress.log', elapsed_minutes=1, phase='delete', path='media/a.json',
                      processed=10, total=100, progress_percent=10, estimated_finish_at=now,
                      estimated_remaining_seconds=90, estimated_total_seconds=150, estimate_status='estimated',
