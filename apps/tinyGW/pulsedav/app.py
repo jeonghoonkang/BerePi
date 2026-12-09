@@ -4,6 +4,7 @@ import streamlit as st
 
 from pulsedav import (
     ALL_SECTIONS,
+    MEMO_MAX_LINES,
     DEFAULT_INTERVAL_MINUTES,
     default_settings,
     format_webdav_sub,
@@ -48,6 +49,9 @@ def main() -> None:
         ddns_name = st.text_input("DDNS 이름", settings["metadata"]["ddns_name"], placeholder="gw.example.net")
         ssh_port = st.text_input("SSH 포트", str(settings["metadata"]["ssh_port"]))
         intro_text = st.text_area("저장할 짧은 소개 문장", settings["metadata"]["intro_text"], height=120)
+        memo = st.text_area(f"노드 메모 (최대 {MEMO_MAX_LINES}줄)", settings["metadata"].get("memo") or "", height=150)
+        if len(memo.splitlines()) > MEMO_MAX_LINES:
+            st.warning(f"보고서에는 앞 {MEMO_MAX_LINES}줄만 전송됩니다.")
         interval_minutes = st.number_input(
             "전송 주기(분)",
             min_value=1,
@@ -86,6 +90,7 @@ def main() -> None:
             "ddns_name": ddns_name.strip(),
             "ssh_port": ssh_port.strip() or "22",
             "intro_text": intro_text.strip(),
+            "memo": memo,
         },
         "schedule": {
             "interval_minutes": int(interval_minutes),

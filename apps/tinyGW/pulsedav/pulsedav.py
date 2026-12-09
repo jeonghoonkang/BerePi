@@ -161,6 +161,7 @@ def default_settings() -> dict[str, Any]:
             "ddns_name": "gw.example.net",
             "ssh_port": "22",
             "intro_text": "장비 상태 자동 보고 예시",
+            "memo": "",
         },
         "schedule": {
             "interval_minutes": DEFAULT_INTERVAL_MINUTES,
@@ -1234,6 +1235,9 @@ def get_iptime_report(settings: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+MEMO_MAX_LINES = 5
+
+
 def format_markdown(settings: dict[str, Any], snapshot: dict[str, Any], is_first_boot_message: bool, reboot_run: bool = False) -> str:
     now = snapshot["collected_at"]
     lines = [
@@ -1275,6 +1279,14 @@ def format_markdown(settings: dict[str, Any], snapshot: dict[str, Any], is_first
             "",
         ]
     )
+
+    memo = settings["metadata"].get("memo")
+    if isinstance(memo, str):
+        memo_lines = memo.splitlines()[:MEMO_MAX_LINES]
+        if any(line.strip() for line in memo_lines):
+            lines.extend(["## 노드 메모", ""])
+            lines.extend("    " + line if line.strip() else "" for line in memo_lines)
+            lines.append("")
 
     include = settings["include"]
 
