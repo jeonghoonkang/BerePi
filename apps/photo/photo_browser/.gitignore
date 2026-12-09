@@ -1,4 +1,5 @@
 .venv/
+.test-results/
 __pycache__/
 db/
 library/

@@ -1313,6 +1313,72 @@ python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-plan \
 
 ## 검증
 
+### Python·JavaScript 통합 실행
+
+Python 3.11 이상과 Node.js 24를 준비하고 저장소 루트에서 실행합니다. Python은 기존
+`unittest`를 사용하고 JavaScript는 Node 기본 모듈만 사용하므로 pytest나 npm 패키지를 추가 설치하지 않습니다.
+
+```bash
+python3 -m venv apps/photo/photo_browser/.venv
+apps/photo/photo_browser/.venv/bin/python -m pip install -r apps/photo/photo_browser/requirements.txt
+
+# Python 전체 테스트와 test*.js를 모두 실행
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/scripts/run_tests.py
+
+# 특정 언어만 실행
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/scripts/run_tests.py --suite python
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/scripts/run_tests.py --suite javascript
+```
+
+Windows PowerShell에서는 다음과 같이 실행합니다.
+
+```powershell
+py -3.11 -m venv apps/photo/photo_browser/.venv
+.\apps\photo\photo_browser\.venv\Scripts\python.exe -m pip install -r apps/photo/photo_browser/requirements.txt
+.\apps\photo\photo_browser\.venv\Scripts\python.exe apps/photo/photo_browser/scripts/run_tests.py
+```
+
+실행기는 호출한 위치와 무관하게 Photo Browser 디렉토리에서 테스트합니다. Python 실패 후에도
+JavaScript를 모두 실행하며, 전체 성공은 종료 코드 0, 실패·시간 초과·Node 누락은 1, Ctrl+C 중단은 130입니다.
+기본 제한은 Python 전체 900초, 각 JavaScript 파일 60초입니다. 시간 초과 시 실행기가 띄운 테스트 프로세스와
+자식 프로세스만 종료합니다. 언어별 실행 시 해당 언어에 필요한 도구만 준비하면 됩니다.
+
+```bash
+# 제한 시간과 결과 위치 지정
+apps/photo/photo_browser/.venv/bin/python apps/photo/photo_browser/scripts/run_tests.py \
+  --python-timeout 1200 --javascript-timeout 90 --report-dir /var/tmp/photo-browser-test-results
+```
+
+기본 결과는 `apps/photo/photo_browser/.test-results/summary.json`과 같은 폴더의 `python.log`,
+`test_*_ui.log` 등입니다. JSON에는 명령·종료 코드·실행 시간·성공/실패·로그 경로를 기록하며 상세 테스트 이름과
+traceback은 로그에 남습니다. 테스트 중에는 로그 파일을 직접 확인할 수 있고, 실패하면 마지막 로그 일부를 콘솔에도 표시합니다.
+기본 결과 디렉토리는 Git에서 제외됩니다.
+
+자식 테스트 프로세스에는 별도 임시 HOME·DB·기본 경로를 전달하고 사용자의 `PHOTO_BROWSER_*` 및
+`TELEGRAM_*` 환경변수를 제거한 뒤 테스트용 경로를 지정합니다. 실제 운영 DB·로그인 암호·Telegram 설정을
+테스트 기본값으로 넘기지 않으며, 부모 터미널의 환경은 변경하지 않습니다. 각 기능 테스트도 임시 디렉토리와
+로컬 모의 서버를 사용합니다. Bash·OpenSSL 같은 선택 도구가 없으면 해당 통합 테스트는 skip될 수 있으므로 로그의 skip 사유를 확인하세요.
+
+### push·PR 자동 실행
+
+`.github/workflows/photo-browser-tests.yml`은 모든 push, PR 생성·수정 및 수동 `workflow_dispatch`에서
+Ubuntu runner의 Python 3.11·Node.js 24로 같은 통합 실행기를 호출합니다. Photo Browser의 `requirements.txt`를
+설치하고 pip 캐시를 사용합니다. 다른 앱의 테스트를 수집하지 않으며 별도 운영 서버나 사진 저장소를 연결하지 않습니다.
+실패를 무시하지 않으며 성공·실패 모두 `photo-browser-test-results` artifact에 결과 JSON과 로그를 14일 보관합니다.
+
+1. 로컬 테스트를 실행하고 변경을 커밋·push합니다.
+2. GitHub의 **Actions → Photo Browser Tests**에서 실행 결과와 artifact를 확인합니다.
+3. Actions가 제한돼 있다면 **Settings → Actions → General**에서 이 워크플로와 공식 액션 사용을 허용합니다.
+4. 테스트 실패 시 병합도 막으려면 브랜치 보호 또는 ruleset의 필수 상태 검사에 **photo-browser-tests**를 추가합니다.
+
+별도 PAT·운영 비밀번호·Telegram 토큰은 필요하지 않습니다. 자동 실행 설정과 필수 검사 설정은 별개이며,
+저장소 설정을 변경하는 단계는 이 코드가 자동 수행하지 않습니다. 기존 `.github/workflows/pythonapp.yml`은
+다른 저장소 전체 검사이므로 그대로 유지되며, 새 Photo Browser 검사와 별도로 실행됩니다.
+CI는 Linux를 기준으로 검증합니다. Windows 전체 실행에는 POSIX 권한·Linux 메모리 지표·경로·타임스탬프를
+가정하는 기존 테스트의 실패가 남아 있으며 실행기는 이를 성공으로 바꾸지 않습니다. JSON 결과와 로그에서 실패와 skip 사유를 확인하세요.
+
+### Python 또는 개별 JavaScript 직접 실행
+
 ```bash
 cd apps/photo/photo_browser
 .venv/bin/python -m unittest discover -v

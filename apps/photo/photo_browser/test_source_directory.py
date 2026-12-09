@@ -2,6 +2,7 @@ import base64
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -93,10 +94,12 @@ class SourceDirectoryTests(unittest.TestCase):
             release.wait(5)
             return {'status': 'completed'}
         previous = self.library.config()
+        job_id = None
         with patch.object(self.library, 'scan', side_effect=scanning):
             try:
                 started = self.client.post('/api/scan', json={'source_id': 'existing'}, headers=self.headers)
                 self.assertEqual(started.status_code, 202)
+                job_id = started.json['job_id']
                 self.assertTrue(entered.wait(2))
                 response = self.register(self.second)
                 self.assertEqual(response.status_code, 400)
@@ -104,6 +107,13 @@ class SourceDirectoryTests(unittest.TestCase):
                 self.assertEqual(self.library.config(), previous)
             finally:
                 release.set()
+                if job_id is not None:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        state = self.client.get('/api/jobs/' + job_id).json['status']
+                        if state not in {'queued', 'running', 'stopping'}: break
+                        time.sleep(.02)
+                    self.assertEqual(state, 'completed')
 
 
 if __name__ == '__main__':

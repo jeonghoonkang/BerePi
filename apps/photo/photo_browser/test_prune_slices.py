@@ -109,7 +109,8 @@ class PruneSliceTests(unittest.TestCase):
         # Folder a was exhausted before processing b and removed from frontier.
         original = __import__('os').scandir
         def scanning(path):
-            self.assertNotEqual(Path(path), self.db / self.folder / 'a')
+            if not isinstance(path, int):  # shutil.rmtree uses directory FDs on Linux.
+                self.assertNotEqual(Path(path), self.db / self.folder / 'a')
             return original(path)
         with patch('db_prune.os.scandir', scanning):
             result = self.prepare_slice(resume=True)

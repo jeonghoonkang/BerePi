@@ -1,3 +1,12 @@
+2026-12-10  통합 테스트 실행기와 push·PR 자동 검증
+
+    scripts/run_tests.py로 Python unittest와 Node JavaScript 테스트를 같은 명령에서 실행한다.
+    실패 뒤에도 다른 테스트를 계속 실행하고 시간 초과·중단 처리와 JSON 결과·파일별 로그를 저장한다.
+    테스트 기본 DB·HOME·인증 환경은 자식 프로세스의 임시 경로로 격리한다.
+    Photo Browser 전용 GitHub Actions에서 push·PR·수동 실행과 결과 artifact 보관을 제공한다.
+    README에 설치·실행·결과 확인·필수 상태 검사 설정 방법을 추가했다.
+    Bash 스크립트의 LF 줄바꿈과 Linux 테스트의 디렉토리 FD·비동기 종료 대기를 보완했다.
+
 2026-12-09  짧은 DB 정리 후 Photo Browser 자동 재실행
 
     cycle은 정리 전 실제 서버 명령과 환경을 확보하고, 정리 종료 후 이전 명령으로 서버를 복구한다.
