@@ -54,7 +54,7 @@ class DBPruneTests(unittest.TestCase):
         ref.write_text('{"value":1}')
         removed = self.db / 'removed.json'; removed.write_text('{}')
         report = self.prepare()
-        with sqlite3.connect(self.plan) as connection:
+        with contextlib.closing(sqlite3.connect(self.plan)) as connection, connection:
             rows = connection.execute('SELECT role,path,size,sha256 FROM reference_snapshot').fetchall()
         self.assertTrue(any(role == 'current' for role, *_ in rows))
         for role, path, size, sha in rows:
@@ -85,13 +85,13 @@ class DBPruneTests(unittest.TestCase):
         self.assertIn('전체 변경 내역(JSONL):', str(error.exception))
         with self.assertRaises(ReferenceMismatch):
             self.prepare(resume=True)
-        with sqlite3.connect(self.plan) as connection:
+        with contextlib.closing(sqlite3.connect(self.plan)) as connection, connection:
             self.assertEqual(connection.execute('SELECT role,path,size,sha256 FROM reference_snapshot').fetchall(), rows)
 
     def test_legacy_plan_mismatch_explains_unavailable_snapshot(self):
         import sqlite3
         report = self.prepare()
-        with sqlite3.connect(self.plan) as connection:
+        with contextlib.closing(sqlite3.connect(self.plan)) as connection, connection:
             connection.execute('DROP TABLE reference_snapshot')
         # Matching legacy plans remain usable.
         self.prepare(resume=True)

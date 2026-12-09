@@ -343,7 +343,8 @@ class PruneProgress:
             self.state['status'] = status
             if result is not None:
                 self.state['result_summary'] = {key: result[key] for key in
-                    ('counts', 'reasons', 'reason_labels', 'total_json_files', 'remaining_json_files', 'deletion') if key in result}
+                    ('counts', 'reasons', 'reason_labels', 'total_json_files', 'remaining_json_files', 'deletion',
+                     'last_plan_slice', 'last_apply_slice', 'slice_discovery_complete') if key in result}
 
     def __exit__(self, kind, value, traceback):
         self.stop.set()

@@ -1844,6 +1844,54 @@ DB 파일 중복 용량 확인/제거를 위한 DB prune 절차입니다. 오래
 - 항목마다 **실제 로컬 원본과 현재 managed 파일 양쪽**이 존재하고, 파일 크기와 SHA-256이 현재 DB와 일치해야 합니다. 현재 managed 루트 밖·휴지통·심볼릭 링크·정션은 사용하지 않습니다. HTTP/WebDAV 원본을 자동 다운로드하지 않으므로 로컬 원본을 검증할 수 없으면 해당 청크는 남깁니다.
 - 파일명·용량만으로 삭제하지 않습니다. 중복 이미지가 다른 media_id에만 있거나 원본이 없고 managed만 있는 경우에도 자동 삭제하지 않습니다.
 
+### 시간 단위로 plan과 apply를 번갈아 실행하기
+
+수백만 개를 모두 plan한 뒤 삭제할 필요는 없습니다. `db_prune.sh cycle`은 **일부 검사 → 확인 후 일부 삭제 → 종료**를 한 번 수행합니다.
+다음에도 같은 계획 경로로 실행하면 기록을 이어갑니다. 무한 반복하거나 서버를 자동 재시작하지는 않습니다.
+
+```bash
+DB=/home/tinyos/devel/BerePi/apps/photo_browser/db  # 실제 운영 DB 경로 유지
+PLAN=/var/tmp/photo-db-small-batches.sqlite
+
+# 첫 회: plan 50분 + apply 10분으로 작업 시간을 배분
+bash apps/photo/photo_browser/db_prune.sh cycle --db "$DB" --plan "$PLAN" \
+  --plan-seconds 3000 --apply-seconds 600
+
+# 이후: plan 5분 + apply 5분씩, 필요할 때 같은 명령 재실행
+bash apps/photo/photo_browser/db_prune.sh cycle --db "$DB" --plan "$PLAN" \
+  --plan-seconds 300 --apply-seconds 300
+
+# plan만 1시간 실행하려면
+bash apps/photo/photo_browser/db_prune.sh plan --db "$DB" --plan /var/tmp/photo-db-one-hour.sqlite \
+  --all --plan-seconds 3600
+```
+
+- `cycle`은 기본 plan 3,600초, apply 600초이며 개수 제한은 없습니다. `--max-files 1000`을 추가하면 시간과 개수 중 먼저 도달한 한도로 중단합니다. 기존 run/plan/apply의 기본 개수 한도 1,000개는 유지합니다.
+- 기존 계획에 `pending` 또는 `deleting` 후보가 있으면 **새 plan을 생략하고 apply부터** 이어갑니다. 후보를 모두 처리한 뒤 다음 cycle에서 plan을 추가합니다. 취소한 삭제도 같은 방식으로 이어집니다.
+- 시간 제한 plan은 전체 JSON 개수를 미리 세지 않습니다. SQLite의 디렉토리 대기 목록과 기존 검사 기록을 사용해 완료한 디렉토리는 다시 순회하지 않습니다. 중단한 디렉토리 안에서는 목록을 다시 읽되 이미 검사한 JSON 내용은 읽지 않습니다.
+- 한 계획에 검사·보존·삭제 기록이 누적됩니다. 후보 처리가 끝났을 때만 `--resume --continue-plan`으로 추가 검사를 허용하므로, 적용 중인 후보와 새 검사가 섞이지 않습니다. 기존 계획도 이어서 쓸 수 있으며 시간 제한 모드에 처음 들어갈 때 디렉토리 대기 목록을 구성합니다.
+- 파일 해시 도중 시간이 끝나면 불완전한 검증 결과를 삭제 근거로 사용하지 않습니다. 해당 JSON은 다음 실행에서 재검증합니다. apply 도중 예약된 `deleting` 행도 기존 복구 절차로 처리합니다.
+- 시간은 각 Python 작업 시작부터 측정하지만, **필수 사전 검증은 끝까지 수행**한 뒤 중단 여부를 판단합니다. OS 파일 읽기·SQLite 작업·마지막 결과 집계도 즉시 끊지 않으므로 정확히 1시간에 강제 종료하는 기능은 아닙니다. 사전 검증만으로 한도가 소진되면 검사/삭제 0개로 상태를 저장할 수 있습니다. 검증 캐시는 다음 실행에서도 재사용합니다. 확인 입력을 기다린 시간은 별도이며 plan과 apply의 한도는 각각 적용됩니다.
+- `partial`·`partial_apply`와 종료 코드 2는 저장된 부분 완료입니다. 결과와 진행 로그의 `last_plan_slice` / `last_apply_slice`에서 `stop_reason: time_limit`과 처리 개수를 확인합니다. `completed`는 **현재까지 계획에 담긴 후보의 apply 완료**이며, `slice_discovery_complete: false`이면 아직 전체 검사 범위가 남아 있습니다.
+- 완료한 디렉토리는 같은 작업에서 다시 찾지 않으므로, 작업 도중 서버를 띄워 새 파일·DB 정보가 추가되거나 복구 참조가 바뀌면 기존 fingerprint 검증이 그대로 적용됩니다. DB/참조 변경은 기존처럼 거부하며 새 계획 또는 `db-prune-refresh`가 필요합니다. 보존 판정 항목의 재평가나 새 범위의 전체 탐색은 새 계획을 사용하세요.
+- 실행 조건 확인, plan_id 입력을 통한 삭제 확인, 원본·managed 검증은 유지합니다. 다른 CLI 작업을 종료한 상태에서 사용하세요.
+
+개별 CLI로도 같은 흐름을 실행할 수 있습니다.
+
+```bash
+# 1. 처음 일부 plan (초 단위)
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --plan "$PLAN" --server-stopped --max-seconds 3600
+
+# 2. 출력된 plan_id로 일부 apply, 남은 후보가 있으면 같은 명령 반복
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-apply \
+  --plan "$PLAN" --server-stopped --confirm PLAN_ID --max-seconds 300
+
+# 3. pending/deleting이 0개인 경우에만 같은 계획에 추가 검사
+python3 apps/photo/photo_browser/cli.py --db "$DB" db-prune-plan \
+  --plan "$PLAN" --server-stopped --resume --continue-plan --max-seconds 300
+```
+
 ### 실행 순서
 
 `--server-stopped`는 대상 DB를 사용하는 내장 Photo Browser 서버를 확인하고, 실행 중이면 **작업 중지·저장 후 정상 종료하도록 허용**하는 옵션입니다. 단순한 사용자 확인 표식에서 서버 종료 요청 기능으로 확장되었습니다. 다른 CLI 작업은 먼저 직접 종료하세요. 정리 CLI는 서버 종료를 확인한 뒤 서버 잠금·DB 쓰기 잠금·경로 점검 기록 잠금을 확보하며, 아직 실행·대기 상태인 작업 기록이 있으면 정리를 거부합니다.
@@ -1892,7 +1940,7 @@ python3 apps/photo/photo_browser/cli.py db-prune-status --plan "$PLAN"
 python3 apps/photo/photo_browser/cli.py --db "$DB" db-audit --sizes-only
 ```
 
-처음부터 전체 범위를 검사하려면 `db-prune-plan`의 `--max-files`를 생략합니다. 특정 월만 검사하려면 `--under media/photo_box/tinyos/2024/01`처럼 실제 존재하는 경로를 지정하세요. 부분 계획을 삭제 전에 더 검사하려면 동일한 계획·범위로 `db-prune-plan --plan "$PLAN" --server-stopped --resume --max-files 1000`을 실행합니다. `--under`를 사용했다면 이어하기에도 같은 값을 지정합니다. 삭제를 시작한 계획에는 검사 행을 추가할 수 없으므로 나머지 범위는 새 계획 파일로 검사합니다.
+처음부터 전체 범위를 검사하려면 `db-prune-plan`의 `--max-files`를 생략합니다. 특정 월만 검사하려면 `--under media/photo_box/tinyos/2024/01`처럼 실제 존재하는 경로를 지정하세요. 부분 계획을 삭제 전에 더 검사하려면 동일한 계획·범위로 `db-prune-plan --plan "$PLAN" --server-stopped --resume --max-files 1000`을 실행합니다. `--under`를 사용했다면 이어하기에도 같은 값을 지정합니다. 삭제를 시작한 계획은 미처리 후보를 먼저 apply한 후 `--resume --continue-plan`으로 추가 검사하거나 위 cycle 흐름을 사용하세요.
 
 ### 한 번의 명령으로 검사·확인·삭제하기 (`db_prune.sh`)
 
@@ -1941,8 +1989,8 @@ PYTHON=/path/to/venv/bin/python3 bash apps/photo/photo_browser/db_prune.sh plan 
 
 기본 `run`에서 계획 파일이 이미 있으면 **기존 계획을 재사용**하며 덮어쓰거나 자동으로 검사를
 추가하지 않습니다. `--resume`은 삭제 시작 전 검사 이어하기이고, `apply`는 이미 계획에 들어 있는
-미처리 후보의 삭제 이어하기입니다. 삭제를 시작한 계획에 검사 항목을 추가할 수 없으므로 나머지
-전체 범위는 새 `--plan` 경로로 실행하세요. 스크립트는 계획 파일을 자동 삭제하지 않습니다.
+미처리 후보의 삭제 이어하기입니다. 삭제를 시작한 계획의 추가 검사는 미처리 후보가 없을 때만
+cycle 또는 `--resume --continue-plan`으로 허용합니다. 스크립트는 계획 파일을 자동 삭제하지 않습니다.
 
 `--max-files`는 이번 검사와 삭제 각각의 한도이며 기본 1,000개입니다. `--all`은 두 한도를 해제합니다.
 한도 도달로 부분 처리된 경우 종료 코드 `2`는 실패가 아닌 부분 완료를 뜻하며, 실제 오류는 즉시 중단합니다.

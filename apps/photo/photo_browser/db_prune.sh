@@ -9,6 +9,9 @@ PLAN=${PLAN:-/var/tmp/photo-db-prune.sqlite}
 PYTHON=${PYTHON:-python3}
 ACTION=run
 LIMIT=1000
+LIMIT_SET=0
+PLAN_SECONDS=''
+APPLY_SECONDS=''
 UNDER=media
 RESUME=0
 STOPPED=0
@@ -24,11 +27,14 @@ VERIFY_ARGS=()
 
 usage() {
     cat <<'HELP'
-사용법: bash db_prune.sh [run|plan|status|apply] [옵션]
+사용법: bash db_prune.sh [run|plan|status|apply|cycle] [옵션]
   run                 계획 생성(기존 계획이면 재사용), 결과 표시, 확인 후 삭제 (기본)
   plan                검사·계획만 생성, 삭제하지 않음
   status              기존 계획 결과만 표시, 서버 실행 중에도 사용 가능
   apply               기존 계획 결과 표시, 확인 후 미처리 후보 삭제
+  cycle               남은 삭제 우선 처리, 없으면 시간 한도 plan 후 apply. 같은 계획으로 반복 가능
+  --plan-seconds N    plan 시간 한도, 초 (cycle 기본 3600)
+  --apply-seconds N   apply 시간 한도, 초 (cycle 기본 600)
   --db PATH           운영 DB 경로 (기본: 스크립트 옆 db, DB 환경변수 지원)
   --plan PATH         SQLite 계획 경로 (기본: /var/tmp/photo-db-prune.sqlite)
   --max-files N       이번 검사/삭제 한도 (기본: 1000)
@@ -53,16 +59,17 @@ HELP
 
 fail() { printf '오류: %s\n' "$*" >&2; exit 1; }
 if [[ $# -gt 0 ]]; then
-    case "$1" in run|plan|status|apply) ACTION=$1; shift ;; esac
+    case "$1" in run|plan|status|apply|cycle) ACTION=$1; shift ;; esac
 fi
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --memory-budget-mib|--db|--plan|--max-files|--under|--server-stop-timeout|--progress-interval|--progress-display|--progress-log|--progress-log-files|--progress-log-mib)
+        --memory-budget-mib|--db|--plan|--max-files|--under|--server-stop-timeout|--progress-interval|--progress-display|--progress-log|--progress-log-files|--progress-log-mib|--plan-seconds|--apply-seconds)
             [[ $# -ge 2 && -n "$2" ]] || fail "$1 값이 필요합니다."
             case "$1" in
                 --memory-budget-mib) MEMORY_BUDGET=$2 ;;
                 --db) DB=$2 ;; --plan) PLAN=$2 ;;
-                --max-files) LIMIT=$2 ;; --under) UNDER=$2 ;;
+                --max-files) LIMIT=$2; LIMIT_SET=1 ;; --under) UNDER=$2 ;;
+                --plan-seconds) PLAN_SECONDS=$2 ;; --apply-seconds) APPLY_SECONDS=$2 ;;
                 --server-stop-timeout) STOP_TIMEOUT=$2 ;;
                 --progress-interval) PROGRESS_INTERVAL=$2 ;;
                 --progress-display) PROGRESS_DISPLAY=$2 ;;
@@ -72,13 +79,21 @@ while [[ $# -gt 0 ]]; do
             esac
             shift 2 ;;
         --no-telegram-send) TELEGRAM_SEND=0; shift ;;
-        --all) LIMIT=all; shift ;;
+        --all) LIMIT=all; LIMIT_SET=1; shift ;;
         --resume) RESUME=1; shift ;;
         --server-stopped) STOPPED=1; shift ;;
         --reverify-all) VERIFY_ARGS=(--reverify-all); shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "알 수 없는 인자: $1 (--help 참고)" ;;
     esac
+done
+if [[ "$ACTION" == cycle ]]; then
+    [[ -n "$PLAN_SECONDS" ]] || PLAN_SECONDS=3600
+    [[ -n "$APPLY_SECONDS" ]] || APPLY_SECONDS=600
+    (( LIMIT_SET )) || LIMIT=all
+fi
+for seconds in "$PLAN_SECONDS" "$APPLY_SECONDS"; do
+    [[ -z "$seconds" ]] || { [[ "$seconds" =~ ^[1-9][0-9]{0,4}$ ]] && (( seconds <= 86400 )); } || fail '시간 한도는 1~86400초 정수입니다.'
 done
 if [[ "$LIMIT" != all ]]; then
     [[ "$LIMIT" =~ ^[1-9][0-9]{0,9}$ ]] || fail '--max-files는 1~1000000000 정수입니다.'
@@ -91,6 +106,10 @@ if (( RESUME )) && [[ "$ACTION" != run && "$ACTION" != plan ]]; then
 fi
 command -v "$PYTHON" >/dev/null || fail 'Python을 찾지 못했습니다. PYTHON 환경변수를 지정하세요.'
 LIMIT_ARGS=()
+PLAN_TIME_ARGS=()
+APPLY_TIME_ARGS=()
+[[ -z "$PLAN_SECONDS" ]] || PLAN_TIME_ARGS=(--max-seconds "$PLAN_SECONDS")
+[[ -z "$APPLY_SECONDS" ]] || APPLY_TIME_ARGS=(--max-seconds "$APPLY_SECONDS")
 PROGRESS_ARGS=(--progress-interval "$PROGRESS_INTERVAL" --progress-display "$PROGRESS_DISPLAY" --progress-log-files "$LOG_FILES" --progress-log-mib "$LOG_MIB")
 (( TELEGRAM_SEND )) || PROGRESS_ARGS+=(--no-telegram-send)
 [[ -z "$MEMORY_BUDGET" ]] || PROGRESS_ARGS+=(--memory-budget-mib "$MEMORY_BUDGET")
@@ -121,14 +140,30 @@ if (( ! STOPPED )); then
     fi
 fi
 
-if [[ "$ACTION" == plan || "$ACTION" == run ]]; then
+if [[ "$ACTION" == cycle ]]; then
+    pending=0
+    RESUME_ARGS=()
+    if [[ -e "$PLAN" ]]; then
+        status_json=$(show_status)
+        pending=$(printf '%s\n' "$status_json" | "$PYTHON" -c 'import json,sys; c=json.load(sys.stdin)["counts"]; print(sum(c.get(k,{}).get("files",0) for k in ("pending","deleting")))')
+        RESUME_ARGS=(--resume --continue-plan)
+    fi
+    if [[ "$pending" == 0 ]]; then
+        printf '시간 분할 plan: 최대 %s초. 처리한 항목은 같은 계획에 저장합니다.\n' "$PLAN_SECONDS"
+        run_cli --db "$DB" db-prune-plan --plan "$PLAN" --server-stopped --server-stop-timeout "$STOP_TIMEOUT" \
+            --under "$UNDER" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
+            "${PLAN_TIME_ARGS[@]}" "${PROGRESS_ARGS[@]}"
+    else
+        printf '미처리 후보 %s개가 있어 새 plan을 생략하고 apply부터 이어갑니다.\n' "$pending"
+    fi
+elif [[ "$ACTION" == plan || "$ACTION" == run ]]; then
     if [[ "$ACTION" == run && -e "$PLAN" && $RESUME -eq 0 ]]; then
         printf '기존 계획을 재사용합니다. 검사 추가는 --resume, 새 범위 검사는 새 --plan 경로를 사용하세요.\n'
     else
         RESUME_ARGS=()
         (( ! RESUME )) || RESUME_ARGS=(--resume)
         run_cli --db "$DB" db-prune-plan --plan "$PLAN" --server-stopped --server-stop-timeout "$STOP_TIMEOUT" \
-            --under "$UNDER" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} "${PROGRESS_ARGS[@]}"
+            --under "$UNDER" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} "${PROGRESS_ARGS[@]}" ${PLAN_TIME_ARGS[@]+"${PLAN_TIME_ARGS[@]}"}
         if [[ "$ACTION" == plan ]]; then exit "$CLI_STATUS"; fi
     fi
 fi
@@ -150,7 +185,7 @@ c = json.load(sys.stdin)["counts"]
 print(sum(c.get(k, {}).get("files", 0) for k in ("pending", "deleting")))
 ')
 if [[ "$pending" == 0 ]]; then
-    printf '이 계획에 미처리 삭제 후보가 없습니다. 추가 검사는 삭제 전 --resume 또는 새 계획으로 실행하세요.\n'
+    printf '이 계획에 미처리 삭제 후보가 없습니다. 시간 분할 작업은 같은 cycle 명령으로 계속할 수 있습니다.\n'
     exit 0
 fi
 printf '\n미처리 후보: %s개 (이번 처리 한도: %s). 위 counts와 보존 사유를 확인하세요.\n' "$pending" "$LIMIT"
@@ -161,9 +196,9 @@ if ! read -r -p '삭제 확인 plan_id (Enter: 취소): ' answer || [[ "$answer"
     printf '삭제를 취소했습니다. 검사 계획은 보존됩니다.\n'; exit 0
 fi
 run_cli --db "$DB" db-prune-apply --plan "$PLAN" --server-stopped --server-stop-timeout "$STOP_TIMEOUT" \
-    --confirm "$plan_id" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} "${PROGRESS_ARGS[@]}" ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"}
+    --confirm "$plan_id" ${LIMIT_ARGS[@]+"${LIMIT_ARGS[@]}"} "${PROGRESS_ARGS[@]}" ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"} ${APPLY_TIME_ARGS[@]+"${APPLY_TIME_ARGS[@]}"}
 apply_status=$CLI_STATUS
 show_status
 printf '현재 계획의 미처리 후보는 같은 명령 또는 apply로 이어서 처리할 수 있습니다.\n'
-printf '삭제를 시작한 계획에 검사를 추가할 수 없습니다. 나머지 범위는 새 --plan 경로를 사용하세요.\n'
+printf '미처리 후보를 모두 처리한 뒤 cycle을 재실행하면 같은 계획에 남은 범위의 검사를 추가합니다.\n'
 exit "$apply_status"

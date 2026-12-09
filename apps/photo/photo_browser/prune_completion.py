@@ -16,6 +16,7 @@ def completion_text(activity, values):
     if reason in {'error', 'ctrl_c', 'sigterm'}:
         status = 'failed' if reason == 'error' else 'interrupted'
     summary = state.get('result_summary') or result
+    slice_info = summary.get('last_apply_slice' if activity['name'] == 'db-prune-apply' else 'last_plan_slice') or {}
     hours, remainder = divmod(round(values['duration_seconds']), 3600)
     minutes, seconds = divmod(remainder, 60)
     lines = [f"DB prune 종료 요약 · {activity['name']}",
@@ -47,6 +48,10 @@ def completion_text(activity, values):
         lines.append(f"사유 {key}: {count:,}개 · {label}")
     if status in {'ready', 'partial'}:
         lines.append('계획 생성 결과입니다. 실제 JSON 삭제는 수행하지 않았습니다.')
+    if slice_info.get('stop_reason') == 'time_limit':
+        lines.append('시간 한도에 도달해 진행 상황을 저장했습니다. 같은 계획으로 이어서 실행할 수 있습니다.')
+    if summary.get('slice_discovery_complete') is False:
+        lines.append('전체 디렉토리 검사는 아직 남아 있습니다. 미처리 삭제 후보를 처리한 뒤 cycle로 계속하세요.')
     if values.get('error') or state.get('error'):
         lines.append('오류: ' + str(values.get('error') or state['error'])[:1000])
     return '\n'.join(lines)

@@ -38,6 +38,64 @@ def signature(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+class SliceExpired(Exception):
+    """A resumable time limit, never a verification failure."""
+
+
+class SliceBudget:
+    def __init__(self, seconds):
+        if seconds is not None and (not isinstance(seconds, (int, float)) or not 0 < seconds <= 86400):
+            raise ValueError('시간 한도는 0초 초과, 86400초 이하여야 합니다.')
+        self.seconds, self.started = seconds, time.monotonic()
+
+    def check(self):
+        if self.seconds is not None and time.monotonic() - self.started >= self.seconds:
+            raise SliceExpired
+
+    def snapshot(self, reason=None):
+        return {'max_seconds': self.seconds, 'elapsed_seconds': round(time.monotonic() - self.started, 3),
+                'stop_reason': reason}
+
+
+def slice_files(db, under, connection, budget):
+    """Persistent directory frontier; finished folders are not walked again.
+
+    An interrupted folder is re-listed, with completed files skipped by the
+    plan's primary key. No complete six-million-path inventory is required.
+    """
+    connection.execute('CREATE TABLE IF NOT EXISTS scan_folders(path TEXT PRIMARY KEY)')
+    if not metadata(connection).get('slice_discovery_started'):
+        connection.execute('INSERT OR IGNORE INTO scan_folders VALUES (?)', (under,))
+        set_meta(connection, 'slice_discovery_started', True)
+        connection.commit()
+    while True:
+        budget.check()
+        row = connection.execute('SELECT path FROM scan_folders ORDER BY path LIMIT 1').fetchone()
+        if row is None: return
+        relative = row[0]
+        if DBAudit.reference(relative) != relative or not (relative == under or relative.startswith(under + '/')):
+            raise ValueError('시간 분할 계획의 디렉토리 범위가 올바르지 않습니다.')
+        folder = db / relative
+        unsafe = False
+        for parent in [folder, *folder.parents]:
+            if parent == db: break
+            if not parent.exists() or link(parent.lstat()):
+                unsafe = True; break
+        if not unsafe:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    budget.check()
+                    info = entry.stat(follow_symlinks=False)
+                    if link(info): continue
+                    path = Path(entry.path)
+                    if stat.S_ISDIR(info.st_mode):
+                        connection.execute('INSERT OR IGNORE INTO scan_folders VALUES (?)', (path.relative_to(db).as_posix(),))
+                    elif stat.S_ISREG(info.st_mode) and path.suffix.lower() == '.json':
+                        yield path
+        connection.execute('DELETE FROM scan_folders WHERE path=?', (relative,))
+        connection.commit()
+
+
 class VerificationCache:
     """Durable evidence, stored in the existing SQLite plan, not per-file JSON."""
     def __init__(self, connection, memory, force=False):
@@ -467,9 +525,11 @@ class Context:
         connection.commit()
         self.verification_cache = None
         self.last_ids = None
+        self.slice_budget = None
         progress('prep-complete', completed_files, str(self.db))
 
     def physical(self, location, item, role):
+        if self.slice_budget: self.slice_budget.check()
         if location.get('protocol') != 'file' or not location.get('path'):
             return False
         path = Path(location['path']).expanduser().absolute()
@@ -501,6 +561,7 @@ class Context:
         read_bytes = 0
         with path.open('rb') as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b''):
+                if self.slice_budget: self.slice_budget.check()
                 digest.update(block)
                 read_bytes += len(block)
                 if self.progress: self.progress('hash-bytes', read_bytes, str(path))
@@ -699,7 +760,10 @@ def count_prune_json(db, under='media', plan=None, resume=False, max_files=None,
         if connection: connection.close()
 
 
-def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, max_files=None, under='media', progress=None, stop_timeout=120, memory_budget_mib=None, *, retention=None, full_preflight=False):
+def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, max_files=None, under='media', progress=None, stop_timeout=120, memory_budget_mib=None, *, retention=None, full_preflight=False, max_seconds=None, continue_plan=False):
+    budget = SliceBudget(max_seconds)
+    if continue_plan and not resume:
+        raise ValueError('--continue-plan에는 --resume이 필요합니다.')
     db = Path(db).expanduser().resolve()
     if not db.is_dir(): raise ValueError('DB 디렉토리가 없습니다.')
     plan = validate_plan_path(db, plan)
@@ -733,38 +797,52 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
                 if meta['fingerprint'] != context.fingerprint:
                     raise mismatch_error(connection, context, plan, 'DB·참조 기록이 계획 이후 변경되었습니다. 새 계획을 만드세요.')
                 if meta['status'] not in {'planning', 'partial', 'ready'}:
-                    raise ValueError('삭제를 시작한 계획은 미리보기 이어하기를 할 수 없습니다.')
+                    if not continue_plan or meta['status'] not in {'completed', 'partial_apply', 'applying'}:
+                        raise ValueError('삭제를 시작한 계획은 --continue-plan과 --resume으로만 검사 재개할 수 있습니다.')
+                    if connection.execute("SELECT 1 FROM files WHERE verdict='eligible' AND state IN ('pending','deleting') LIMIT 1").fetchone():
+                        raise ValueError('미처리 삭제 후보가 있습니다. db-prune-apply로 먼저 처리하세요.')
             else:
                 for key, value in {'format': FORMAT, 'plan_id': uid(), 'db': str(db), 'under': under,
                                    'fingerprint': context.fingerprint, 'fingerprint_version': 2, 'maximum': maximum, 'status': 'planning'}.items():
                     set_meta(connection, key, value)
                 save_snapshot(connection, context.connection)
                 connection.commit()
-            count, partial = 0, False
+            count, partial, slice_reason = 0, False, None
+            context.slice_budget = budget
             try:
+                budget.check()
+                timed = max_seconds is not None or metadata(connection).get('slice_discovery_started')
                 previous = 0
                 total = 0
-                for path in walk(folder, on_path=(lambda path: progress('counting', total, str(path))) if progress else None):
+                for path in (() if timed else walk(folder, on_path=(lambda path: progress('counting', total, str(path))) if progress else None)):
                     if path.suffix.lower() != '.json': continue
                     relative = path.relative_to(db).as_posix()
                     total += 1
                     if resume and connection.execute('SELECT 1 FROM files WHERE path=?', (relative,)).fetchone():
                         previous += 1
-                if not resume or 'initial_json_files' not in meta:
+                if not timed and (not resume or 'initial_json_files' not in meta):
                     set_meta(connection, 'initial_json_files', total)
                     set_meta(connection, 'initial_count_reconstructed', resume)
-                set_meta(connection, 'current_json_files', total)
-                set_meta(connection, 'previous_json_files', previous)
+                if not timed:
+                    set_meta(connection, 'current_json_files', total)
+                    set_meta(connection, 'previous_json_files', previous)
+                else:
+                    # Older plans may contain a pre-deletion full count. It is
+                    # no longer a current count once time slices start applying.
+                    set_meta(connection, 'current_json_files', None)
+                    set_meta(connection, 'previous_json_files', None)
                 connection.commit()
                 baseline = metadata(connection)
-                if progress:
+                if progress and not timed:
                     phase = 'plan-reconstructed' if baseline['initial_count_reconstructed'] else 'plan-initial'
                     progress(phase, baseline['initial_json_files'], str(folder))
                     progress('plan-previous', previous, str(folder))
                     progress('plan-scope', total, str(folder))
                     remaining = total - previous
                     progress('plan-total', min(remaining, max_files) if max_files else remaining, str(folder))
-                for path in walk(folder, on_path=(lambda path: progress('plan-walk', count, str(path))) if progress else None):
+                paths = slice_files(db, under, connection, budget) if timed else walk(folder, on_path=(lambda path: progress('plan-walk', count, str(path))) if progress else None)
+                for path in paths:
+                    budget.check()
                     if path.suffix.lower() != '.json': continue
                     relative = path.relative_to(db).as_posix()
                     if connection.execute('SELECT 1 FROM files WHERE path=?', (relative,)).fetchone(): continue
@@ -793,12 +871,20 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
                     if progress: progress('plan', count, relative)
                     if max_files and count >= max_files:
                         partial = True; break
+            except SliceExpired:
+                partial, slice_reason = True, 'time_limit'
             except KeyboardInterrupt:
                 partial = True
+                slice_reason = 'KeyboardInterrupt'
+            finally:
+                if 'paths' in locals() and hasattr(paths, 'close'): paths.close()
             if retention is not None and not partial:
                 from retention import filter_plan
                 filter_plan(db, connection, retention)
             set_meta(connection, 'status', 'partial' if partial else 'ready')
+            if max_seconds is not None or metadata(connection).get('slice_discovery_started'):
+                set_meta(connection, 'slice_discovery_complete', not partial)
+            set_meta(connection, 'last_plan_slice', dict(budget.snapshot(slice_reason), processed_files=count))
             connection.commit()
             if progress: progress('summary', count, str(plan))
             return summary(connection, plan)
@@ -806,7 +892,8 @@ def plan_prune(db, plan, stopped=False, resume=False, maximum=64 * 1024 * 1024, 
             connection.close()
 
 
-def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None, reverify_all=False, *, automatic=False, full_preflight=False):
+def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None, stop_timeout=120, memory_budget_mib=None, reverify_all=False, *, automatic=False, full_preflight=False, max_seconds=None):
+    budget = SliceBudget(max_seconds)
     db = Path(db).expanduser().resolve()
     plan = validate_plan_path(db, plan)
     if progress: progress('opening-plan', 0, str(plan))
@@ -858,6 +945,7 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
             if context.fingerprint != meta['fingerprint']:
                 raise mismatch_error(connection, context, plan, '현재 DB 또는 복구 참조가 계획 이후 변경되었습니다. 삭제하지 않고 중단합니다.')
             cache = context.verification_cache = VerificationCache(connection, context.memory, force=reverify_all)
+            context.slice_budget = budget
             count, partial = 0, False
             current_path = ''
             stop_error = None
@@ -876,6 +964,8 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                 if progress: progress('delete-total', min(total, max_files) if max_files else total, str(plan))
                 cursor = connection.execute("SELECT path,sha,state,file_signature,dependency_group FROM files WHERE verdict='eligible' AND state IN ('pending','deleting')")
                 while True:
+                    if count >= total: break
+                    budget.check()
                     batch = cursor.fetchmany(min(100, max_files - count) if max_files else 100)
                     if not batch: break
                     for relative, *_ in batch:
@@ -887,6 +977,7 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                     save_run('running')
                     connection.commit()
                     for relative, expected, state, planned_signature, group in batch:
+                        budget.check()
                         current_path = relative
                         if progress: progress('delete-check', count, relative)
                         try:
@@ -924,6 +1015,9 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
                     connection.commit()
                     if max_files and count >= max_files:
                         partial = True; break
+            except SliceExpired:
+                partial = True
+                stop_reason = 'time_limit'
             except KeyboardInterrupt:
                 partial = True
                 stop_reason = 'KeyboardInterrupt'
@@ -936,7 +1030,8 @@ def apply_prune(db, plan, confirm, stopped=False, max_files=None, progress=None,
             set_meta(connection, 'last_apply_verification', dict(cache.stats))
             set_meta(connection, 'status', 'partial_apply' if partial else 'completed')
             run_state = ('interrupted' if stop_reason and (stop_reason == 'KeyboardInterrupt' or stop_reason in {'signal_130', 'signal_143'})
-                         else 'failed' if stop_reason else 'limited' if partial else 'finalizing')
+                         else 'limited' if stop_reason == 'time_limit' else 'failed' if stop_reason else 'limited' if partial else 'finalizing')
+            set_meta(connection, 'last_apply_slice', dict(budget.snapshot(stop_reason), processed_files=count))
             save_run(run_state); connection.commit()
             if stop_error is not None:
                 raise stop_error

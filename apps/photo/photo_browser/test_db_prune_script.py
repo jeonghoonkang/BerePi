@@ -137,6 +137,38 @@ class DBPruneScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.plan.exists())
 
+    def test_cycle_creates_timed_plan_then_reuses_pending_before_planning_more(self):
+        result = self.run_script('cycle', '--under', self.folder, '--plan-seconds', '60',
+                                 '--apply-seconds', '60', input='yes\ny\n\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = prune_status(self.plan)
+        self.assertEqual(report['last_plan_slice']['max_seconds'], 60)
+        self.assertTrue(self.old.exists())
+        first_plan_run = report['last_plan_slice']
+        result = self.run_script('cycle', '--under', self.folder, '--plan-seconds', '60',
+                                 '--apply-seconds', '60', input='yes\n' + report['plan_id'] + '\ny\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = prune_status(self.plan)
+        self.assertEqual(report['last_plan_slice'], first_plan_run)
+        self.assertIn('새 plan을 생략', result.stdout)
+        self.assertFalse(self.old.exists())
+        self.assertEqual(report['last_apply_slice']['max_seconds'], 60)
+
+    def test_cycle_can_add_a_plan_after_completed_apply(self):
+        report = self.prepare()
+        from db_prune import apply_prune
+        apply_prune(self.db, self.plan, report['plan_id'], stopped=True)
+        added = self.write('next.json', self.item)
+        result = self.run_script('cycle', '--under', self.folder, '--plan-seconds', '60',
+                                 '--apply-seconds', '60', input='yes\ny\n\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(prune_status(self.plan)['counts']['pending']['files'], 1)
+        result = self.run_script('cycle', '--under', self.folder, '--plan-seconds', '60',
+                                 '--apply-seconds', '60', input='yes\n' + report['plan_id'] + '\ny\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(added.exists())
+        self.assertEqual(prune_status(self.plan)['counts']['deleted']['files'], 2)
+
 
 if __name__ == '__main__':
     unittest.main()

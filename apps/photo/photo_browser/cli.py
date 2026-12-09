@@ -73,6 +73,8 @@ def main(argv=None):
     prune.add_argument('--server-stopped', action='store_true', help='대상 DB의 내장 서버 확인 및 작업 중지·저장 후 정상 종료 허용')
     prune.add_argument('--server-stop-timeout', type=bounded_number(1, 86400), default=120, help='서버 정상 종료 대기 초 (기본 120)')
     prune.add_argument('--resume', action='store_true', help='삭제 전 동일 계획의 검사를 이어하기')
+    prune.add_argument('--continue-plan', action='store_true', help='미처리 삭제 후보가 없는 적용 완료 계획에 검사를 추가 (--resume 필요)')
+    prune.add_argument('--max-seconds', type=refresh_interval, help='이번 plan의 시간 한도, 초. 전체 파일 사전 집계를 생략하고 디렉토리 진행 위치 저장')
     prune.add_argument('--under', default='media', help='검사할 media 하위 경로 (DB 상대 경로)')
     prune.add_argument('--max-files', type=bounded_number(1, 1000000000), help='이번 실행에서 새로 검사할 최대 JSON 수')
     prune.add_argument('--max-json-mib', type=bounded_number(1, 1024), default=64)
@@ -83,6 +85,7 @@ def main(argv=None):
     apply.add_argument('--server-stopped', action='store_true', help='대상 DB의 내장 서버 확인 및 정상 종료 허용')
     apply.add_argument('--server-stop-timeout', type=bounded_number(1, 86400), default=120, help='서버 정상 종료 대기 초 (기본 120)')
     apply.add_argument('--max-files', type=bounded_number(1, 1000000000), help='이번 실행에서 처리할 최대 후보 수')
+    apply.add_argument('--max-seconds', type=refresh_interval, help='이번 apply의 시간 한도, 초. 저장 후 partial_apply로 종료')
     apply.add_argument('--reverify-all', action='store_true', help='저장된 검증 캐시를 재사용하지 않고 JSON과 실제 파일 내용을 다시 검증')
     apply.add_argument('--progress-interval', type=refresh_interval, default=5)
     refresh = commands.add_parser('db-prune-refresh', help='기존 계획·검증 캐시를 복사하고 삭제 대기 후보만 현재 DB 기준으로 재검증')
@@ -177,6 +180,8 @@ def main(argv=None):
         return print_commands(args.db, args.limit, args.format, empty_notice=args.history)
     if args.command == 'db-prune-plan' and not args.plan and (not args.count_only or args.resume):
         parser.error('계획 생성 또는 --resume에는 --plan이 필요합니다.')
+    if args.command == 'db-prune-plan' and args.count_only and (args.max_seconds is not None or args.continue_plan):
+        parser.error('--max-seconds와 --continue-plan은 개수 조회가 아닌 실제 plan 작업에 사용하세요.')
     from runtime_log import execution
     notify = None
     if getattr(args, 'notify_telegram', False):
@@ -279,11 +284,12 @@ def dispatch(args, parser, info, activity):
                                 elif args.command == 'db-prune-plan':
                                     result = plan_prune(args.db, args.plan, args.server_stopped, args.resume,
                                                         args.max_json_mib * 1024 * 1024, args.max_files, args.under, monitor,
-                                                        stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib, full_preflight=args.full_preflight)
+                                                        stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib, full_preflight=args.full_preflight,
+                                                        max_seconds=args.max_seconds, continue_plan=args.continue_plan)
                                 else:
                                     result = apply_prune(args.db, args.plan, args.confirm, args.server_stopped, args.max_files, monitor,
                                                          stop_timeout=args.server_stop_timeout, memory_budget_mib=args.memory_budget_mib,
-                                                         reverify_all=args.reverify_all, full_preflight=args.full_preflight)
+                                                         reverify_all=args.reverify_all, full_preflight=args.full_preflight, max_seconds=args.max_seconds)
                                 monitor.finish(result['status'], result)
                         finally:
                             # Keep the last persisted progress record on failures too.
