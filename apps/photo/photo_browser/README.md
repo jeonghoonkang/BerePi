@@ -1847,7 +1847,7 @@ DB 파일 중복 용량 확인/제거를 위한 DB prune 절차입니다. 오래
 ### 시간 단위로 plan과 apply를 번갈아 실행하기
 
 수백만 개를 모두 plan한 뒤 삭제할 필요는 없습니다. `db_prune.sh cycle`은 **일부 검사 → 확인 후 일부 삭제 → 종료**를 한 번 수행합니다.
-다음에도 같은 계획 경로로 실행하면 기록을 이어갑니다. 무한 반복하거나 서버를 자동 재시작하지는 않습니다.
+다음에도 같은 계획 경로로 실행하면 기록을 이어갑니다. 무한 반복하지는 않으며, **cycle 종료 후에는 이전 명령으로 서버를 자동 재실행**합니다.
 
 ```bash
 DB=/home/tinyos/devel/BerePi/apps/photo_browser/db  # 실제 운영 DB 경로 유지
@@ -1860,6 +1860,10 @@ bash apps/photo/photo_browser/db_prune.sh cycle --db "$DB" --plan "$PLAN" \
 # 이후: plan 5분 + apply 5분씩, 필요할 때 같은 명령 재실행
 bash apps/photo/photo_browser/db_prune.sh cycle --db "$DB" --plan "$PLAN" \
   --plan-seconds 300 --apply-seconds 300
+
+# 정리 후에도 서버를 중지 상태로 유지하고 싶을 때
+bash apps/photo/photo_browser/db_prune.sh cycle --db "$DB" --plan "$PLAN" \
+  --plan-seconds 300 --apply-seconds 300 --no-restart-server
 
 # plan만 1시간 실행하려면
 bash apps/photo/photo_browser/db_prune.sh plan --db "$DB" --plan /var/tmp/photo-db-one-hour.sqlite \
@@ -1875,6 +1879,30 @@ bash apps/photo/photo_browser/db_prune.sh plan --db "$DB" --plan /var/tmp/photo-
 - `partial`·`partial_apply`와 종료 코드 2는 저장된 부분 완료입니다. 결과와 진행 로그의 `last_plan_slice` / `last_apply_slice`에서 `stop_reason: time_limit`과 처리 개수를 확인합니다. `completed`는 **현재까지 계획에 담긴 후보의 apply 완료**이며, `slice_discovery_complete: false`이면 아직 전체 검사 범위가 남아 있습니다.
 - 완료한 디렉토리는 같은 작업에서 다시 찾지 않으므로, 작업 도중 서버를 띄워 새 파일·DB 정보가 추가되거나 복구 참조가 바뀌면 기존 fingerprint 검증이 그대로 적용됩니다. DB/참조 변경은 기존처럼 거부하며 새 계획 또는 `db-prune-refresh`가 필요합니다. 보존 판정 항목의 재평가나 새 범위의 전체 탐색은 새 계획을 사용하세요.
 - 실행 조건 확인, plan_id 입력을 통한 삭제 확인, 원본·managed 검증은 유지합니다. 다른 CLI 작업을 종료한 상태에서 사용하세요.
+
+#### 짧은 정리 후 서버 자동 재실행
+
+`cycle`의 기본 흐름은 **실행 명령 확보 → 서버 정상 종료 → 짧은 plan/apply → 잠금 해제 확인 → 서버 재실행·준비 확인**입니다.
+서버는 plan과 apply 사이에 재시작하지 않습니다. 새로 시작한 서버는 백그라운드로 실행되므로 정리 명령이 종료돼도 계속 서비스를 제공합니다.
+
+- **최초 한 번은 이 버전으로 서버를 직접 실행**해야 합니다. `.server-runtime`과 `server-history.txt`에 Python 실행 파일·실행 인수·작업 디렉토리·프로세스 시작 시각을 보관합니다. 기록이 없거나 이전 형식이면 서버를 중지하기 전에 정리를 거부합니다. 이 경우 먼저 새 버전 서버를 실행하거나 `--no-restart-server`로 기존 오프라인 작업만 수행하세요.
+- 실행 중인 서버는 PID·프로세스 생성 시각·실제 명령·작업 디렉토리를 대조한 후 환경변수를 읽어 **정리를 감독하는 프로세스의 메모리에만** 유지합니다. 인증 환경변수를 JSON·히스토리에 추가 저장하지 않습니다. 이미 서버를 직접 종료한 경우에는 저장된 명령과 현재 터미널의 환경변수를 사용하므로 원격 소스 인증 등 필요한 환경변수를 같은 사용자 환경에 준비하세요. DB 경로는 정리 대상 DB로 유지합니다.
+- 정상 완료·시간 한도 종료(`2`)·삭제 취소·정리 오류 모두 정리 프로세스 종료 후 서비스 복구를 시도합니다. Ctrl+C도 작업이 저장·종료된 뒤 복구를 시도합니다. 강제 프로세스 종료, 전원 차단, 남아 있는 DB 쓰기 잠금까지 해결하는 기능은 아니며, 이런 경우 직접 상태를 확인해야 합니다.
+- 서버가 이미 정상 실행 중이면 중복 실행하지 않습니다. 재시작이 실패하면 성공으로 표시하지 않으며, 시작 로그 경로를 안내합니다. 시작 프로세스의 로그는 DB 밖의 `<DB 이름>.runtime-logs/server-restarts/날짜_시간.log`에 저장됩니다.
+- 서버 준비 대기는 기본 120초이며 `--server-start-timeout 600`으로 늘릴 수 있습니다. 오래 걸리는 초기화가 제한 시간을 넘으면 프로세스를 강제로 죽이지 않고 로그 확인을 안내합니다. 서버 종료·필수 검증·결과 집계·재시작 시간은 짧은 처리 한도 외에 더 걸릴 수 있습니다.
+- `run`, `plan`, `apply`는 기존처럼 자동 재실행하지 않으며 `--restart-server`를 붙이면 같은 복구 기능을 사용할 수 있습니다. Python CLI를 직접 실행한 경우에는 자동 재실행하지 않습니다. `status` 조회는 서버를 실행하지 않습니다.
+- systemd/Gunicorn 등 외부 서비스 관리자 대신 내장 서버의 이전 Python 명령을 실행하는 기능입니다. 서비스 관리자가 자동 재시작하도록 설정한 서버는 해당 관리자 정책과 겹치지 않도록 직접 관리하세요.
+- 서버 사용 중 병합·업로드·태그 수정으로 DB/참조가 바뀌면 다음 정리의 기존 계획이 거부될 수 있습니다. **자동 서버 복구와 계획 갱신은 별개**이며, 필요한 경우 기존처럼 `db-prune-refresh` 또는 새 계획을 사용합니다.
+
+```bash
+# 기본 cycle: 최대 5분 검사 + 최대 5분 삭제 후 서버 자동 실행
+bash apps/photo/photo_browser/db_prune.sh cycle --db "$DB" --plan "$PLAN" \
+  --plan-seconds 300 --apply-seconds 300 --server-start-timeout 120
+
+# plan만 짧게 실행하고 서버 복구
+bash apps/photo/photo_browser/db_prune.sh plan --db "$DB" --plan /var/tmp/short-plan.sqlite \
+  --all --plan-seconds 300 --restart-server
+```
 
 개별 CLI로도 같은 흐름을 실행할 수 있습니다.
 
@@ -1960,7 +1988,7 @@ bash apps/photo/photo_browser/db_prune.sh \
 
 처음에는 서버 자동 종료 허용에 `yes`를 입력합니다. 검사 결과의 `counts.pending`·용량·보존 사유를
 확인한 뒤 표시된 `plan_id`를 입력하면 재검증 후 삭제합니다. Enter 또는 다른 값을 입력하면
-삭제하지 않고 계획만 보존합니다. 실행 중인 내장 서버를 정상 종료하도록 요청하며, 정리 후 서버를 자동으로 시작하지는 않습니다.
+삭제하지 않고 계획만 보존합니다. 실행 중인 내장 서버를 정상 종료하도록 요청하며, 기본 run은 정리 후 서버를 자동으로 시작하지 않습니다. cycle은 자동 재실행하고, 다른 동작에는 `--restart-server`로 요청할 수 있습니다.
 `--server-stopped`는 서버 자동 종료 허용 질문만 생략하며 삭제 확인은 생략하지 않습니다.
 `--server-stop-timeout 600`으로 종료 대기를 늘릴 수 있습니다.
 

@@ -108,10 +108,13 @@ def ensure_server_stopped(db, timeout=120, stream=None):
 
 class LocalServerControl:
     def __init__(self, db, controller, app, host, port):
+        import psutil
         self.db, self.controller, self.app = db, controller, app
         self.record = {'instance_id': controller.instance_id, 'pid': os.getpid(), 'db': str(db),
                        'started_at': now(), 'state': 'running', 'host': host, 'port': port,
-                       'executable': sys.executable, 'cwd': os.getcwd()}
+                       'executable': sys.executable, 'cwd': os.getcwd(),
+                       'launch_command': getattr(controller, 'command', None),
+                       'process_started_at': psutil.Process().create_time()}
         self.done = threading.Event()
         self.thread = None
 
@@ -134,6 +137,7 @@ class LocalServerControl:
                         # Do not turn an already accepted web restart into a stop.
                         return
                     self.controller.stopping = True
+                save_record(self.db / RUNTIME, {**self.record, 'state': 'stopping'})
                 jobs = self.app.extensions['photo_jobs_maintenance']
                 while jobs() and not self.done.wait(0.2):
                     pass

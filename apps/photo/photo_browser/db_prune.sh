@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run from any directory. The Python CLI performs all validation and deletion.
 set -euo pipefail
+ORIGINAL_ARGS=("$@")
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CLI="$SCRIPT_DIR/cli.py"
@@ -24,6 +25,8 @@ PROGRESS_DISPLAY=auto
 TELEGRAM_SEND=1
 MEMORY_BUDGET=''
 VERIFY_ARGS=()
+RESTART_SERVER=auto
+START_TIMEOUT=120
 
 usage() {
     cat <<'HELP'
@@ -35,6 +38,9 @@ usage() {
   cycle               남은 삭제 우선 처리, 없으면 시간 한도 plan 후 apply. 같은 계획으로 반복 가능
   --plan-seconds N    plan 시간 한도, 초 (cycle 기본 3600)
   --apply-seconds N   apply 시간 한도, 초 (cycle 기본 600)
+  --restart-server   정리 종료 후 이전 명령으로 서버 재실행 (cycle 기본)
+  --no-restart-server  정리 후 서버를 실행하지 않음
+  --server-start-timeout N  재시작 후 서버 준비 확인 대기 초 (기본 120)
   --db PATH           운영 DB 경로 (기본: 스크립트 옆 db, DB 환경변수 지원)
   --plan PATH         SQLite 계획 경로 (기본: /var/tmp/photo-db-prune.sqlite)
   --max-files N       이번 검사/삭제 한도 (기본: 1000)
@@ -63,7 +69,7 @@ if [[ $# -gt 0 ]]; then
 fi
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --memory-budget-mib|--db|--plan|--max-files|--under|--server-stop-timeout|--progress-interval|--progress-display|--progress-log|--progress-log-files|--progress-log-mib|--plan-seconds|--apply-seconds)
+        --memory-budget-mib|--db|--plan|--max-files|--under|--server-stop-timeout|--progress-interval|--progress-display|--progress-log|--progress-log-files|--progress-log-mib|--plan-seconds|--apply-seconds|--server-start-timeout)
             [[ $# -ge 2 && -n "$2" ]] || fail "$1 값이 필요합니다."
             case "$1" in
                 --memory-budget-mib) MEMORY_BUDGET=$2 ;;
@@ -71,6 +77,7 @@ while [[ $# -gt 0 ]]; do
                 --max-files) LIMIT=$2; LIMIT_SET=1 ;; --under) UNDER=$2 ;;
                 --plan-seconds) PLAN_SECONDS=$2 ;; --apply-seconds) APPLY_SECONDS=$2 ;;
                 --server-stop-timeout) STOP_TIMEOUT=$2 ;;
+                --server-start-timeout) START_TIMEOUT=$2 ;;
                 --progress-interval) PROGRESS_INTERVAL=$2 ;;
                 --progress-display) PROGRESS_DISPLAY=$2 ;;
                 --progress-log) LOG_PATH=$2 ;;
@@ -83,6 +90,8 @@ while [[ $# -gt 0 ]]; do
         --resume) RESUME=1; shift ;;
         --server-stopped) STOPPED=1; shift ;;
         --reverify-all) VERIFY_ARGS=(--reverify-all); shift ;;
+        --restart-server) RESTART_SERVER=1; shift ;;
+        --no-restart-server) RESTART_SERVER=0; shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "알 수 없는 인자: $1 (--help 참고)" ;;
     esac
@@ -101,10 +110,17 @@ if [[ "$LIMIT" != all ]]; then
 fi
 [[ "$STOP_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] || fail '--server-stop-timeout은 1~86400 정수입니다.'
 (( STOP_TIMEOUT <= 86400 )) || fail '--server-stop-timeout은 86400 이하여야 합니다.'
+[[ "$START_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] && (( START_TIMEOUT <= 86400 )) || fail '--server-start-timeout은 1~86400초입니다.'
 if (( RESUME )) && [[ "$ACTION" != run && "$ACTION" != plan ]]; then
     fail '--resume은 run 또는 plan에서만 사용할 수 있습니다.'
 fi
 command -v "$PYTHON" >/dev/null || fail 'Python을 찾지 못했습니다. PYTHON 환경변수를 지정하세요.'
+if [[ "$ACTION" != status && ( "$RESTART_SERVER" == 1 || ( "$RESTART_SERVER" == auto && "$ACTION" == cycle ) ) ]]; then
+    # One supervisor covers plan AND apply. The child disables this wrapper so
+    # service never restarts between the two offline phases.
+    exec "$PYTHON" "$SCRIPT_DIR/prune_service.py" --db "$DB" --timeout "$START_TIMEOUT" \
+        --bash "$BASH" --script "$SCRIPT_DIR/db_prune.sh" -- "${ORIGINAL_ARGS[@]}"
+fi
 LIMIT_ARGS=()
 PLAN_TIME_ARGS=()
 APPLY_TIME_ARGS=()

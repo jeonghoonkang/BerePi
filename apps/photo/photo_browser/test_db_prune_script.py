@@ -41,13 +41,17 @@ class DBPruneScriptTests(unittest.TestCase):
                 shim = self.root / 'python-shim.sh'
                 shim.write_text('#!/usr/bin/sh\n'
                                 'if [[ "$1" != -* ]]; then\n'
-                                '  shift; set -- "$NATIVE_CLI" "$@"\n'
+                                '  if [[ "$1" == *prune_service.py ]]; then first="$NATIVE_SERVICE"; else first="$NATIVE_CLI"; fi\n'
+                                '  shift; set -- "$first" "$@"\n'
                                 'fi\nexec "$NATIVE_PYTHON" "$@"\n', encoding='utf-8', newline='\n')
                 self.env['NATIVE_PYTHON'] = self.env['PYTHON']
                 self.env['NATIVE_CLI'] = self.script.with_name('cli.py').as_posix()
+                self.env['NATIVE_SERVICE'] = self.script.with_name('prune_service.py').as_posix()
                 self.env['PYTHON'] = shim.as_posix()
 
     def run_script(self, *args, input=''):
+        if args and args[0] == 'cycle' and '--restart-server' not in args:
+            args = (*args, '--no-restart-server')  # These fixtures have no web server.
         if args and args[0] == 'plan':
             input += 'y\n'
         result = subprocess.run([self.bash, self.script.as_posix(), *args,
@@ -168,6 +172,13 @@ class DBPruneScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(added.exists())
         self.assertEqual(prune_status(self.plan)['counts']['deleted']['files'], 2)
+
+    def test_restart_mode_refuses_to_start_cleanup_without_a_server_launch_record(self):
+        result = self.run_script('cycle', '--restart-server', '--server-stopped')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('서버 실행 기록', result.stderr)
+        self.assertFalse(self.plan.exists())
+        self.assertTrue(self.old.exists())
 
 
 if __name__ == '__main__':
