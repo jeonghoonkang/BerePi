@@ -62,6 +62,33 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(result['status'], 'sent')
         self.assertFalse(paths[0].exists())
 
+    def test_memo_in_uploaded_report_caption_and_host_summary(self):
+        import check_tinyGW_all as check
+
+        settings = dav.default_settings()
+        settings['telegram']['enabled'] = True
+        settings['metadata']['memo'] = '서울\r\n\r\n서버실\n점검\n금요일\n제외'
+        settings['include'] = {}
+        snapshot = dict(hostname='gw', os='Linux', uptime_minutes=5, disk='disk',
+                        collected_at='2026-12-10 12:00:00 KST',
+                        network=dict.fromkeys(['internal_ip', 'public_ip', 'gateway', 'ddns_name', 'ssh_port'], 'test'))
+        with patch.object(dav, 'validate_settings', return_value=[]), \
+             patch.object(dav, 'load_state', return_value={}), patch.object(dav, 'save_state'), \
+             patch.object(dav, 'boot_marker', return_value='boot'), \
+             patch.object(dav, 'hostname', return_value='gw'), \
+             patch.object(dav, 'collect_snapshot', return_value=snapshot), \
+             patch.object(dav, 'build_host_remote_dirs', return_value=['host']), \
+             patch.object(dav, 'upload_remote_file', return_value=[]) as upload, \
+             patch.object(dav, 'prune_old_remote_files', return_value=[]), \
+             patch.object(dav.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+            dav.send_once(settings)
+        _, path, data = upload.call_args.args
+        report = check.parse_report(Path(path), data.decode('utf-8'))
+        command = run.call_args.args[0]
+        for message in (command[command.index('--caption') + 1], check.render([report], [])):
+            self.assertIn('📝 메모: 서울\n\n서버실\n점검\n금요일', message)
+            self.assertNotIn('제외', message)
+
     def test_failures_are_nonfatal(self):
         for failure in (FileNotFoundError(), subprocess.TimeoutExpired('telegram-send', 1)):
             with self.subTest(failure=failure), patch.object(dav.subprocess, 'run', side_effect=failure):

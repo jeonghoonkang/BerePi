@@ -1236,6 +1236,14 @@ def get_iptime_report(settings: dict[str, Any]) -> str:
 
 
 MEMO_MAX_LINES = 5
+MEMO_HEADING = "## 노드 메모"
+
+
+def node_memo(settings: dict[str, Any]) -> str:
+    memo = settings.get("metadata", {}).get("memo")
+    if not isinstance(memo, str):
+        return ""
+    return "\n".join(memo.splitlines()[:MEMO_MAX_LINES]).rstrip()
 
 
 def format_markdown(settings: dict[str, Any], snapshot: dict[str, Any], is_first_boot_message: bool, reboot_run: bool = False) -> str:
@@ -1280,13 +1288,11 @@ def format_markdown(settings: dict[str, Any], snapshot: dict[str, Any], is_first
         ]
     )
 
-    memo = settings["metadata"].get("memo")
-    if isinstance(memo, str):
-        memo_lines = memo.splitlines()[:MEMO_MAX_LINES]
-        if any(line.strip() for line in memo_lines):
-            lines.extend(["## 노드 메모", ""])
-            lines.extend("    " + line if line.strip() else "" for line in memo_lines)
-            lines.append("")
+    memo = node_memo(settings)
+    if memo:
+        lines.extend([MEMO_HEADING, ""])
+        lines.extend("    " + line if line.strip() else "" for line in memo.splitlines())
+        lines.append("")
 
     include = settings["include"]
 
@@ -1498,7 +1504,11 @@ def send_telegram_report(settings: dict[str, Any], markdown: str, file_name: str
                 raise RuntimeError(f"telegram-send exit code {result.returncode}")
             print("[pulsedav] Telegram 전송 완료")
             return {'status': 'sent'}
-        caption = telegram_host_info(snapshot) + '\n' + telegram_disk_info(snapshot)
+        caption = telegram_host_info(snapshot)
+        memo = node_memo(settings)
+        if memo:
+            caption += f'\n📝 메모: {memo}'
+        caption += '\n' + telegram_disk_info(snapshot)
         if len(caption.encode('utf-16-le')) // 2 > 1000:
             markdown += '\n\n## Telegram 장비·디스크 정보\n\n' + caption + '\n'
             caption = caption.encode('utf-16-le')[:1900].decode('utf-16-le', errors='ignore') + '\n… 전체 정보는 첨부 파일 참조'

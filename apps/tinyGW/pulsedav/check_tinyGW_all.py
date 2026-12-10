@@ -12,7 +12,7 @@ import sys
 import time
 
 from time_utils import SEOUL
-from pulsedav import (APP_DIR, REQUEST_ERRORS, build_session, build_webdav_config,
+from pulsedav import (APP_DIR, MEMO_HEADING, MEMO_MAX_LINES, REQUEST_ERRORS, build_session, build_webdav_config,
                       compose_webdav_url, load_settings)
 from status_check import list_directory, safe_error
 
@@ -32,6 +32,18 @@ def size_bytes(value: str, gib: bool) -> float:
     if not match:
         raise ValueError(value)
     return float(match[1]) * 1024 ** ('KMGTPE'.index(match[2].upper()) + 1 if match[2] else 0)
+
+
+def report_memo(text: str) -> str:
+    section = re.search(rf'^{re.escape(MEMO_HEADING)}\r?\n\r?\n', text, re.M)
+    if not section:
+        return ''
+    lines = []
+    for line in text[section.end():].splitlines():
+        if len(lines) == MEMO_MAX_LINES or (line and not line.startswith('    ')):
+            break
+        lines.append(line[4:])
+    return '\n'.join(lines).rstrip()
 
 
 def parse_report(path: Path, text: str | None = None, modified: datetime | None = None) -> dict | None:
@@ -76,7 +88,8 @@ def parse_report(path: Path, text: str | None = None, modified: datetime | None 
                     disks.append(f"💽 {fields[0]} ({mount}): 빈 공간 {100-used:g}%")
                 except ValueError:
                     continue
-    return {'host': host[1].strip(), 'ip': ip[1].strip(), 'at': moment, 'disks': disks, 'path': path}
+    return {'host': host[1].strip(), 'ip': ip[1].strip(), 'at': moment,
+            'memo': report_memo(text), 'disks': disks, 'path': path}
 
 
 def collect(root: Path, progress=lambda message: None) -> tuple[list[dict], list[str]]:
@@ -192,9 +205,13 @@ def render(reports: list[dict], errors: list[str], sender: str | None = None) ->
         lines.append(f'📤 발신 호스트: {socket.gethostname()} ({sender})')
     lines.extend([f'호스트 수: {len(reports)}', ''])
     for report in reports:
-        lines.extend([f"🖥️ Host: {report['host']}", f"🏠 Local IP: {report['ip']}",
-                      '최근 전송 시각: ' + (report['at'].strftime('%Y-%m-%d %H:%M:%S KST') if report.get('at') else '정보 없음'),
-                      *(report['disks'] or ['💽 100GB 이상 파티션 정보 없음']), ''])
+        lines.extend([f"🖥️ Host: {report['host']}", f"🏠 Local IP: {report['ip']}"])
+        if report.get('memo'):
+            lines.append(f"📝 메모: {report['memo']}")
+        stamp = report['at'].strftime('%Y-%m-%d %H:%M:%S KST') if report.get('at') else '정보 없음'
+        lines.append('최근 전송 시각: ' + stamp)
+        lines.extend(report['disks'] or ['💽 100GB 이상 파티션 정보 없음'])
+        lines.append('')
     if errors:
         lines.append(f'⚠️ 읽기/해석 실패 파일: {len(errors)}개 (서버 콘솔 참조)')
     return '\n'.join(lines).rstrip()
