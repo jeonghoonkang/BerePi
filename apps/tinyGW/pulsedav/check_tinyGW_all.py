@@ -61,7 +61,7 @@ def parse_report(path: Path, text: str | None = None, modified: datetime | None 
         except ValueError:
             pass
     if moment is None:
-        name = re.fullmatch(r'pulse_(\d{8}_\d{6})\.md', path.name)
+        name = re.fullmatch(r'pulse_(\d{8}_\d{6})(?:_[0-9A-Za-z_]+)?\.md', path.name)
         if name:
             moment = datetime.strptime(name[1], '%Y%m%d_%H%M%S').replace(tzinfo=SEOUL)
         else:
@@ -144,7 +144,7 @@ def collect_webdav(settings: dict, progress=lambda message: None) -> tuple[list[
                 if entry['is_directory']:
                     pending.append(path)
                 elif path.lower().endswith('.md'):
-                    named_pulse = bool(re.fullmatch(r'pulse_\d{8}_\d{6}\.md', Path(path).name))
+                    named_pulse = bool(re.fullmatch(r'pulse_\d{8}_\d{6}(?:_[0-9A-Za-z_]+)?\.md', Path(path).name))
                     if not named_pulse or found_pulse:
                         continue
                     read_count += 1

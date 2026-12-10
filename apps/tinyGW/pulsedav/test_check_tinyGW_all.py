@@ -11,6 +11,13 @@ def report(stamp, rows):
 
 
 class AggregateTests(unittest.TestCase):
+    def test_ip_filename_timestamp_fallback(self):
+        for suffix in ('', '_10_0_0_45'):
+            parsed = check.parse_report(
+                Path(f'pulse_20261210_212116{suffix}.md'),
+                '- 호스트명: host\n- 내부 IP: 10.0.0.45\n')
+            self.assertEqual(parsed['at'], datetime(2026, 12, 10, 21, 21, 16, tzinfo=check.SEOUL))
+
     def test_recent_first_and_limit(self):
         records = [{'host': 'missing', 'at': None},
                    {'host': 'old', 'at': datetime(2026, 10, 12, tzinfo=check.SEOUL)},
@@ -28,7 +35,7 @@ class AggregateTests(unittest.TestCase):
     def test_remote_downloads_latest_named_report_only(self):
         session = Mock()
         session.request.return_value.content = report('2026-10-13 10:00:00', 'no disk data').encode()
-        entries = [{'path': f'tinyGW/host/pulse_202610{day}_100000.md', 'is_directory': False}
+        entries = [{'path': f'tinyGW/host/pulse_202610{day}_100000_10_0_0_45.md', 'is_directory': False}
                    for day in ('12', '13')]
         with patch.object(check, 'build_session', return_value=session), \
              patch.object(check, 'list_directory', return_value=entries):

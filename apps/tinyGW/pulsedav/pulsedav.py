@@ -1647,7 +1647,9 @@ def send_once(
 
     webdav_config = build_webdav_config(settings)
     host_dirs = build_host_remote_dirs(webdav_config)
-    file_name = f"pulse_{datetime.now(SEOUL).strftime('%Y%m%d_%H%M%S')}.md"
+    internal_ip = str(snapshot.get('network', {}).get('internal_ip', ''))
+    ip_suffix = re.sub(r'[^0-9a-zA-Z]+', '_', internal_ip).strip('_') or 'unknown_ip'
+    file_name = f"pulse_{datetime.now(SEOUL).strftime('%Y%m%d_%H%M%S')}_{ip_suffix}.md"
     remote_paths = [posixpath.join(host_dir, file_name).strip("/") for host_dir in host_dirs]
     destination_urls = [compose_webdav_url(webdav_config, remote_path) for remote_path in remote_paths]
     deleted: list[str] = []

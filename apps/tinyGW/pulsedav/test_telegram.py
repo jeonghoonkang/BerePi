@@ -72,6 +72,7 @@ class TelegramTests(unittest.TestCase):
         snapshot = dict(hostname='gw', os='Linux', uptime_minutes=5, disk='disk',
                         collected_at='2026-12-10 12:00:00 KST',
                         network=dict.fromkeys(['internal_ip', 'public_ip', 'gateway', 'ddns_name', 'ssh_port'], 'test'))
+        snapshot['network']['internal_ip'] = '10.0.0.45'
         with patch.object(dav, 'validate_settings', return_value=[]), \
              patch.object(dav, 'load_state', return_value={}), patch.object(dav, 'save_state'), \
              patch.object(dav, 'boot_marker', return_value='boot'), \
@@ -83,6 +84,7 @@ class TelegramTests(unittest.TestCase):
              patch.object(dav.subprocess, 'run', return_value=Mock(returncode=0)) as run:
             dav.send_once(settings)
         _, path, data = upload.call_args.args
+        self.assertRegex(Path(path).name, r'^pulse_\d{8}_\d{6}_10_0_0_45\.md$')
         report = check.parse_report(Path(path), data.decode('utf-8'))
         command = run.call_args.args[0]
         for message in (command[command.index('--caption') + 1], check.render([report], [])):
