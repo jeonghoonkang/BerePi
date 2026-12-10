@@ -78,6 +78,7 @@ def main() -> None:
             )
 
     updated_settings = {
+        "build_version": base["build_version"],
         "webdav": {
             "hostname": webdav_hostname.strip(),
             "root": webdav_root.strip(),

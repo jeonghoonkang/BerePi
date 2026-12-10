@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from update_settings import write_private_settings
 from time_utils import SEOUL
 from typing import Any
 from urllib.error import HTTPError
@@ -141,8 +142,12 @@ def friendly_webdav_error_message() -> str:
     return "WebDAV 접속에 실패했습니다. URL이 잘못되었거나, WebDAV root 경로 또는 ID/비밀번호를 확인해 주세요."
 
 
+BUILD_VERSION = 20261210
+
+
 def default_settings() -> dict[str, Any]:
     return {
+        "build_version": BUILD_VERSION,
         "webdav": {
             "hostname": "https://nextcloud.example.com",
             "root": "/remote.php/dav/files/username",
@@ -205,10 +210,9 @@ def load_settings(settings_path: str | Path | None = None) -> dict[str, Any]:
 def save_settings(settings: dict[str, Any], settings_path: str | Path | None = None) -> None:
     target_path = resolve_settings_path(settings_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(
-        json.dumps(settings, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    payload = json.dumps({**settings, "build_version": BUILD_VERSION},
+                         ensure_ascii=False, indent=2, sort_keys=True)
+    write_private_settings(target_path, payload)
 
 
 def load_state() -> dict[str, Any]:

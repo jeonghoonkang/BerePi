@@ -18,11 +18,13 @@ class UpdateSettingsTests(unittest.TestCase):
 
     def test_update_preserves_connections_and_adds_new_fields(self):
         self.write(self.template, {
+            "build_version": 20261210,
             "webdav": {"username": "default", "password": "default", "sub": ""},
             "iptime": {"user_id": "", "user_pw": "", "enabled": False},
             "schedule": {"interval_minutes": 30},
         })
         self.write(self.target, {
+            "build_version": 20261209,
             "webdav": {"username": "my-user", "password": "my-secret", "sub": ["office"]},
             "iptime": {"user_id": "router-user", "user_pw": "router-secret"},
             "obsolete": True,
@@ -30,6 +32,7 @@ class UpdateSettingsTests(unittest.TestCase):
         original = self.target.read_bytes()
         backup = rebuild(self.template, self.target)
         result = json.loads(self.target.read_text())
+        self.assertEqual(result["build_version"], 20261210)
         self.assertEqual(result["webdav"]["password"], "my-secret")
         self.assertEqual(result["webdav"]["username"], "my-user")
         self.assertEqual(result["webdav"]["sub"], ["office"])

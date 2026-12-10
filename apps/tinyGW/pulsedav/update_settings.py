@@ -14,6 +14,8 @@ APP_DIR = Path(__file__).resolve().parent
 
 def merge_settings(template, existing, path=()):
     """Use template keys/order and retain compatible existing values."""
+    if path == ("build_version",):
+        return template
     if isinstance(template, dict):
         if not isinstance(existing, dict):
             raise ValueError(f"자료형이 변경된 항목을 확인하세요: {'.'.join(path)}")
@@ -39,6 +41,19 @@ def read_settings(path):
     if not isinstance(value, dict):
         raise ValueError(f"JSON 최상위는 객체여야 합니다: {path}")
     return value
+
+
+def write_private_settings(target_path, payload):
+    fd, name = tempfile.mkstemp(prefix="." + target_path.name + ".", dir=target_path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, target_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def rebuild(template_path, target_path):
@@ -70,16 +85,7 @@ def rebuild(template_path, target_path):
         backup = Path(name)
         with os.fdopen(fd, "wb") as output:
             output.write(target_path.read_bytes())
-    fd, name = tempfile.mkstemp(prefix="." + target_path.name + ".", dir=target_path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(payload)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, target_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_private_settings(target_path, payload)
     return backup
 
 

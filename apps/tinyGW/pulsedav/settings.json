@@ -1,4 +1,5 @@
 {
+  "build_version": 20261210,
   "include": {
     "cpu": true,
     "crontab": true,
