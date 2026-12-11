@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Blink the standard Pironman 5's four WS2812 RGB LEDs via SPI0 MOSI."""
+"""Pironman 5 RGB LED 제어 및 CPU 온도 기반 팬 권장 상태 확인."""
 
 import argparse
+import math
 import os
 from pathlib import Path
 import signal
@@ -12,6 +13,31 @@ import time
 
 SERVICE = 'pironman5.service'
 LED_COUNT = 4
+GPIO_FAN_MODES = {0: ('Always On', None), 1: ('Performance', 50),
+                  2: ('Cool', 60), 3: ('Balanced', 67.5), 4: ('Quiet', 70)}
+
+
+def read_temperature():
+    temperature = float(Path('/sys/class/thermal/thermal_zone0/temp').read_text().strip()) / 1000
+    if not math.isfinite(temperature) or not 0 <= temperature <= 150:
+        raise ValueError('CPU 온도 센서 값이 유효하지 않습니다.')
+    return temperature
+
+
+def check_temperature(gpio_fan_mode=3):
+    temperature = read_temperature()
+    speed = next((speed for threshold, speed in
+                  ((75, 100), (67.5, 70), (60, 50), (50, 30))
+                  if temperature >= threshold), 0)
+    mode, threshold = GPIO_FAN_MODES[gpio_fan_mode]
+    gpio_on = threshold is None or temperature >= threshold
+    print(f'현재 CPU 온도: {temperature:.1f} °C')
+    print(f'CPU FAN 권장: {"가동" if speed else "정지"} (기본 팬 곡선 속도 {speed}%)')
+    criterion = '항상 가동' if threshold is None else f'{threshold:g} °C 이상 가동'
+    print(f'케이스 GPIO FAN 권장: {"가동" if gpio_on else "정지"} '
+          f'(판단 모드: {mode}, {criterion})')
+    print('온도 기준 권장 결과입니다. 실제 회전 상태는 측정하지 않으며 팬 제어는 변경하지 않습니다.')
+    print('사용자 팬 곡선·히스테리시스 및 실제 서비스 모드에 따라 동작은 다를 수 있습니다.')
 
 
 def frame(color):
@@ -70,9 +96,24 @@ def interrupted(signum, stack):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--blink', action='store_true', required=True,
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument('--blink', action='store_true',
                         help='Pironman 5 RGB LED 4개를 흰색으로 3번 깜빡입니다.')
-    parser.parse_args(argv)
+    actions.add_argument('--check-temp', action='store_true', help='CPU 온도와 팬 가동/정지 권장 상태 출력')
+    parser.add_argument('--gpio-fan-mode', type=int, choices=GPIO_FAN_MODES, default=None,
+                        help='온도 판단용 케이스 팬 모드 0~4 (생략 시 Balanced=3 가정)')
+    args = parser.parse_args(argv)
+    if args.gpio_fan_mode is not None and not args.check_temp:
+        parser.error('--gpio-fan-mode는 --check-temp와 함께 사용하세요.')
+    if args.check_temp:
+        try:
+            if args.gpio_fan_mode is None:
+                print('케이스 팬 모드는 Balanced(3)로 가정합니다. 실제 모드는 --gpio-fan-mode로 지정하세요.')
+            check_temperature(3 if args.gpio_fan_mode is None else args.gpio_fan_mode)
+        except (OSError, ValueError) as exc:
+            print(f'온도 측정 실패: {exc}', file=sys.stderr)
+            return 1
+        return 0
     if sys.platform != 'linux' or not hasattr(os, 'geteuid') or os.geteuid() != 0:
         print('Raspberry Pi에서 sudo python3 control.py --blink 로 실행하세요.', file=sys.stderr)
         return 1

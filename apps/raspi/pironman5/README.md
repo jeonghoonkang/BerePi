@@ -26,3 +26,25 @@ SIGKILL이나 전원 차단으로 중단되면 `sudo systemctl start pironman5.s
 - https://docs.sunfounder.com/projects/pironman5/en/latest/pironman5/optional_modules/35_screen.html
 
 하드웨어 없이 검증: `python3 -m unittest test_control.py`
+
+## 온도와 팬 권장 상태 확인
+
+```bash
+python3 control.py --check-temp
+python3 control.py --check-temp --gpio-fan-mode 1
+```
+
+온도 확인은 sudo, SPI, spidev 없이 실행할 수 있습니다.
+`/sys/class/thermal/thermal_zone0/temp`의 CPU 온도를 읽고 다음 기본 기준으로 판단합니다.
+
+- CPU 팬: 50°C 미만 정지, 50°C 이상 30%, 60°C 이상 50%, 67.5°C 이상 70%, 75°C 이상 100%.
+- 케이스 GPIO 팬 모드: 0 항상 가동, 1 Performance 50°C, 2 Cool 60°C,
+  3 Balanced 67.5°C, 4 Quiet 70°C 이상 가동.
+
+서비스 설정을 자동으로 읽지 않으므로 생략 시 Balanced(3) 가정임을 출력합니다.
+실제 사용 중인 모드를 `--gpio-fan-mode`로 지정하세요. 이 옵션은 판단 기준만 바꿉니다.
+출력은 온도 기준 권장 상태이며 실제 회전 상태나 사용자 팬 곡선·히스테리시스를 반영하지 않습니다.
+팬 제어나 서비스 상태를 변경하지 않습니다.
+
+기준: https://docs.sunfounder.com/projects/pironman5/en/latest/pironman5/faq.html
+및 https://docs.sunfounder.com/projects/pironman5/en/latest/pironman5/control/control_with_commands.html

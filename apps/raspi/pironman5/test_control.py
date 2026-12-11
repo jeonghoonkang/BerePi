@@ -5,6 +5,34 @@ import control
 
 
 class BlinkTests(unittest.TestCase):
+    def test_temperature_thresholds(self):
+        for temperature, speed in ((49.9, 0), (50, 30), (60, 50), (67.5, 70), (75, 100)):
+            with self.subTest(temperature=temperature), \
+                 patch.object(control, 'read_temperature', return_value=temperature), \
+                 patch('builtins.print') as output:
+                control.check_temperature()
+                self.assertIn(f'속도 {speed}%', output.call_args_list[1].args[0])
+                self.assertIn('가동' if temperature >= 67.5 else '정지', output.call_args_list[2].args[0])
+
+    def test_check_cli_without_root_or_spi(self):
+        with patch.object(control, 'read_temperature', return_value=40), \
+             patch.object(control.subprocess, 'run') as run, patch('builtins.print') as output:
+            self.assertEqual(control.main(['--check-temp', '--gpio-fan-mode', '0']), 0)
+            self.assertIn('가동', output.call_args_list[2].args[0])
+            run.assert_not_called()
+
+    def test_sensor_errors(self):
+        for error in (OSError('sensor missing'), ValueError('invalid')):
+            with patch.object(control, 'read_temperature', side_effect=error), patch('builtins.print'):
+                self.assertEqual(control.main(['--check-temp']), 1)
+
+    def test_sensor_units_and_invalid_values(self):
+        with patch.object(control.Path, 'read_text', return_value='48700\n'):
+            self.assertEqual(control.read_temperature(), 48.7)
+        for value in ('nan', 'inf', '-1000', 'broken'):
+            with patch.object(control.Path, 'read_text', return_value=value), self.assertRaises(ValueError):
+                control.read_temperature()
+
     def test_three_flashes_and_service_restoration(self):
         module = Mock()
         spi = module.SpiDev.return_value
