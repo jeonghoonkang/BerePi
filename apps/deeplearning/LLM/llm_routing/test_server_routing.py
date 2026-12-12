@@ -9,6 +9,48 @@ import server_routing
 
 
 class DispatchInfoTests(unittest.TestCase):
+    def test_model_lookup_by_saved_target_keeps_backend_credentials(self):
+        target = server_routing.LLMTarget(
+            id="mac-qwen", name="Mac", host="192.168.1.10", port=26000,
+            model="qwen3.8:27b-q4_K_M", access_id="backend-user", password="test-secret",
+        )
+        with patch.object(server_routing, "load_targets", return_value=[target]):
+            resolved = server_routing.target_from_lookup_payload({"target_id": "mac-qwen"})
+            self.assertIs(resolved, target)
+            target.enabled = False
+            with self.assertRaises(ValueError):
+                server_routing.target_from_lookup_payload({"target_id": "mac-qwen"})
+            with self.assertRaises(ValueError):
+                server_routing.target_from_lookup_payload({"target_id": "missing"})
+
+    def test_selected_qwen_receives_prompt_and_clipboard_image_together(self):
+        target = server_routing.LLMTarget(
+            id="mac-qwen", name="Mac", host="localhost", port=26000, model="gemma4:31b",
+        )
+        sent = []
+        def backend(url, payload=None, *_args, **_kwargs):
+            if url.endswith("/api/tags"):
+                return {"models": [{"name": "gemma4:31b"}, {"name": "qwen3.8:27b-q4_K_M"}]}
+            sent.append((url, payload))
+            return {"response": "사진 설명", "model": payload["model"]}
+        with (
+            patch.object(server_routing, "request_json", side_effect=backend),
+            patch.object(server_routing, "record_access"),
+            patch.object(server_routing, "update_client_stats"),
+            patch.object(server_routing, "dispatch_target_fields", return_value={}),
+        ):
+            result = server_routing.execute_prompt(target, {
+                "prompt": "이 사진의 글자를 읽어 주세요.",
+                "images": ["data:image/png;base64,aW1hZ2U="],
+                "model": "qwen3.8:27b-q4_K_M",
+            }, "test-client")
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0][0].endswith("/api/generate"))
+        self.assertEqual(sent[0][1]["model"], "qwen3.8:27b-q4_K_M")
+        self.assertEqual(sent[0][1]["prompt"], "이 사진의 글자를 읽어 주세요.")
+        self.assertEqual(sent[0][1]["images"], ["aW1hZ2U="])
+        self.assertEqual(result["model"], "qwen3.8:27b-q4_K_M")
+
     def test_uploaded_images_survive_history_for_vllm_and_ollama(self):
         import copy
         incoming = {'messages': [

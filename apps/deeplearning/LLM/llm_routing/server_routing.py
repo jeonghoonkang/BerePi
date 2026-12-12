@@ -1216,6 +1216,13 @@ def fetch_target_options(target: LLMTarget) -> dict[str, Any]:
 
 
 def target_from_lookup_payload(payload: dict[str, Any]) -> LLMTarget:
+    target_id = str(payload.get("target_id") or "").strip()
+    if target_id:
+        target = next((item for item in load_targets() if item.id == target_id and item.enabled), None)
+        if target is None:
+            raise ValueError("Selected target does not exist or is disabled.")
+        # Use server-side credentials rather than copying secrets into the UI.
+        return target
     host = str(payload.get("host") or "").strip()
     if not host:
         raise ValueError("host is required.")
@@ -3237,6 +3244,13 @@ INDEX_HTML = """<!doctype html>
   <section id="test">
     <div class="panel">
       <select id="test_target"></select>
+      <div class="model-row">
+        <label for="test_model">사용할 모델
+          <select id="test_model" disabled><option value="">서버를 먼저 선택하세요</option></select>
+        </label>
+        <button type="button" onclick="loadPromptTestModels(true)">모델 목록 새로고침</button>
+      </div>
+      <div id="test_model_status" class="model-status" role="status"></div>
       <textarea id="test_prompt" placeholder="전송할 prompt">다른 내용 없이 ok 만 회신</textarea>
       <div id="test_paste_zone" class="clipboard-image-drop" tabindex="0">클릭 후 Ctrl+V / Cmd+V로 캡처 이미지를 붙여넣으세요. 프롬프트 입력란에서도 붙여넣을 수 있습니다.</div>
       <label for="test_files">이미지·텍스트 파일 첨부 (최대 10개, 합계 20 MiB / UTF-8 텍스트)</label>
@@ -3244,7 +3258,7 @@ INDEX_HTML = """<!doctype html>
       <button type="button" onclick="readPromptClipboard()">클립보드 이미지 가져오기</button>
       <button type="button" onclick="clearPromptAttachments()">첨부 모두 지우기</button>
       <div id="test_attachments" aria-live="polite"></div>
-      <small>이미지는 비전 지원 모델을 선택하세요. 첨부 원본은 대화 히스토리에 저장하지 않습니다.</small>
+      <small>이미지와 위 프롬프트를 함께 전송합니다. 이미지는 비전 지원 모델을 선택하세요. 프롬프트가 비어 있으면 이미지 설명을 요청합니다. 첨부 원본은 대화 히스토리에 저장하지 않습니다.</small>
       <div class="test-toolbar">
         <button class="primary" onclick="sendPrompt()">전송</button>
         <button onclick="compareAllPrompts()">전체 모델 비교</button>
@@ -3382,6 +3396,8 @@ INDEX_HTML = """<!doctype html>
 <script>
 let state = {};
 let selectedTestTargetId = localStorage.getItem('llmRoutingTestTargetId') || '';
+let testModelLookupKey = null;
+let testModelLookupSequence = 0;
 let ocrImageFile = null;
 let promptTestHistory = [];
 let promptTestHistoryCounts = {current_count:0, current_limit:1000, backup_count:0, backup_limit:9000, total_count:0, total_limit:10000};
@@ -3986,6 +4002,50 @@ function renderTestTargets() {
     ocrSelect.value = previousValue;
   }
   renderAutoTargetRows(enabledTargets);
+  loadPromptTestModels();
+}
+async function loadPromptTestModels(force = false) {
+  const targetId = document.getElementById('test_target').value;
+  const target = (state.targets || []).find(item => item.id === targetId);
+  const gcp = state.google_ai_studio || {};
+  const isGcp = Boolean(targetId && targetId === gcp.target_id && gcp.configured);
+  const key = JSON.stringify([targetId, target?.host, target?.port, target?.api_type, target?.model, isGcp ? gcp.model_id : '']);
+  if (!force && key === testModelLookupKey) return;
+  testModelLookupKey = key;
+  const sequence = ++testModelLookupSequence;
+  const select = document.getElementById('test_model');
+  const status = document.getElementById('test_model_status');
+  const storageKey = `llmRoutingTestModel:${targetId}`;
+  const previousModel = localStorage.getItem(storageKey) || target?.model || '';
+  select.disabled = true;
+  select.innerHTML = '<option value="">모델 목록 조회 중...</option>';
+  if (!targetId) {
+    select.innerHTML = '<option value="">자동 선택된 서버의 등록 모델 사용</option>';
+    status.textContent = '모델을 직접 선택하려면 서버를 먼저 선택하세요.';
+    return;
+  }
+  if (isGcp) {
+    select.innerHTML = `<option value="${esc(gcp.model_id)}">${esc(gcp.model_id)}</option>`;
+    status.textContent = 'Google AI Studio 설정에 등록된 모델을 사용합니다.';
+    return;
+  }
+  status.textContent = '선택한 서버의 모델 목록을 조회 중입니다...';
+  try {
+    const data = await api('/api/models', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target_id:targetId})});
+    // Ignore a late response after another server/lookup has been selected.
+    if (sequence !== testModelLookupSequence) return;
+    const models = [...new Set((data.models || []).filter(model => typeof model === 'string' && model))];
+    if (!models.length) throw new Error('서버에 사용 가능한 모델이 없습니다. 다운로드 후 새로고침하세요.');
+    select.innerHTML = models.map(model => `<option value="${esc(model)}">${esc(model)}</option>`).join('');
+    select.value = models.includes(previousModel) ? previousModel : models[0];
+    select.disabled = false;
+    localStorage.setItem(storageKey, select.value);
+    status.textContent = `${models.length}개 모델 · 선택한 모델로 이번 요청을 전송합니다. 이미지 첨부 시 비전 지원 모델을 선택하세요.`;
+  } catch (err) {
+    if (sequence !== testModelLookupSequence) return;
+    select.innerHTML = '<option value="">모델 조회 실패</option>';
+    status.textContent = String(err);
+  }
 }
 function renderAutoTargetRows(enabledTargets) {
   const metrics = state.metrics || {};
@@ -4198,14 +4258,25 @@ async function sendPrompt() {
   }
   if (promptHistoryEnabled()) await loadPromptTestHistory();
   const prompt = document.getElementById('test_prompt').value;
+  const requestTargetId = selectedTestTargetId;
   let payload;
-  try { payload = {...await promptTestPayload('web-ui'), target_id: selectedTestTargetId}; }
+  try {
+    const modelSelect = document.getElementById('test_model');
+    const gcpTargetId = (state.google_ai_studio || {}).target_id;
+    if (requestTargetId && requestTargetId !== gcpTargetId && (modelSelect.disabled || !modelSelect.value)) {
+      throw new Error('모델 목록 조회 완료 후 사용할 모델을 선택하세요. 조회 실패 시 모델 목록을 새로고침하세요.');
+    }
+    const selectedModel = requestTargetId ? modelSelect.value : '';
+    payload = {...await promptTestPayload('web-ui'), target_id: requestTargetId};
+    if (selectedModel) payload.model = selectedModel;
+  }
   catch (err) { document.getElementById('test_status').textContent = err.message; return; }
   const startedAt = performance.now();
   let elapsedTimer = window.setInterval(() => {
     document.getElementById('test_elapsed').textContent = `${((performance.now() - startedAt) / 1000).toFixed(1)}s`;
   }, 100);
   document.getElementById('test_status').textContent = '전송 중';
+  document.getElementById('test_selected_target').textContent = `${select.options[select.selectedIndex]?.textContent || '자동 선택'} / ${payload.model || '서버 등록 모델'}`;
   document.getElementById('test_response_time').textContent = '-';
   setAnswer('');
   document.getElementById('test_result').textContent = 'Running...';
@@ -4378,6 +4449,11 @@ document.getElementById('test_target').addEventListener('change', (event) => {
   } else {
     localStorage.removeItem('llmRoutingTestTargetId');
   }
+  loadPromptTestModels();
+});
+document.getElementById('test_model').addEventListener('change', (event) => {
+  const targetId = document.getElementById('test_target').value;
+  if (targetId) localStorage.setItem(`llmRoutingTestModel:${targetId}`, event.target.value);
 });
 document.getElementById('test_remember_history').checked =
   loadPromptHistoryEnabled();
