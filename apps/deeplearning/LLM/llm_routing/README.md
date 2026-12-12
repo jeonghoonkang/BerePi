@@ -48,6 +48,46 @@ python3 -m unittest test_server_routing -q
 node --test test_prompt_model_ui.js
 ```
 
+## 이미지 생성 / JPG 다운로드
+
+MacBook Pro 64GB에서 Qwen과 FLUX를 함께 쓰려면
+[통합 실행 안내](../server/Qwen38-flashnext/README.md)를 따라
+`run_mac_with_flux.sh 26000 26010 --setup`을 최초 실행합니다.
+Qwen이 이미 실행 중이면 `run_flux_mac.sh 26010 --setup`으로 FLUX만 시작할 수 있습니다.
+이후 실행에는 `--setup`을 생략합니다.
+
+라우터를 재시작하고 **이미지 생성** 탭에서 Mac 서버 IP·FLUX 포트(기본 `26010`)와
+Mac의 `flux_api_key.conf` 내용을 입력하여 **연결 저장 및 확인**을 누릅니다.
+등록된 Qwen 서버를 선택한 뒤 **주소 적용**으로 IP를 가져올 수도 있습니다.
+그림 설명·해상도·선택적 seed를 입력하고 **이미지 생성**을 누르면 완료 후 미리보기와
+**JPG 다운로드** 링크가 표시됩니다. 초기 해상도는 512×512이며 최대 1024×1024입니다.
+첫 생성은 모델 다운로드 때문에 오래 걸릴 수 있고, **최근 생성 확인**으로 브라우저
+새로고침 후 마지막 작업 상태를 다시 조회할 수 있습니다.
+
+이 기능은 텍스트 모델 자동 라우팅과 별도이며, Qwen 프롬프트 테스트에 “그려 줘”라고
+입력하는 것만으로 이미지 생성 요청으로 바뀌지는 않습니다.
+현재는 텍스트로 새 그림 생성만 지원하며 참조 이미지 편집은 연결하지 않습니다.
+
+연결 설정은 `image_generation_settings.json`에 권한 `600`으로 저장합니다.
+API 키는 브라우저로 다시 반환하지 않으며 저장 후 입력칸은 비웁니다.
+설정 파일은 Git에서 제외합니다. `LLM_ROUTING_IMAGE_CONFIG`로 저장 위치를 바꿀 수 있습니다.
+이미지와 로그는 Mac의 `flux_outputs/`에 남고, 라우터는 인증된 세션을 통해 JPG를 중계합니다.
+최대 작업 시간은 FLUX 서버 기준 30분이며 동시 생성 중 추가 요청은 거절됩니다.
+
+API (라우터 로그인 세션 필요):
+
+- `GET/POST /api/image-generation/settings`: 연결 조회/저장 (키는 반환하지 않음)
+- `GET /api/image-generation/health`: FLUX API 연결 확인 (실제 모델 추론 검증은 별도)
+- `POST /api/image-generation/jobs`: `prompt`, `width`, `height`, 선택적 `seed`로 비동기 생성
+- `GET /api/image-generation/jobs/<id>`: 실행/완료/실패 상태
+- `GET /api/image-generation/images/<id>.jpg`: 이미지 미리보기
+- `GET /api/image-generation/images/<id>.jpg?download=1`: JPG 첨부 다운로드
+
+검증: `python3 -m unittest test_image_generation test_server_routing -q` 및
+`node --test test_prompt_model_ui.js`. JPG 변환 통합 테스트에는 Pillow가 필요하며
+설치되지 않은 환경에서는 해당 테스트 하나를 건너뜁니다. 통합 테스트는 모의 MFLUX와
+실제 HTTP·JPG 변환을 사용하며 실제 모델 추론 성능 검증을 대신하지 않습니다.
+
 ## 실행
 
 ```bash

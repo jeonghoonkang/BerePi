@@ -40,6 +40,7 @@ function setup() {
     ['async function loadPromptTestModels(', 'function renderAutoTargetRows('],
     ['async function promptTestPayload(', 'async function rememberPromptExchange('],
     ['async function sendPrompt(', 'function selectedTargetLabel('],
+    ['async function generateImage(', 'function renderGcpStatus('],
   ]) vm.runInContext(section(start,end),context);
   return {context, elements, saved, calls, get:id => context.document.getElementById(id)};
 }
@@ -112,4 +113,52 @@ test('selected model, typed prompt and clipboard image travel in one request', a
   h.get('test_prompt').value='';
   const imageOnly=await h.context.promptTestPayload('web-ui');
   assert.equal(imageOnly.prompt,'첨부 이미지를 설명해 주세요.');
+});
+
+test('image generation submits explicit dimensions and exposes authenticated JPG preview/download', async () => {
+  const h=setup();
+  const id='a'.repeat(32);
+  h.get('image_prompt').value='A watercolor cat';
+  h.get('image_width').value='512';
+  h.get('image_height').value='768';
+  h.get('image_seed').value='42';
+  h.context.api=async (url, options) => {
+    h.calls.push({url,payload:JSON.parse(options.body)});
+    return {job:{id,status:'completed',width:512,height:768,seed:42,elapsed_seconds:5,image_url:'https://untrusted.example/image.jpg'}};
+  };
+  await h.context.generateImage();
+  assert.equal(h.calls[0].url,'/api/image-generation/jobs');
+  assert.deepEqual(h.calls[0].payload,{prompt:'A watercolor cat',width:512,height:768,seed:42});
+  const output=h.get('image_result').innerHTML;
+  assert.ok(output.includes(`/api/image-generation/images/${id}.jpg`));
+  assert.ok(output.includes('?download=1'));
+  assert.ok(!output.includes('untrusted.example'));
+  assert.equal(h.get('image_generate').disabled,false);
+  assert.equal(h.get('image_save').disabled,false);
+  assert.equal(h.saved.get('llmRoutingImageJob'),id);
+});
+
+test('image generation errors re-enable controls and empty prompt does not dispatch', async () => {
+  const h=setup();
+  await h.context.generateImage();
+  assert.equal(h.calls.length,0);
+  h.get('image_prompt').value='cat';
+  h.context.api=async () => {throw new Error('FLUX server HTTP 409: busy');};
+  await h.context.generateImage();
+  assert.match(h.get('image_status').textContent,/409: busy/);
+  assert.equal(h.get('image_generate').disabled,false);
+  assert.equal(h.get('image_resume').disabled,false);
+});
+
+test('recent image job can be resumed after refreshing the page', async () => {
+  const h=setup();
+  const id='b'.repeat(32);
+  h.saved.set('llmRoutingImageJob',id);
+  h.context.api=async url => {
+    assert.equal(url,`/api/image-generation/jobs/${id}`);
+    return {job:{id,status:'completed',width:512,height:512,seed:1}};
+  };
+  await h.context.resumeImageJob();
+  assert.ok(h.get('image_result').innerHTML.includes(`${id}.jpg?download=1`));
+  assert.equal(h.get('image_resume').disabled,false);
 });

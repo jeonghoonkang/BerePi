@@ -16,7 +16,7 @@ detect_local_ips() {
 }
 
 print_service_address() {
-  local port="$1" bind_host="${2:-0.0.0.0}" local_ips="$3" address
+  local port="$1" bind_host="${2:-0.0.0.0}" local_ips="$3" api_kind="${4:-openai}" address
   printf '\n[INFO] ===== Service access =====\n'
   printf '[INFO] PORT: %s\n' "$port"
   printf '[INFO] Local URL: http://127.0.0.1:%s\n' "$port"
@@ -28,7 +28,9 @@ print_service_address() {
     printf '[INFO] Local IP: %s\n' "$address"
     if [[ "$bind_host" == 0.0.0.0 ]]; then
       printf '[INFO] Access URL: http://%s:%s\n' "$address" "$port"
-      printf '[INFO] OpenAI API: http://%s:%s/v1\n' "$address" "$port"
+      if [[ "$api_kind" == openai ]]; then
+        printf '[INFO] OpenAI API: http://%s:%s/v1\n' "$address" "$port"
+      fi
     fi
   done <<< "$local_ips"
   if [[ "$bind_host" == 127.0.0.1 ]]; then

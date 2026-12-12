@@ -30,6 +30,7 @@ from typing import Any
 
 from cloud_bedrock import BedrockClient
 from cloud_gcp import GoogleAIStudioClient
+from image_generation import ImageGenerationClient
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -3179,6 +3180,7 @@ INDEX_HTML = """<!doctype html>
     <button data-tab="test">프롬프트 테스트</button>
     <button data-tab="history">히스토리</button>
     <button data-tab="ocr">이미지 OCR</button>
+    <button data-tab="imagegen">이미지 생성</button>
     <button data-tab="gcp">GCP 테스트</button>
   </nav>
   <section id="llms" class="active">
@@ -3363,6 +3365,35 @@ INDEX_HTML = """<!doctype html>
       </div>
     </div>
   </section>
+  <section id="imagegen">
+    <div class="panel">
+      <h2>FLUX.2 Klein 4B · 이미지 생성</h2>
+      <p>Mac의 FLUX 서버에서 그림을 생성하고 JPG로 내려받습니다. Qwen 대화 요청과 별도로 실행됩니다.</p>
+      <label for="image_target">Qwen 서버 주소 가져오기</label>
+      <select id="image_target"><option value="">등록 서버 선택</option></select>
+      <button type="button" onclick="applyImageTarget()">주소 적용</button>
+      <div class="form-grid">
+        <label>FLUX 서버 IP<input id="image_host" placeholder="192.168.100.64"></label>
+        <label>FLUX PORT<input id="image_port" type="number" value="26010"></label>
+        <label>FLUX API Key<input id="image_key" type="password" autocomplete="new-password" placeholder="flux_api_key.conf 내용"></label>
+        <button id="image_save" type="button" onclick="saveImageSettings()">연결 저장 및 확인</button>
+      </div>
+      <small>키는 라우터 서버에 저장합니다. 저장 후 빈칸으로 표시되며, 빈칸으로 다시 저장하면 기존 키를 유지합니다.</small>
+      <div id="image_connection" class="model-status" role="status"></div>
+      <label for="image_prompt">그릴 그림 설명</label>
+      <textarea id="image_prompt" maxlength="4000" placeholder="예: 따뜻한 햇살 아래 한옥 마당에서 쉬는 고양이, 수채화 스타일"></textarea>
+      <div class="form-grid">
+        <label>너비<select id="image_width"><option>512</option><option>768</option><option>1024</option></select></label>
+        <label>높이<select id="image_height"><option>512</option><option>768</option><option>1024</option></select></label>
+        <label>Seed (비우면 랜덤)<input id="image_seed" type="number" min="0" max="4294967295"></label>
+      </div>
+      <p>기본 512×512 · 4비트 · 4단계 · 동시 생성 1개. 첫 요청에는 모델 다운로드가 포함되어 오래 걸릴 수 있습니다.</p>
+      <button id="image_generate" type="button" class="primary" onclick="generateImage()">이미지 생성</button>
+      <button id="image_resume" type="button" onclick="resumeImageJob()">최근 생성 확인</button>
+      <div id="image_status" class="model-status" role="status">대기</div>
+      <div id="image_result" style="margin-top:16px"></div>
+    </div>
+  </section>
   <section id="gcp">
     <div class="panel">
       <h2 style="margin-top:0">Google AI Studio · Gemma 4</h2>
@@ -3409,6 +3440,7 @@ for (const btn of document.querySelectorAll('nav button')) {
     document.querySelectorAll('section').forEach(s => s.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById(btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'imagegen') loadImageSettings();
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
   };
 }
@@ -3803,6 +3835,93 @@ async function logout() {
 async function refresh() {
   state = await api('/api/status');
   renderTargets(); renderTargetHistory(); renderService(); renderLocal(); renderTestTargets(); renderGcpStatus();
+  renderImageTargets();
+}
+function renderImageTargets() {
+  const select = document.getElementById('image_target');
+  const previous = select.value;
+  const targets = (state.targets || []).filter(target => target.enabled);
+  select.innerHTML = '<option value="">등록 서버 선택</option>' + targets.map(target => `<option value="${esc(target.id)}">${esc(target.name)} · ${esc(target.host)}</option>`).join('');
+  if (targets.some(target => target.id === previous)) select.value = previous;
+}
+function applyImageTarget() {
+  const target = (state.targets || []).find(item => item.id === document.getElementById('image_target').value);
+  if (!target) return;
+  document.getElementById('image_host').value = target.host;
+  document.getElementById('image_port').value = '26010';
+  document.getElementById('image_connection').textContent = '주소를 적용했습니다. FLUX API 키를 입력하고 연결을 저장하세요.';
+}
+async function loadImageSettings() {
+  try {
+    const data = await api('/api/image-generation/settings');
+    document.getElementById('image_host').value = data.host;
+    document.getElementById('image_port').value = data.port;
+    document.getElementById('image_key').value = '';
+    document.getElementById('image_connection').textContent = data.api_key_configured ? '연결 설정과 키가 저장되어 있습니다.' : 'FLUX 서버 IP, 포트, API 키를 입력하고 저장하세요.';
+  } catch (err) { document.getElementById('image_connection').textContent = String(err); }
+}
+async function saveImageSettings() {
+  const status = document.getElementById('image_connection');
+  try {
+    const payload = {host:document.getElementById('image_host').value, port:Number(document.getElementById('image_port').value), api_key:document.getElementById('image_key').value};
+    await api('/api/image-generation/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    document.getElementById('image_key').value = '';
+    const health = await api('/api/image-generation/health');
+    status.textContent = `연결 성공 · ${health.model} · 모델은 생성 요청 시 적재됩니다.`;
+  } catch (err) { status.textContent = String(err); }
+}
+async function generateImage() {
+  const status = document.getElementById('image_status');
+  const button = document.getElementById('image_generate');
+  const saveButton = document.getElementById('image_save');
+  const resumeButton = document.getElementById('image_resume');
+  const prompt = document.getElementById('image_prompt').value.trim();
+  if (!prompt) { status.textContent = '그릴 그림 설명을 입력하세요.'; return; }
+  button.disabled = true;
+  saveButton.disabled = true;
+  resumeButton.disabled = true;
+  document.getElementById('image_result').textContent = '';
+  const started = performance.now();
+  try {
+    const payload = {prompt, width:Number(document.getElementById('image_width').value), height:Number(document.getElementById('image_height').value)};
+    const seed = document.getElementById('image_seed').value;
+    if (seed !== '') payload.seed = Number(seed);
+    status.textContent = '생성 요청 중...';
+    const created = await api('/api/image-generation/jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const job = created.job;
+    localStorage.setItem('llmRoutingImageJob', job.id);
+    await waitForGeneratedImage(job, started);
+  } catch (err) { status.textContent = String(err); }
+  finally { button.disabled = false; saveButton.disabled = false; resumeButton.disabled = false; }
+}
+async function waitForGeneratedImage(job, started = performance.now()) {
+  while (!['completed','failed'].includes(job.status)) {
+    document.getElementById('image_status').textContent = `이미지 생성 중 · ${Math.floor((performance.now()-started)/1000)}초 · 최초 요청은 다운로드 시간이 포함됩니다.`;
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    job = (await api(`/api/image-generation/jobs/${encodeURIComponent(job.id)}`)).job;
+  }
+  if (job.status === 'failed') throw new Error(job.error || '이미지 생성 실패');
+  showGeneratedImage(job);
+}
+async function resumeImageJob() {
+  const id = localStorage.getItem('llmRoutingImageJob');
+  const status = document.getElementById('image_status');
+  if (!id) { status.textContent = '이 브라우저에서 생성한 최근 작업이 없습니다.'; return; }
+  const buttons = ['image_generate','image_save','image_resume'].map(key => document.getElementById(key));
+  buttons.forEach(button => { button.disabled = true; });
+  try {
+    status.textContent = '최근 생성 작업 확인 중...';
+    const data = await api(`/api/image-generation/jobs/${encodeURIComponent(id)}`);
+    await waitForGeneratedImage(data.job);
+  } catch (err) { status.textContent = String(err); }
+  finally { buttons.forEach(button => { button.disabled = false; }); }
+}
+function showGeneratedImage(job) {
+  // Construct our own authenticated router URL; never use a backend-supplied URL.
+  if (!/^[0-9a-f]{32}$/.test(job.id)) throw new Error('잘못된 이미지 작업 ID');
+  const url = `/api/image-generation/images/${job.id}.jpg`;
+  document.getElementById('image_result').innerHTML = `<img src="${url}" alt="생성한 이미지" style="max-width:100%;height:auto;display:block"><p><a href="${url}?download=1" download="flux-${job.id}.jpg">JPG 다운로드</a></p>`;
+  document.getElementById('image_status').textContent = `완료 · ${job.width}×${job.height} · Seed ${job.seed} · ${job.elapsed_seconds || 0}초`;
 }
 function renderGcpStatus() {
   const config = state.google_ai_studio || {};
@@ -4648,6 +4767,34 @@ class RoutingHandler(BaseHTTPRequestHandler):
         if self.path == "/api/gcp/status":
             self.write_json(gcp_status_payload())
             return
+        if request_path.startswith("/api/image-generation/"):
+            if not self.require_auth():
+                return
+            client = ImageGenerationClient()
+            try:
+                if request_path == "/api/image-generation/settings":
+                    self.write_json(client.public_settings())
+                elif request_path == "/api/image-generation/health":
+                    self.write_json(client.health())
+                elif match := re.fullmatch(r"/api/image-generation/jobs/([0-9a-f]{32})", request_path):
+                    self.write_json(client.job(match[1]))
+                elif match := re.fullmatch(r"/api/image-generation/images/([0-9a-f]{32})\.jpg", request_path):
+                    body = client.image(match[1])
+                    download = urllib.parse.parse_qs(parsed_path.query).get("download") == ["1"]
+                    disposition = "attachment" if download else "inline"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Disposition", f'{disposition}; filename="flux-{match[1]}.jpg"')
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.write_json({"ok": False, "error": "not found"}, HTTPStatus.NOT_FOUND)
+            except (ValueError, RuntimeError, OSError) as exc:
+                self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
+            return
         if self.path == "/api/prompt-test-history":
             if not self.require_auth():
                 return
@@ -4749,6 +4896,12 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(openai_chat_response(route_prompt(self, payload)))
                 return
             if not self.require_auth():
+                return
+            if self.path == "/api/image-generation/settings":
+                self.write_json({"ok": True, **ImageGenerationClient().save(payload)})
+                return
+            if self.path == "/api/image-generation/jobs":
+                self.write_json(ImageGenerationClient().submit(payload), HTTPStatus.ACCEPTED)
                 return
             if self.path == "/api/prompt-test-history":
                 action = str(payload.get("action") or "append").strip().lower()

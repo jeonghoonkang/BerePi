@@ -10,6 +10,70 @@ Mac 기본 설정은 `0.0.0.0`으로 모든 IPv4 인터페이스에서 접속을
 
 ## MacBook Pro 14형 (2024년 11월, Apple Silicon)
 
+### Qwen + FLUX.2 Klein 4B 함께 실행 (64GB 이상)
+
+대화·이미지 분석은 Ollama Qwen, 새 그림 생성은 별도 MFLUX 서버가 담당합니다.
+최초 한 번은 Python 3.11 이상과 네이티브 Ollama를 준비한 뒤 다음처럼 실행합니다.
+`--setup`은 `.venv-flux`에 의존성을 설치한 다음 두 서비스를 시작합니다.
+
+```bash
+cd apps/deeplearning/LLM/server/Qwen38-flashnext
+./run_mac_with_flux.sh 26000 26010 --setup  # 최초 설치 + 함께 실행
+# 이후에는
+./run_mac_with_flux.sh 26000 26010
+```
+
+기본 바인딩은 두 서버 모두 `0.0.0.0`입니다. Ctrl+C로 이 명령이 시작한 두 서버를
+종료하며, 같은 포트의 기존 서비스는 재사용하거나 강제 종료하지 않습니다.
+Qwen을 이미 실행 중이면 기존 터미널에서 종료한 후 통합 스크립트를 실행하거나,
+다른 터미널에서 아래 명령으로 FLUX만 추가합니다.
+
+```bash
+./run_flux_mac.sh 26010 --setup  # 최초 설치가 끝났다면 --setup 생략
+./run_mac_with_flux.sh 26000 26010 --dry-run  # 실행/설치 없이 구성 확인
+```
+
+FLUX는 **4비트 양자화·4단계·기본 512×512·동시 생성 1개**로 실행합니다.
+작업마다 MFLUX 자식 프로세스를 시작하고 끝나면 종료하여 모델 메모리를 반환합니다.
+반복 생성 시 적재 시간이 다시 필요하지만 Qwen과 공유 메모리를 사용하는 데 유리합니다.
+통합 실행의 Qwen 유휴 적재 시간은 기본 1분이며 `OLLAMA_KEEP_ALIVE`로 조정합니다.
+실제 여유 메모리는 다른 앱과 생성 해상도에 따라 달라집니다. 처음에는 512×512로
+확인하세요. 현재 개발 환경은 8GB이므로 64GB 장비의 실제 모델 추론은 미검증입니다.
+
+첫 이미지 생성에서 Hugging Face 모델 파일을 내려받습니다. 설치·다운로드는 인터넷과
+충분한 디스크 공간이 필요합니다. 모델은 Hugging Face 캐시를 재사용합니다.
+기본 FLUX API 키는 최초 시작 시 권한 `600`인 `flux_api_key.conf`에 자동 생성됩니다.
+
+```bash
+cat flux_api_key.conf  # 이 값을 라우터의 이미지 생성 설정 API Key에 입력
+```
+
+`llm_routing`을 재시작하고 브라우저를 새로고침한 뒤 **이미지 생성** 탭에서:
+
+1. 등록한 Mac Qwen 서버를 선택하고 **주소 적용**을 누르거나 Mac 실제 IP를 입력합니다.
+2. FLUX PORT `26010`, 위 API 키를 입력하고 **연결 저장 및 확인**을 누릅니다.
+3. 그림 설명을 입력하고 **이미지 생성**을 누릅니다.
+4. 완료된 그림을 미리 보고 **JPG 다운로드**를 누릅니다.
+
+라우터가 같은 Mac에서 실행 중이면 IP는 `127.0.0.1`이어도 됩니다.
+FLUX 포트를 바꿨다면 라우터 설정도 같은 포트로 변경하세요.
+Qwen의 `26000`과 FLUX의 `26010`은 서로 다른 API이며, FLUX를 대화 모델 목록에
+등록하지 않습니다. 프롬프트 테스트는 기존처럼 Qwen 대화/이미지 분석에 사용합니다.
+
+브라우저를 새로고침했거나 연결이 끊겼다면 같은 FLUX 연결 설정에서 **최근 생성 확인**을
+누르면 마지막 작업을 다시 조회할 수 있습니다. 서비스 재시작 시 작업 상태는 초기화되며,
+완료된 JPG·생성 프롬프트·진단 로그는 `flux_outputs/`에 남습니다. 자동 삭제하지 않으므로
+필요 없는 결과는 직접 정리하세요. 라우터는 로그인한 사용자에게만 생성·미리보기·다운로드를
+허용하고, FLUX는 API 키를 검사합니다. 두 서비스는 신뢰할 수 있는 LAN에서 사용하세요.
+
+환경 변수: `FLUX_PYTHON`(최초 설치용 Python), `FLUX_VENV`(가상환경),
+`FLUX_KEY_FILE`(키 파일), `FLUX_OUTPUT_DIR`(생성 결과), `BIND_HOST`(접속 범위).
+설치 의존성은 `requirements-flux.txt`에 지정하며, 실행 기반은
+[MFLUX FLUX.2 안내](https://github.com/mflux-community/mflux/blob/main/src/mflux/models/flux2/README.md)와
+[공식 Klein 4B 모델](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B)을 참고합니다.
+
+### Qwen만 실행
+
 Mac용 실행 파일은 `run_mac.sh`입니다. macOS 14 이상에서 네이티브 Ollama를
 실행하여 Apple GPU를 사용합니다. Docker Desktop의 macOS GPU 패스스루는
 지원되지 않으므로 Docker 대신 네이티브 실행을 사용합니다.
