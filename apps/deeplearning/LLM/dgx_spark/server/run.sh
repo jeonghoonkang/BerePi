@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #Author : Jeonghooon Kang (https://github.com/jeonghoonkang)
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/../../server/service_address.sh"
 echo "[INFO] $(basename "$0") version ${SCRIPT_VERSION}"
 
 # 1. 스크립트의 현재 위치를 기준으로 hf_key.txt 경로 지정
@@ -50,6 +51,9 @@ if [[ ! "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   exit 2
 fi
 
+# Print access addresses after vLLM reports startup completion, while retaining
+# foreground operation and Docker exit status through pipefail.
+SERVICE_ADDRESS="$(print_service_address "$PORT" 0.0.0.0 "$(detect_local_ips)")"
 sudo docker run --rm -it \
   --privileged \
   --gpus all \
@@ -68,7 +72,14 @@ sudo docker run --rm -it \
     --gpu-memory-utilization 0.85 \
     --max-model-len 8192 \
     --max-num-seqs 16 \
-    --dtype bfloat16
+    --dtype bfloat16 2>&1 | SERVICE_ADDRESS="$SERVICE_ADDRESS" awk '
+      { print; fflush() }
+      /Application startup complete/ && !reported {
+        print ENVIRON["SERVICE_ADDRESS"]
+        fflush()
+        reported = 1
+      }
+    '
   
 # vllm/vllm-openai:gemma4-cu130 \
 # vllm/vllm-openai:latest \

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Native Ollama server for Apple Silicon MacBook Pro (including late 2024).
 set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/../service_address.sh"
 
 usage() {
   cat <<EOF
@@ -147,4 +149,5 @@ if ! "$OLLAMA_BIN" show "$MODEL" >/dev/null 2>&1; then
 fi
 echo "[INFO] Ready. The first request loads the model into memory. Stop with Ctrl+C."
 echo "[INFO] GPU check: OLLAMA_HOST=127.0.0.1:${PORT} \"$OLLAMA_BIN\" ps"
+print_service_address "$PORT" "$BIND_HOST" "$(detect_local_ips)"
 wait "$server_pid"

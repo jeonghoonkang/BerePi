@@ -1,5 +1,13 @@
 # Qwen / DGX Spark · MacBook Pro / Ollama
 
+서비스 시작 안내 마지막에 로컬 시스템의 IPv4 주소, `PORT`, 접근 URL,
+OpenAI API URL을 출력합니다. 주소는 컨테이너가 아닌 호스트에서 확인하며,
+여러 네트워크 인터페이스가 있으면 여러 주소가 표시될 수 있습니다.
+Mac 기본 설정은 로컬 접속 전용이므로 LAN 주소 대신 로컬 URL과 LAN 활성화
+방법을 안내합니다. IP 자동 감지에 실패해도 서비스 실행은 계속합니다.
+공통 출력 함수는 상위 디렉토리의 `service_address.sh`를 사용하므로
+실행 스크립트와 함께 유지하세요.
+
 ## MacBook Pro 14형 (2024년 11월, Apple Silicon)
 
 Mac용 실행 파일은 `run_mac.sh`입니다. macOS 14 이상에서 네이티브 Ollama를

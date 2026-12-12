@@ -2,7 +2,9 @@
 # DGX Spark: Ollama Qwen3.8-Flash-Next server.
 set -euo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/../service_address.sh"
 
 usage() {
   cat <<EOF
@@ -69,6 +71,7 @@ echo "[INFO] Default Q4_K_M download is about 120GB; leave room for runtime memo
 
 # Match dgx_spark/server/run.sh: foreground GPU container, host networking,
 # configurable port/image. Model files persist after the container is removed.
+LOCAL_IPS="$(detect_local_ips)"
 exec "${DOCKER[@]}" run --rm -i \
   --name "qwen38-flashnext-${PORT}" \
   --gpus all \
@@ -79,6 +82,8 @@ exec "${DOCKER[@]}" run --rm -i \
   -e OLLAMA_MAX_LOADED_MODELS=1 \
   -e MODEL="${MODEL}" \
   -e API_PORT="${PORT}" \
+  -e LOCAL_IPS="${LOCAL_IPS}" \
+  -v "${SCRIPT_DIR}/../service_address.sh:/opt/berepi/service_address.sh:ro" \
   -v "${MODEL_VOLUME:-ollama-qwen38}:/root/.ollama" \
   --entrypoint /bin/bash \
   "${IMAGE:-ollama/ollama:latest}" -c '
@@ -114,5 +119,7 @@ fi
 ollama pull "$MODEL"
 echo "[INFO] Model downloaded. Ready for requests on port ${API_PORT}."
 echo "[INFO] The first request loads the model; inspect GPU allocation with ollama ps."
+source /opt/berepi/service_address.sh
+print_service_address "$API_PORT" 0.0.0.0 "$LOCAL_IPS"
 wait "$server_pid"
 '
