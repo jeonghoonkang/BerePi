@@ -21,7 +21,7 @@ Examples:
 Environment:
   MODEL                  Override the automatic model choice
   OLLAMA_BIN             Path to a native ollama executable
-  BIND_HOST              Listen address (default: 127.0.0.1)
+  BIND_HOST              Listen address (default: 0.0.0.0; LAN access enabled)
   OLLAMA_CONTEXT_LENGTH  Context tokens (default: 4096; <16 GiB: 2048)
   OLLAMA_KEEP_ALIVE      Idle model retention (default: 5m)
 EOF
@@ -88,7 +88,7 @@ esac
 export OLLAMA_NUM_PARALLEL=1
 export OLLAMA_MAX_LOADED_MODELS=1
 export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-5m}"
-BIND_HOST="${BIND_HOST:-127.0.0.1}"
+BIND_HOST="${BIND_HOST:-0.0.0.0}"
 if [[ "$BIND_HOST" != 127.0.0.1 && "$BIND_HOST" != 0.0.0.0 ]]; then
   echo "[ERROR] BIND_HOST must be 127.0.0.1 or 0.0.0.0." >&2
   exit 2

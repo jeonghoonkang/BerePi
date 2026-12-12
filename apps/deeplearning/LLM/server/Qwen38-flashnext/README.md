@@ -3,8 +3,8 @@
 서비스 시작 안내 마지막에 로컬 시스템의 IPv4 주소, `PORT`, 접근 URL,
 OpenAI API URL을 출력합니다. 주소는 컨테이너가 아닌 호스트에서 확인하며,
 여러 네트워크 인터페이스가 있으면 여러 주소가 표시될 수 있습니다.
-Mac 기본 설정은 로컬 접속 전용이므로 LAN 주소 대신 로컬 URL과 LAN 활성화
-방법을 안내합니다. IP 자동 감지에 실패해도 서비스 실행은 계속합니다.
+Mac 기본 설정은 `0.0.0.0`으로 모든 IPv4 인터페이스에서 접속을 받으며,
+로컬 IP와 LAN 접근 URL을 출력합니다. IP 자동 감지에 실패해도 서비스 실행은 계속합니다.
 공통 출력 함수는 상위 디렉토리의 `service_address.sh`를 사용하므로
 실행 스크립트와 함께 유지하세요.
 
@@ -19,7 +19,7 @@ Mac용 실행 파일은 `run_mac.sh`입니다. macOS 14 이상에서 네이티�
 ```bash
 cd apps/deeplearning/LLM/server/Qwen38-flashnext
 ./run_mac.sh --dry-run  # 실제 Mac의 RAM, 선택 모델, 포트 확인 (다운로드/서버 실행 없음)
-./run_mac.sh           # 기본 포트 26000, 로컬 접속
+./run_mac.sh           # 기본 0.0.0.0:26000, 로컬 및 LAN 접속
 ./run_mac.sh 26001     # 포트 변경
 ```
 
@@ -41,9 +41,13 @@ MacBook에서 사용할 모델을 직접 고르려면 다음처럼 실행합니�
 ```bash
 MODEL=qwen3:8b ./run_mac.sh
 MODEL=qwen3.8:27b-q4_K_M OLLAMA_CONTEXT_LENGTH=2048 ./run_mac.sh 26001
-# LAN 공개가 필요할 때 (인증 프록시/방화벽은 별도 구성)
-BIND_HOST=0.0.0.0 ./run_mac.sh
+# 이 Mac에서만 접속하도록 제한할 때
+BIND_HOST=127.0.0.1 ./run_mac.sh
 ```
+
+기본 실행은 다른 컴퓨터의 `llm_routing`에서 접속할 수 있도록 LAN 접속을
+허용합니다. 접속 주소에는 `0.0.0.0` 대신 시작 로그의 실제 Mac IP를 사용하세요.
+Ollama 자체 인증은 없으므로 접근 범위는 방화벽이나 인증 프록시로 관리합니다.
 
 동시 요청과 최대 적재 모델 수는 1개로 제한합니다. 기존 모델은 재사용하며,
 없는 모델만 다운로드합니다. 모델 파일은 기본적으로 `~/.ollama/models`에 남습니다.
@@ -74,6 +78,63 @@ curl http://127.0.0.1:26000/api/chat -d '{
 [Qwen3.8 태그](https://ollama.com/library/qwen3.8/tags),
 [Qwen3 8B](https://ollama.com/library/qwen3:8b),
 [Qwen3 4B](https://ollama.com/library/qwen3:4b).
+
+## llm_routing 연결 및 가용성 오류 확인
+
+MacBook 64GB에서 기본 실행한 Qwen 서버는 라우터 웹 화면의 **LLM 리스트**에
+다음 값으로 등록합니다. 라우터 기본 주소는 `http://<라우터-IP>:4004`입니다.
+
+| 항목 | 설정값 |
+| --- | --- |
+| IP 주소 | 시작 로그에 출력된 MacBook 실제 IP (같은 컴퓨터의 라우터라면 `127.0.0.1`) |
+| PORT | `26000` (실행 시 지정한 포트) |
+| API 종류 | `ollama` |
+| 모델 | `qwen3.8:27b-q4_K_M` (시작 로그 또는 모델 조회 결과의 실제 이름) |
+| 접근 ID / PASS | 빈칸 (별도 인증 프록시를 사용하는 경우 해당 인증값) |
+
+IP 주소 입력란에는 `http://`, 포트, `/v1`을 붙이지 않습니다.
+**모델 조회 → 모델 선택 → 사용 체크 → 저장** 후 프롬프트 테스트를 실행하세요.
+DGX Spark Qwen도 같은 방식으로 등록하며 모델명은
+`qwen3.8-flash-next:125b-a6b-q4_K_M`을 사용합니다.
+
+다음 오류는 추론 실패가 아니라 라우터의 사전 가용성 확인 단계에서 발생합니다.
+
+```text
+Requested target Macbook ... is not available (available_targets=unknown).
+No eligible fallback model exists.
+```
+
+- `available_targets=unknown`: 라우터가 대상의 가용 모델 수를 확인하지 못했습니다.
+  Ollama 대상은 `/api/tags` 응답을 확인하며, 접속 실패나 인식할 수 없는 응답 등이 원인입니다.
+- `prompt_forward_count=0`: MacBook Qwen에 프롬프트를 전달하지 않았습니다.
+- `No eligible fallback model exists`: 대신 사용할 다른 대상도 없습니다.
+
+확인은 다음 순서로 진행합니다.
+
+1. MacBook의 기존 스크립트 서버를 `Ctrl+C`로 종료하고 `./run_mac.sh 26000`으로
+   다시 시작합니다. 변경된 기본값은 `0.0.0.0`입니다. 이전 스크립트를 사용하는
+   경우에는 `BIND_HOST=0.0.0.0 ./run_mac.sh 26000`으로 실행합니다.
+   별도로 설정한 `BIND_HOST=127.0.0.1` 환경 변수가 있으면 해제하거나 덮어쓰세요.
+2. **라우터가 실행 중인 컴퓨터에서** 다음 명령으로 접속을 확인합니다.
+   `<MAC_IP>`는 MacBook 시작 로그의 실제 IP로 바꿉니다.
+
+   ```bash
+   curl --connect-timeout 5 --max-time 10 http://<MAC_IP>:26000/api/tags
+   ```
+
+3. 아래 결과에 따라 확인한 뒤 라우터에서 모델을 다시 조회·저장하고 테스트합니다.
+
+| 결과 | 확인할 사항 |
+| --- | --- |
+| `models`가 포함된 JSON 반환 | 네트워크 연결 정상. 라우터의 IP·포트·API 종류·모델명 확인 |
+| `Connection refused` | 서버 미실행, 포트 오류, `127.0.0.1` 전용 바인딩 여부 |
+| 시간 초과 | IP 오류, Mac 방화벽, 서로 다른 네트워크 또는 접근 제한 여부 |
+| HTTP 401/403 | 인증 프록시·접근 권한 확인 |
+| `models: []` | 모델 다운로드 완료 여부 확인 (정상 파싱되면 가용 수는 `unknown` 대신 `0`) |
+
+`/api/tags`는 모델 목록 조회이므로 첫 추론의 메모리 적재 성공까지 보장하지는
+않습니다. 접속이 정상인데도 `unknown`이면 라우터 대상의 상태/최근 오류 메시지와
+위 `curl` 응답을 함께 확인하세요.
 
 ## DGX Spark
 
