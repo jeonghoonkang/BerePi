@@ -70,6 +70,7 @@ Mac의 `flux_api_key.conf` 내용을 입력하여 **연결 저장 및 확인**�
 
 연결 설정은 `image_generation_settings.json`에 권한 `600`으로 저장합니다.
 API 키는 브라우저로 다시 반환하지 않으며 저장 후 입력칸은 비웁니다.
+API 키는 최소 5자이며, Mac의 `flux_api_key.conf`와 동일한 값을 입력해야 합니다.
 설정 파일은 Git에서 제외합니다. `LLM_ROUTING_IMAGE_CONFIG`로 저장 위치를 바꿀 수 있습니다.
 이미지와 로그는 Mac의 `flux_outputs/`에 남고, 라우터는 인증된 세션을 통해 JPG를 중계합니다.
 최대 작업 시간은 FLUX 서버 기준 30분이며 동시 생성 중 추가 요청은 거절됩니다.

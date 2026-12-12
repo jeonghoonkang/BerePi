@@ -221,8 +221,8 @@ def main():
         with os.fdopen(fd, "w") as key_file:
             key_file.write(secrets.token_urlsafe(32) + "\n")
     key = args.key_file.read_text().strip()
-    if len(key) < 24:
-        parser.error("FLUX API key must contain at least 24 characters.")
+    if len(key) < 5:
+        parser.error("FLUX API key must contain at least 5 characters.")
     engine = FluxEngine(args.output_dir.resolve())
     server = ThreadingHTTPServer((args.host, args.port), FluxHandler)
     server.engine, server.api_key = engine, key

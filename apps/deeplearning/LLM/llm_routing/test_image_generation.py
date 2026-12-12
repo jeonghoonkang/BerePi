@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -80,6 +81,35 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.client.config_path.stat().st_mode & 0o777, 0o600)
         self.client.save({"host": "localhost", "port": 26010, "api_key": ""})
         self.assertEqual(self.client.settings()["api_key"], self.key)
+
+    def test_five_character_key_works_and_four_character_key_is_rejected(self):
+        self.client.save({"host": "127.0.0.1", "port": self.service.server_port, "api_key": "abcde"})
+        self.service.api_key = "abcde"
+        self.assertTrue(self.client.health()["ok"])
+        with self.assertRaisesRegex(ValueError, "at least 5"):
+            self.client.save({"host": "localhost", "port": 26010, "api_key": "abcd"})
+        self.assertEqual(self.client.settings()["api_key"], "abcde")
+
+    def test_flux_startup_accepts_five_character_key(self):
+        key_file = self.root / "short-key.conf"
+        key_file.write_text("abcd\n")
+        command = [sys.executable, str(FLUX_PATH), "--host", "127.0.0.1", "--port", "0",
+                   "--key-file", str(key_file), "--output-dir", str(self.root / "startup-images")]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("at least 5", result.stderr)
+        key_file.write_text("abcde\n")
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            import selectors
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                self.assertTrue(selector.select(timeout=5), "FLUX startup did not report readiness")
+                self.assertIn("FLUX API ready", process.stdout.readline())
+            self.assertIsNone(process.poll())
+        finally:
+            process.terminate()
+            process.communicate(timeout=5)
 
     def test_router_and_flux_require_authentication(self):
         for path in ("settings", "health", "images/" + "a" * 32 + ".jpg"):

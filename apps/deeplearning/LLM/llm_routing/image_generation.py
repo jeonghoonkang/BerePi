@@ -37,8 +37,8 @@ class ImageGenerationClient:
             raise ValueError("Image server port must be between 1 and 65535.")
         previous = self.settings()
         key = str(payload.get("api_key") or "").strip() or previous.get("api_key", "")
-        if not key or len(key) < 24 or "\n" in key or "\r" in key:
-            raise ValueError("Copy the FLUX API key from flux_api_key.conf (at least 24 characters).")
+        if not key or len(key) < 5 or "\n" in key or "\r" in key:
+            raise ValueError("Copy the FLUX API key from flux_api_key.conf (at least 5 characters).")
         config = {"host": host, "port": port, "api_key": key}
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(dir=self.config_path.parent, prefix=".image-settings-")
