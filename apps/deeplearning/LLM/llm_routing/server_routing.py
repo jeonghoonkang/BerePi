@@ -31,6 +31,8 @@ from typing import Any
 from cloud_bedrock import BedrockClient
 from cloud_gcp import GoogleAIStudioClient
 from image_generation import ImageGenerationClient
+from connection_status import probe_target
+from concurrent.futures import ThreadPoolExecutor
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -2870,7 +2872,55 @@ def local_system_stats() -> dict[str, Any]:
     }
 
 
-def status_payload() -> dict[str, Any]:
+def connection_status_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    kind = str(payload.get("kind") or "")
+    if kind not in {"prompt", "ocr", "image", "gcp"}:
+        raise ValueError("Unknown connection monitor kind.")
+    try:
+        if kind == "gcp" or payload.get("target_id") == GCP_TARGET_ID:
+            return GoogleAIStudioClient().probe_connection(timeout=3)
+        if kind == "image":
+            health = ImageGenerationClient().health(timeout=3)
+            model_ok = bool(health.get("ok") and health.get("model_cache_prepared"))
+            gpu = health.get("gpu") or {}
+            gpu_ok = gpu.get("available") if isinstance(gpu.get("available"), bool) else None
+            return {"ok": model_ok and gpu_ok is True, "model_ok": model_ok, "gpu_ok": gpu_ok,
+                    "model": health.get("model", "flux2-klein-4b"),
+                    "message": "FLUX 모델 캐시 준비/연결 정상" if model_ok else "FLUX 모델 준비 상태 미확인 · 서버 시작 로그 확인",
+                    "gpu_message": gpu.get("message") or "GPU 정보 없음 · FLUX 업데이트/재시작 필요"}
+        targets = [target for target in load_targets() if target.enabled]
+        requested_id = str(payload.get("target_id") or "")
+        if requested_id:
+            targets = [target for target in targets if target.id == requested_id]
+        if not targets:
+            raise ValueError("선택한 활성 서버가 없습니다.")
+        def check(target):
+            model = str(payload.get("model") or "") if requested_id else target.model
+            return probe_target(target, model, request_json, target_auth_headers(target))
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            items = list(pool.map(check, targets))
+        with STATE_LOCK:
+            for item in items:
+                metric = metric_for(item["target_id"])
+                metric.last_health_at = metric.last_health_probe_at = time.time()
+                metric.available_targets = item["available_targets"]
+                metric.status = "ok" if item["model_ok"] else "error"
+                metric.last_error = "" if item["model_ok"] else item["message"]
+                store_metric(item["target_id"], metric)
+        if len(items) == 1:
+            return items[0]
+        model_ok = all(item["model_ok"] for item in items)
+        gpu_ok = False if any(item["gpu_ok"] is False for item in items) else True if all(item["gpu_ok"] is True for item in items) else None
+        return {"ok": all(item["ok"] for item in items), "model_ok": model_ok, "gpu_ok": gpu_ok,
+                "message": f"자동 후보 모델 연결 {sum(item['model_ok'] for item in items)}/{len(items)}",
+                "gpu_message": "자동 후보 GPU 상태 · 상세 상태를 확인하세요.", "items": items}
+    except Exception as exc:
+        return {"ok": False, "model_ok": False, "gpu_ok": None, "message": str(exc)[:300],
+                "gpu_managed": kind == "gcp" or payload.get("target_id") == GCP_TARGET_ID,
+                "gpu_message": "모델 서버 연결 후 GPU 상태를 확인합니다."}
+
+
+def status_payload(probe_health: bool = True) -> dict[str, Any]:
     targets = load_targets()
     ensure_target_queues(targets)
     health_by_id: dict[str, dict[str, Any]] = {}
@@ -2881,7 +2931,7 @@ def status_payload() -> dict[str, Any]:
         local_pending = q.qsize() if q else 0
         selected_gpu_health_label = ""
         should_probe_health = (
-            target.enabled
+            probe_health and target.enabled
             and now - metric.last_health_at >= HEALTH_CHECK_INTERVAL_SECONDS
         )
         if should_probe_health:
@@ -3097,6 +3147,13 @@ INDEX_HTML = """<!doctype html>
     .check-row { display:flex; gap:8px; align-items:center; min-height:36px; color:var(--muted); font-weight:700; }
     .model-row { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,2fr) auto; gap:10px; margin-top:10px; align-items:end; }
     .model-status { color:var(--muted); font-size:13px; align-self:center; min-height:20px; }
+    .connection-status { margin:10px 0; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:#fff; font-size:13px; }
+    .connection-lamps { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .connection-lamp { border-radius:999px; min-height:32px; font-weight:700; }
+    .connection-lamp.green { color:#166534; background:#dcfce7; border:1px solid #86efac; }
+    .connection-lamp.red { color:#991b1b; background:#fee2e2; border:1px solid #fca5a5; }
+    .connection-lamp.unknown { color:#475569; background:#f1f5f9; border:1px solid #cbd5e1; }
+    .connection-detail { margin-top:6px; color:var(--muted); overflow-wrap:anywhere; }
     .history-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px; margin-top:10px; align-items:end; }
     .notice { margin-top:12px; border:1px solid #f2c94c; border-radius:8px; background:#fff8db; color:#7a4f00; padding:10px 12px; font-weight:700; }
     .notice:empty { display:none; }
@@ -3246,6 +3303,7 @@ INDEX_HTML = """<!doctype html>
   <section id="test">
     <div class="panel">
       <select id="test_target"></select>
+      <div id="connection_test" class="connection-status" role="status" aria-live="polite">모델·GPU 연결 확인 중...</div>
       <div class="model-row">
         <label for="test_model">사용할 모델
           <select id="test_model" disabled><option value="">서버를 먼저 선택하세요</option></select>
@@ -3325,6 +3383,7 @@ INDEX_HTML = """<!doctype html>
         <div>
           <label for="ocr_target">OCR 실행 대상</label>
           <select id="ocr_target"></select>
+          <div id="connection_ocr" class="connection-status" role="status" aria-live="polite">모델·GPU 연결 확인 중...</div>
           <div class="ocr-source-tabs" role="tablist" aria-label="OCR 이미지 입력 방식">
             <button class="ocr-source-tab active" data-ocr-source="ocr_clipboard_panel" type="button" role="tab" aria-selected="true">클립보드 스크린샷</button>
             <button class="ocr-source-tab" data-ocr-source="ocr_upload_panel" type="button" role="tab" aria-selected="false">이미지 파일 업로드</button>
@@ -3368,6 +3427,7 @@ INDEX_HTML = """<!doctype html>
   <section id="imagegen">
     <div class="panel">
       <h2>FLUX.2 Klein 4B · 이미지 생성</h2>
+      <div id="connection_imagegen" class="connection-status" role="status" aria-live="polite">모델·GPU 연결 확인 중...</div>
       <p>Mac의 FLUX 서버에서 그림을 생성하고 JPG로 내려받습니다. Qwen 대화 요청과 별도로 실행됩니다.</p>
       <label for="image_target">Qwen 서버 주소 가져오기</label>
       <select id="image_target"><option value="">등록 서버 선택</option></select>
@@ -3382,21 +3442,28 @@ INDEX_HTML = """<!doctype html>
       <div id="image_connection" class="model-status" role="status"></div>
       <label for="image_prompt">그릴 그림 설명</label>
       <textarea id="image_prompt" maxlength="4000" placeholder="예: 따뜻한 햇살 아래 한옥 마당에서 쉬는 고양이, 수채화 스타일"></textarea>
+      <label class="check-row"><input id="image_continue" type="checkbox" checked onchange="saveImageTurns(); renderImageTurns()"> 이전 생성 그림·프롬프트 이어서 사용</label>
+      <div id="image_reference" class="model-status"></div>
       <div class="form-grid">
         <label>너비<select id="image_width"><option>512</option><option>768</option><option>1024</option></select></label>
         <label>높이<select id="image_height"><option>512</option><option>768</option><option>1024</option></select></label>
         <label>Seed (비우면 랜덤)<input id="image_seed" type="number" min="0" max="4294967295"></label>
       </div>
-      <p>기본 512×512 · 4비트 · 4단계 · 동시 생성 1개. 첫 요청에는 모델 다운로드가 포함되어 오래 걸릴 수 있습니다.</p>
+      <p>기본 512×512 · 4비트 · 4단계 · 동시 생성 1개. 모델 다운로드 진행률은 Mac의 FLUX 실행 터미널에 표시됩니다. FLUX API ready 확인 후 연결하세요.</p>
       <button id="image_generate" type="button" class="primary" onclick="generateImage()">이미지 생성</button>
       <button id="image_resume" type="button" onclick="resumeImageJob()">최근 생성 확인</button>
+      <button id="image_new" type="button" onclick="newImageConversation()">새 그림 대화 시작</button>
       <div id="image_status" class="model-status" role="status">대기</div>
       <div id="image_result" style="margin-top:16px"></div>
+      <h3>그림 대화 이력</h3>
+      <div id="image_turn_status" class="model-status">첫 그림을 생성한 뒤 수정할 내용을 입력하세요.</div>
+      <div id="image_turns" class="grid"></div>
     </div>
   </section>
   <section id="gcp">
     <div class="panel">
       <h2 style="margin-top:0">Google AI Studio · Gemma 4</h2>
+      <div id="connection_gcp" class="connection-status" role="status" aria-live="polite">모델·GPU 연결 확인 중...</div>
       <p>이 탭의 요청만 Google AI Studio로 전달되며 자동 LLM 라우팅 대상에는 포함되지 않습니다.</p>
       <div id="gcp_config_notice" class="notice"></div>
       <textarea id="gcp_test_prompt" placeholder="GCP Gemma 4로 전송할 프롬프트">Gemma 4 연결 테스트입니다. 정상 동작하면 OK라고 답변하세요.</textarea>
@@ -3424,11 +3491,16 @@ INDEX_HTML = """<!doctype html>
     </div>
   </section>
 </main>
+<script src="/connection_monitor.js"></script>
 <script>
 let state = {};
 let selectedTestTargetId = localStorage.getItem('llmRoutingTestTargetId') || '';
 let testModelLookupKey = null;
 let testModelLookupSequence = 0;
+let imageTurns = [];
+let imageParentId = '';
+let imageConversationServer = '';
+let imageConversationBusy = false;
 let ocrImageFile = null;
 let promptTestHistory = [];
 let promptTestHistoryCounts = {current_count:0, current_limit:1000, backup_count:0, backup_limit:9000, total_count:0, total_limit:10000};
@@ -3833,9 +3905,39 @@ async function logout() {
   window.location.href = '/';
 }
 async function refresh() {
-  state = await api('/api/status');
+  // UI rendering must not bypass the independent adaptive probe schedules.
+  state = await api('/api/status?probe=0');
   renderTargets(); renderTargetHistory(); renderService(); renderLocal(); renderTestTargets(); renderGcpStatus();
   renderImageTargets();
+  syncConnectionMonitors();
+}
+function renderConnectionIndicator(tab, result) {
+  const waiting = result.state === 'checking';
+  const modelClass = waiting ? 'unknown' : result.model_ok ? 'green' : 'red';
+  const gpuClass = waiting || result.gpu_ok == null ? 'unknown' : result.gpu_ok ? 'green' : 'red';
+  const modelText = waiting ? '확인 중' : result.model_ok ? '연결 정상' : '연결 실패';
+  const gpuText = waiting ? '확인 중' : result.gpu_managed ? '클라우드 관리' : result.gpu_ok == null ? '미확인' : result.gpu_ok ? '연결 정상' : '연결 실패';
+  const timing = waiting ? '선택한 연결을 확인합니다.' : `확인 간격 ${result.interval / 1000}초 · 연속 정상 ${result.streak}/5 · 마지막 ${new Date(result.checked_at).toLocaleTimeString()} · 다음 ${new Date(result.next_at).toLocaleTimeString()}`;
+  const details = [result.message, result.gpu_message, ...(result.items || []).map(item => `${item.message} / ${item.gpu_message}`)].filter(Boolean).join(' · ');
+  document.getElementById(`connection_${tab}`).innerHTML = `<div class="connection-lamps"><button type="button" class="connection-lamp ${modelClass}" onclick="connectionMonitors.${tab}.refresh()" title="클릭하면 즉시 재확인">● 모델 ${modelText}</button><button type="button" class="connection-lamp ${gpuClass}" onclick="connectionMonitors.${tab}.refresh()" title="클릭하면 즉시 재확인">● GPU ${gpuText}</button><span>${esc(timing)}</span></div><div class="connection-detail">${esc(details)}</div>`;
+}
+const connectionMonitors = Object.fromEntries(['test','ocr','imagegen','gcp'].map(tab => [tab, new AdaptiveConnectionMonitor({
+  probe:(spec, signal) => api('/api/connection-status', {method:'POST', signal, headers:{'Content-Type':'application/json'}, body:JSON.stringify(spec)}),
+  render:result => renderConnectionIndicator(tab, result)
+})]));
+function syncConnectionMonitors(force = false) {
+  const testId = document.getElementById('test_target').value;
+  const ocrId = document.getElementById('ocr_target').value;
+  const specs = {
+    test:{kind:'prompt', target_id:testId, model:testId ? document.getElementById('test_model').value : ''},
+    ocr:{kind:'ocr', target_id:ocrId}, imagegen:{kind:'image'}, gcp:{kind:'gcp'}
+  };
+  const targets = (state.targets || []).map(target => [target.id, target.host, target.port, target.model, target.api_type, target.selected_gpu, target.enabled]);
+  const gcp = state.google_ai_studio || {};
+  for (const [tab, spec] of Object.entries(specs)) {
+    const key = JSON.stringify([spec, tab === 'imagegen' ? imageConversationServer : tab === 'gcp' || spec.target_id === gcp.target_id ? [gcp.configured,gcp.model_id,gcp.base_url] : targets]);
+    connectionMonitors[tab].configure(key, spec, force);
+  }
 }
 function renderImageTargets() {
   const select = document.getElementById('image_target');
@@ -3857,6 +3959,7 @@ async function loadImageSettings() {
     document.getElementById('image_host').value = data.host;
     document.getElementById('image_port').value = data.port;
     document.getElementById('image_key').value = '';
+    activateImageConversation(data);
     document.getElementById('image_connection').textContent = data.api_key_configured ? '연결 설정과 키가 저장되어 있습니다.' : 'FLUX 서버 IP, 포트, API 키를 입력하고 저장하세요.';
   } catch (err) { document.getElementById('image_connection').textContent = String(err); }
 }
@@ -3864,39 +3967,40 @@ async function saveImageSettings() {
   const status = document.getElementById('image_connection');
   try {
     const payload = {host:document.getElementById('image_host').value, port:Number(document.getElementById('image_port').value), api_key:document.getElementById('image_key').value};
-    await api('/api/image-generation/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const saved = await api('/api/image-generation/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    activateImageConversation(saved);
+    connectionMonitors.imagegen.refresh();
     document.getElementById('image_key').value = '';
     const health = await api('/api/image-generation/health');
-    status.textContent = `연결 성공 · ${health.model} · 모델은 생성 요청 시 적재됩니다.`;
+    status.textContent = `연결 성공 · ${health.model} · ${health.supports_image_editing ? '이전 그림 이어서 수정 지원' : '이어서 수정하려면 FLUX 업데이트·재시작 필요'} · 모델은 생성 요청 시 적재됩니다.`;
   } catch (err) { status.textContent = String(err); }
 }
 async function generateImage() {
   const status = document.getElementById('image_status');
-  const button = document.getElementById('image_generate');
-  const saveButton = document.getElementById('image_save');
-  const resumeButton = document.getElementById('image_resume');
+  if (imageConversationBusy) return;
   const prompt = document.getElementById('image_prompt').value.trim();
   if (!prompt) { status.textContent = '그릴 그림 설명을 입력하세요.'; return; }
-  button.disabled = true;
-  saveButton.disabled = true;
-  resumeButton.disabled = true;
+  setImageBusy(true);
   document.getElementById('image_result').textContent = '';
   const started = performance.now();
   try {
     const payload = {prompt, width:Number(document.getElementById('image_width').value), height:Number(document.getElementById('image_height').value)};
     const seed = document.getElementById('image_seed').value;
     if (seed !== '') payload.seed = Number(seed);
-    status.textContent = '생성 요청 중...';
+    if (document.getElementById('image_continue').checked && imageParentId) payload.parent_job_id = imageParentId;
+    status.textContent = payload.parent_job_id ? '이전 그림과 프롬프트를 전달해 수정 요청 중...' : '새 그림 생성 요청 중...';
     const created = await api('/api/image-generation/jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
     const job = created.job;
     localStorage.setItem('llmRoutingImageJob', job.id);
+    localStorage.setItem('llmRoutingImageJobServer', imageConversationServer);
+    localStorage.setItem(imageTurnsKey() + ':lastJob', job.id);
     await waitForGeneratedImage(job, started);
   } catch (err) { status.textContent = String(err); }
-  finally { button.disabled = false; saveButton.disabled = false; resumeButton.disabled = false; }
+  finally { setImageBusy(false); }
 }
 async function waitForGeneratedImage(job, started = performance.now()) {
   while (!['completed','failed'].includes(job.status)) {
-    document.getElementById('image_status').textContent = `이미지 생성 중 · ${Math.floor((performance.now()-started)/1000)}초 · 최초 요청은 다운로드 시간이 포함됩니다.`;
+    document.getElementById('image_status').textContent = `이미지 생성 중 · ${Math.floor((performance.now()-started)/1000)}초 · 모델 적재/생성 진행은 FLUX 실행 터미널에서 확인할 수 있습니다.`;
     await new Promise(resolve => setTimeout(resolve, 2000));
     job = (await api(`/api/image-generation/jobs/${encodeURIComponent(job.id)}`)).job;
   }
@@ -3904,17 +4008,91 @@ async function waitForGeneratedImage(job, started = performance.now()) {
   showGeneratedImage(job);
 }
 async function resumeImageJob() {
-  const id = localStorage.getItem('llmRoutingImageJob');
+  if (imageConversationBusy) return;
+  const legacyServer = localStorage.getItem('llmRoutingImageJobServer');
+  const id = localStorage.getItem(imageTurnsKey() + ':lastJob') || (!imageConversationServer || legacyServer === imageConversationServer ? localStorage.getItem('llmRoutingImageJob') : '');
   const status = document.getElementById('image_status');
   if (!id) { status.textContent = '이 브라우저에서 생성한 최근 작업이 없습니다.'; return; }
-  const buttons = ['image_generate','image_save','image_resume'].map(key => document.getElementById(key));
-  buttons.forEach(button => { button.disabled = true; });
+  setImageBusy(true);
   try {
     status.textContent = '최근 생성 작업 확인 중...';
     const data = await api(`/api/image-generation/jobs/${encodeURIComponent(id)}`);
     await waitForGeneratedImage(data.job);
   } catch (err) { status.textContent = String(err); }
-  finally { buttons.forEach(button => { button.disabled = false; }); }
+  finally { setImageBusy(false); }
+}
+function imageTurnsKey() { return `llmRoutingImageTurns:${imageConversationServer || 'local'}`; }
+function activateImageConversation(config) {
+  const server = `${config.host}:${config.port}`;
+  if (server === imageConversationServer || imageConversationBusy) return;
+  imageConversationServer = server;
+  // Migrate the pre-conversation single recent job to the first active server.
+  if (!localStorage.getItem('llmRoutingImageJobServer') && localStorage.getItem('llmRoutingImageJob')) {
+    localStorage.setItem(imageTurnsKey() + ':lastJob', localStorage.getItem('llmRoutingImageJob'));
+    localStorage.setItem('llmRoutingImageJobServer', server);
+  }
+  imageTurns = [];
+  imageParentId = '';
+  document.getElementById('image_continue').checked = true;
+  try {
+    const saved = JSON.parse(localStorage.getItem(imageTurnsKey()) || '{}');
+    imageTurns = (Array.isArray(saved.turns) ? saved.turns : []).filter(turn => /^[0-9a-f]{32}$/.test(turn.id) && typeof turn.prompt === 'string').slice(-30);
+    imageParentId = imageTurns.some(turn => turn.id === saved.parent_id) ? saved.parent_id : (imageTurns.at(-1)?.id || '');
+    document.getElementById('image_continue').checked = saved.continue !== false;
+  } catch (_err) { /* Ignore malformed browser history. */ }
+  document.getElementById('image_result').textContent = '';
+  renderImageTurns();
+  syncConnectionMonitors();
+}
+function saveImageTurns() {
+  try {
+    localStorage.setItem(imageTurnsKey(), JSON.stringify({turns:imageTurns, parent_id:imageParentId, continue:document.getElementById('image_continue').checked}));
+  } catch (_err) {
+    document.getElementById('image_turn_status').textContent = '브라우저 이력 저장에 실패했습니다. 현재 페이지에서는 계속 사용할 수 있습니다.';
+  }
+}
+function setImageBusy(busy) {
+  imageConversationBusy = busy;
+  for (const id of ['image_generate','image_save','image_resume','image_new','image_continue','image_prompt','image_width','image_height','image_seed']) {
+    document.getElementById(id).disabled = busy;
+  }
+  document.querySelectorAll('#image_turns button').forEach(button => { button.disabled = busy; });
+}
+function renderImageTurns() {
+  const continuing = document.getElementById('image_continue').checked;
+  const reference = imageTurns.find(turn => turn.id === imageParentId);
+  document.getElementById('image_reference').innerHTML = continuing && reference
+    ? `<p>수정 기준 그림 · 다음 프롬프트와 함께 전달합니다.</p><img src="/api/image-generation/images/${reference.id}.jpg" alt="수정 기준 그림" style="max-width:180px;max-height:180px"><p style="white-space:pre-wrap">이전 프롬프트: ${esc(reference.prompt)}</p>`
+    : '기준 그림 없이 새 그림을 생성합니다.';
+  document.getElementById('image_turn_status').textContent = `${imageTurns.length}개 생성 결과 · 원하는 그림에서 이어서 수정하거나 프롬프트를 다시 불러올 수 있습니다. 브라우저에 최근 30개를 기억합니다.`;
+  document.getElementById('image_turns').innerHTML = imageTurns.map((turn, index) => {
+    const url = `/api/image-generation/images/${turn.id}.jpg`;
+    return `<article class="panel"><strong>${index + 1}번째 결과${turn.id === imageParentId ? ' · 현재 기준' : ''}</strong><p style="white-space:pre-wrap">${esc(turn.prompt)}</p><img src="${url}" alt="${index + 1}번째 생성 그림" loading="lazy" style="max-width:100%;max-height:240px"><p><a href="${url}?download=1" download="flux-${turn.id}.jpg">JPG 다운로드</a></p><button type="button" onclick="useImageTurn('${turn.id}')" ${imageConversationBusy ? 'disabled' : ''}>이 그림에서 이어하기</button><button type="button" onclick="reuseImagePrompt('${turn.id}')" ${imageConversationBusy ? 'disabled' : ''}>프롬프트 불러오기</button></article>`;
+  }).join('');
+}
+function useImageTurn(id) {
+  if (imageConversationBusy || !imageTurns.some(turn => turn.id === id)) return;
+  imageParentId = id;
+  document.getElementById('image_continue').checked = true;
+  document.getElementById('image_prompt').value = '';
+  saveImageTurns(); renderImageTurns();
+  document.getElementById('image_prompt').focus();
+}
+function reuseImagePrompt(id) {
+  if (imageConversationBusy) return;
+  const turn = imageTurns.find(item => item.id === id);
+  if (turn) { document.getElementById('image_prompt').value = turn.prompt; document.getElementById('image_prompt').focus(); }
+}
+function newImageConversation() {
+  if (imageConversationBusy) return;
+  imageTurns = []; imageParentId = '';
+  document.getElementById('image_continue').checked = true;
+  document.getElementById('image_prompt').value = '';
+  document.getElementById('image_result').textContent = '';
+  document.getElementById('image_status').textContent = '새 그림 대화를 시작합니다. 첫 그림 설명을 입력하세요.';
+  localStorage.removeItem(imageTurnsKey() + ':lastJob');
+  localStorage.removeItem('llmRoutingImageJob');
+  saveImageTurns(); renderImageTurns();
 }
 function showGeneratedImage(job) {
   // Construct our own authenticated router URL; never use a backend-supplied URL.
@@ -3922,6 +4100,11 @@ function showGeneratedImage(job) {
   const url = `/api/image-generation/images/${job.id}.jpg`;
   document.getElementById('image_result').innerHTML = `<img src="${url}" alt="생성한 이미지" style="max-width:100%;height:auto;display:block"><p><a href="${url}?download=1" download="flux-${job.id}.jpg">JPG 다운로드</a></p>`;
   document.getElementById('image_status').textContent = `완료 · ${job.width}×${job.height} · Seed ${job.seed} · ${job.elapsed_seconds || 0}초`;
+  const turn = {id:job.id, prompt:String(job.prompt || ''), width:job.width, height:job.height, seed:job.seed, parent_job_id:job.parent_job_id || ''};
+  imageTurns = [...imageTurns.filter(item => item.id !== job.id), turn].slice(-30);
+  imageParentId = job.id;
+  document.getElementById('image_prompt').value = '';
+  saveImageTurns(); renderImageTurns();
 }
 function renderGcpStatus() {
   const config = state.google_ai_studio || {};
@@ -4102,6 +4285,7 @@ function renderTestTargets() {
   const select = document.getElementById('test_target');
   const ocrSelect = document.getElementById('ocr_target');
   const previousValue = select.value || selectedTestTargetId;
+  const previousOcrValue = ocrSelect.value;
   const enabledTargets = (state.targets || []).filter(t=>t.enabled);
   const gcp = state.google_ai_studio || {};
   const selectableTargets = [...enabledTargets];
@@ -4117,9 +4301,7 @@ function renderTestTargets() {
     selectedTestTargetId = '';
     localStorage.removeItem('llmRoutingTestTargetId');
   }
-  if (previousValue && enabledTargets.some(t => t.id === previousValue)) {
-    ocrSelect.value = previousValue;
-  }
+  ocrSelect.value = enabledTargets.some(t => t.id === previousOcrValue) ? previousOcrValue : '';
   renderAutoTargetRows(enabledTargets);
   loadPromptTestModels();
 }
@@ -4160,6 +4342,7 @@ async function loadPromptTestModels(force = false) {
     select.disabled = false;
     localStorage.setItem(storageKey, select.value);
     status.textContent = `${models.length}개 모델 · 선택한 모델로 이번 요청을 전송합니다. 이미지 첨부 시 비전 지원 모델을 선택하세요.`;
+    syncConnectionMonitors();
   } catch (err) {
     if (sequence !== testModelLookupSequence) return;
     select.innerHTML = '<option value="">모델 조회 실패</option>';
@@ -4268,6 +4451,7 @@ async function saveTarget() {
   payload.enabled = document.getElementById('enabled').checked;
   await api('/api/targets', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
   clearForm(); await refresh();
+  syncConnectionMonitors(true);
 }
 async function setTargetEnabled(id, enabled) {
   await api('/api/target-enabled', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, enabled})});
@@ -4569,11 +4753,16 @@ document.getElementById('test_target').addEventListener('change', (event) => {
     localStorage.removeItem('llmRoutingTestTargetId');
   }
   loadPromptTestModels();
+  syncConnectionMonitors();
 });
 document.getElementById('test_model').addEventListener('change', (event) => {
   const targetId = document.getElementById('test_target').value;
   if (targetId) localStorage.setItem(`llmRoutingTestModel:${targetId}`, event.target.value);
+  syncConnectionMonitors();
 });
+document.getElementById('ocr_target').addEventListener('change', () => syncConnectionMonitors());
+window.addEventListener('pagehide', () => Object.values(connectionMonitors).forEach(monitor => monitor.stop()));
+window.addEventListener('pageshow', event => { if (event.persisted) syncConnectionMonitors(true); });
 document.getElementById('test_remember_history').checked =
   loadPromptHistoryEnabled();
 loadPromptTestHistory();
@@ -4754,15 +4943,28 @@ class RoutingHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_path = urllib.parse.urlparse(self.path)
         request_path = parsed_path.path.rstrip("/") or "/"
+        if request_path == "/connection_monitor.js":
+            body = (APP_DIR / "connection_monitor.js").read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/" or self.path.startswith("/?"):
             self.write_html(INDEX_HTML if self.is_authenticated() else LOGIN_HTML)
             return
         if self.path == "/health":
             self.write_json({"ok": True, "uptime": seconds_to_uptime(time.time() - STARTED_AT)})
             return
-        if self.path == "/api/status":
+        if request_path == "/api/status":
             authenticated = self.is_authenticated() or prompt_api_authenticated(self, {})
-            self.write_json(status_payload() if authenticated else api_status_payload())
+            if authenticated:
+                skip_probe = urllib.parse.parse_qs(parsed_path.query).get("probe") == ["0"]
+                self.write_json(status_payload(probe_health=False) if skip_probe else status_payload())
+            else:
+                self.write_json(api_status_payload())
             return
         if self.path == "/api/gcp/status":
             self.write_json(gcp_status_payload())
@@ -4896,6 +5098,9 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(openai_chat_response(route_prompt(self, payload)))
                 return
             if not self.require_auth():
+                return
+            if self.path == "/api/connection-status":
+                self.write_json(connection_status_payload(payload))
                 return
             if self.path == "/api/image-generation/settings":
                 self.write_json({"ok": True, **ImageGenerationClient().save(payload)})

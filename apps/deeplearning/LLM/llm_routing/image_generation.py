@@ -51,7 +51,7 @@ class ImageGenerationClient:
                 os.unlink(temporary)
         return self.public_settings()
 
-    def request(self, path, payload=None, binary=False):
+    def request(self, path, payload=None, binary=False, timeout=15):
         config = self.settings()
         if not config.get("api_key"):
             raise ValueError("Save the FLUX server address and API key first.")
@@ -61,7 +61,7 @@ class ImageGenerationClient:
             headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 body = response.read(MAX_IMAGE_BYTES + 1 if binary else 65537)
                 if len(body) > (MAX_IMAGE_BYTES if binary else 65536):
                     raise RuntimeError("Image server response exceeded the size limit.")
@@ -78,12 +78,16 @@ class ImageGenerationClient:
                 pass
             raise RuntimeError(f"FLUX server HTTP {exc.code}: {detail}") from None
 
-    def health(self):
-        return self.request("/health")
+    def health(self, timeout=15):
+        return self.request("/health", timeout=timeout)
 
     def submit(self, payload):
         # Image generation is separate from text routing and its model fallback.
-        data = {key: payload[key] for key in ("prompt", "width", "height", "seed") if key in payload}
+        data = {key: payload[key] for key in ("prompt", "width", "height", "seed", "parent_job_id") if key in payload}
+        if data.get("parent_job_id"):
+            self.validate_id(data["parent_job_id"])
+            if not self.health().get("supports_image_editing"):
+                raise ValueError("This FLUX server does not support multi-turn editing. Update and restart FLUX first.")
         return self.request("/api/jobs", data)
 
     def job(self, job_id):

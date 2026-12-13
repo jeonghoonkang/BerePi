@@ -2,6 +2,7 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${APP_DIR}/../../../server/model_progress.sh"
 
 usage() {
   cat <<EOF
@@ -604,7 +605,7 @@ pull_ollama_model() {
   local output_file
   output_file="$(mktemp)"
 
-  if "${OLLAMA_BIN}" pull "${OLLAMA_MODEL}" 2>&1 | tee "${output_file}"; then
+  if pretty_pull_model "${OLLAMA_BIN}" "${OLLAMA_MODEL}" 2>&1 | tee "${output_file}"; then
     rm -f "${output_file}"
     return 0
   fi
@@ -618,7 +619,7 @@ pull_ollama_model() {
     fi
     export OLLAMA_BIN
     restart_started_ollama
-    "${OLLAMA_BIN}" pull "${OLLAMA_MODEL}"
+    pretty_pull_model "${OLLAMA_BIN}" "${OLLAMA_MODEL}"
     return
   fi
 
@@ -642,8 +643,9 @@ model_is_installed() {
 }
 
 ensure_ollama_model() {
+  model_stage CHECK "${OLLAMA_MODEL} · checking local model files"
   if model_is_installed "${OLLAMA_MODEL}"; then
-    echo "Ollama model ${OLLAMA_MODEL} is already installed. Skipping download."
+    model_stage CACHED "${OLLAMA_MODEL} · already installed; download skipped"
     return 0
   fi
 

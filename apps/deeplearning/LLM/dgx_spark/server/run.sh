@@ -51,6 +51,18 @@ if [[ ! "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   exit 2
 fi
 
+# Resolve the snapshot before vLLM starts. Native HF progress is kept attached
+# to the terminal; the serving container reuses the same host cache afterwards.
+sudo docker run --rm -it --network host \
+  -e HF_TOKEN="${HF_TOKEN}" \
+  -e HF_HUB_DISABLE_PROGRESS_BARS=0 \
+  -e PYTHONUNBUFFERED=1 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -v "${SCRIPT_DIR}/../../server/model_progress.py:/opt/berepi/model_progress.py:ro" \
+  --entrypoint python3 \
+  "${IMAGE:-vllm/vllm-openai:latest}" \
+  -u /opt/berepi/model_progress.py huggingface --model google/gemma-4-31b-it
+
 # Print access addresses after vLLM reports startup completion, while retaining
 # foreground operation and Docker exit status through pipefail.
 SERVICE_ADDRESS="$(print_service_address "$PORT" 0.0.0.0 "$(detect_local_ips)")"

@@ -72,7 +72,9 @@ echo "[INFO] Default Q4_K_M download is about 120GB; leave room for runtime memo
 # Match dgx_spark/server/run.sh: foreground GPU container, host networking,
 # configurable port/image. Model files persist after the container is removed.
 LOCAL_IPS="$(detect_local_ips)"
-exec "${DOCKER[@]}" run --rm -i \
+DOCKER_INTERACTIVE=(-i)
+if [[ -t 0 && -t 1 ]]; then DOCKER_INTERACTIVE+=(-t); fi
+exec "${DOCKER[@]}" run --rm "${DOCKER_INTERACTIVE[@]}" \
   --name "qwen38-flashnext-${PORT}" \
   --gpus all \
   --network host \
@@ -84,6 +86,8 @@ exec "${DOCKER[@]}" run --rm -i \
   -e API_PORT="${PORT}" \
   -e LOCAL_IPS="${LOCAL_IPS}" \
   -v "${SCRIPT_DIR}/../service_address.sh:/opt/berepi/service_address.sh:ro" \
+  -v "${SCRIPT_DIR}/../model_progress.sh:/opt/berepi/model_progress.sh:ro" \
+  -v "${SCRIPT_DIR}/../model_progress.py:/opt/berepi/model_progress.py:ro" \
   -v "${MODEL_VOLUME:-ollama-qwen38}:/root/.ollama" \
   --entrypoint /bin/bash \
   "${IMAGE:-ollama/ollama:latest}" -c '
@@ -116,8 +120,9 @@ if (( ready == 0 )); then
   echo "[ERROR] Ollama did not become ready within 60 seconds." >&2
   exit 1
 fi
-ollama pull "$MODEL"
-echo "[INFO] Model downloaded. Ready for requests on port ${API_PORT}."
+source /opt/berepi/model_progress.sh
+pretty_ensure_model ollama "$MODEL"
+echo "[INFO] Model available. Ready for requests on port ${API_PORT}."
 echo "[INFO] The first request loads the model; inspect GPU allocation with ollama ps."
 source /opt/berepi/service_address.sh
 print_service_address "$API_PORT" 0.0.0.0 "$LOCAL_IPS"

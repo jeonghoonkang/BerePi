@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import re
@@ -34,6 +35,24 @@ def generation_parameters(data):
     result["seed"] = int(data.get("seed", secrets.randbelow(2**32)))
     if not 0 <= result["seed"] < 2**32:
         raise ValueError("seed must be between 0 and 4294967295.")
+    parent = str(data.get("parent_job_id") or "").strip()
+    if parent:
+        if not re.fullmatch(JOB_ID, parent):
+            raise ValueError("Invalid parent image job ID.")
+        result["parent_job_id"] = parent
+    return result
+
+
+def prompt_history(prompts):
+    remaining = 6000
+    result = []
+    for prompt in reversed(prompts[-8:]):
+        value = str(prompt)[-remaining:]
+        if value:
+            result.insert(0, value)
+            remaining -= len(value)
+        if not remaining:
+            break
     return result
 
 
@@ -47,9 +66,57 @@ class FluxEngine:
         self.busy = threading.Lock()
         self.process = None
         self.stopping = False
+        self.model_cache_ready = False
+        self.gpu_probe_lock = threading.Lock()
+        self.gpu_probe_at = 0
+        self.gpu_probe_result = {"available": None, "message": "GPU 확인 전"}
+
+    def gpu_health(self):
+        # Probe Metal in a short-lived process; do not import MLX or keep GPU
+        # allocations in the HTTP server. Concurrent tabs share this short cache.
+        with self.gpu_probe_lock:
+            if time.monotonic() - self.gpu_probe_at < 4:
+                return dict(self.gpu_probe_result)
+            try:
+                result = subprocess.run([sys.executable, "-c", "import mlx.core as mx; print(int(mx.metal.is_available()))"],
+                                        capture_output=True, text=True, timeout=2)
+                available = result.returncode == 0 and result.stdout.strip() == "1"
+                self.gpu_probe_result = {"available": available, "name": "Apple Metal GPU",
+                                         "message": "Metal GPU 연결 정상" if available else "Metal GPU 사용 가능 여부를 확인하지 못했습니다."}
+            except (OSError, subprocess.TimeoutExpired):
+                self.gpu_probe_result = {"available": False, "message": "GPU 상태 조회 실패/시간 초과"}
+            self.gpu_probe_at = time.monotonic()
+            return dict(self.gpu_probe_result)
 
     def submit(self, data):
         params = generation_parameters(data)
+        previous = []
+        if params.get("parent_job_id"):
+            parent_id = params["parent_job_id"]
+            image = self.directory / f"{parent_id}.jpg"
+            with self.lock:
+                known = self.jobs.get(parent_id)
+                if known and known["status"] != "completed":
+                    raise ValueError("The parent image has not completed successfully.")
+                metadata = self.directory / f"{parent_id}.json"
+                if metadata.is_file():
+                    parent = json.loads(metadata.read_text(encoding="utf-8"))
+                    if parent.get("status") != "completed":
+                        raise ValueError("The parent image has not completed successfully.")
+                    previous = parent.get("history") or [parent.get("prompt", "")]
+                elif known:
+                    previous = known.get("history") or [known.get("prompt", "")]
+                else:
+                    # Existing results from before multi-turn support have a JPG
+                    # and prompt text, but no metadata file.
+                    text = self.directory / f"{parent_id}.txt"
+                    if not text.is_file():
+                        raise ValueError("Parent image or its prompt was not found on this FLUX server.")
+                    previous = [text.read_text(encoding="utf-8")[:4000]]
+            if not image.is_file() or image.is_symlink():
+                raise ValueError("Parent image was not found on this FLUX server.")
+        params["history"] = prompt_history([*previous, params["prompt"]])
+        params["mode"] = "edit" if params.get("parent_job_id") else "generate"
         if not self.busy.acquire(blocking=False):
             raise BlockingIOError("Another image is being generated. Wait for completion.")
         job_id = uuid.uuid4().hex
@@ -68,47 +135,113 @@ class FluxEngine:
     def status(self, job_id):
         with self.lock:
             if job_id not in self.jobs:
-                raise FileNotFoundError("Job not found (status resets after service restart).")
+                metadata = self.directory / f"{job_id}.json"
+                if re.fullmatch(JOB_ID, job_id) and metadata.is_file():
+                    return json.loads(metadata.read_text(encoding="utf-8"))
+                raise FileNotFoundError("Job not found.")
             return dict(self.jobs[job_id])
 
     def update(self, job_id, **values):
         with self.lock:
             self.jobs[job_id].update(values)
 
-    def generate(self, job_id, params):
-        prompt_path = self.directory / f"{job_id}.txt"
-        png_path = self.directory / f"{job_id}.png"
-        jpg_path = self.directory / f"{job_id}.jpg"
-        log_path = self.directory / f"{job_id}.log"
-        prompt_path.write_text(params["prompt"], encoding="utf-8")
-        command = [
-            sys.executable, "-c",
-            "from mflux.models.flux2.cli.flux2_generate import main; main()",
-            "--model", MODEL, "--prompt-file", str(prompt_path),
-            "--width", str(params["width"]), "--height", str(params["height"]),
-            "--seed", str(params["seed"]), "--steps", "4", "-q", "4", "--low-ram",
-            "--no-exif", "--output", str(png_path),
-        ]
+    @staticmethod
+    def mirror_output(source, log, console):
+        # Read chunks rather than lines: tqdm updates use carriage returns and
+        # must reach the terminal before a newline or process exit occurs.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while chunk := source.read(4096):
+            log.write(chunk)
+            log.flush()
+            text = decoder.decode(chunk)
+            try:
+                console.write(text)
+                console.flush()
+            except (OSError, ValueError):
+                pass  # A disconnected terminal must not cancel the job/log.
+        remainder = decoder.decode(b"", final=True)
+        if remainder:
+            try:
+                console.write(remainder)
+                console.flush()
+            except (OSError, ValueError):
+                pass
+
+    def run_worker(self, command, log_path):
+        env = dict(os.environ)
+        env["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
+        env["PYTHONUNBUFFERED"] = "1"
         with log_path.open("wb") as log:
             with self.lock:
                 if self.stopping:
                     raise RuntimeError("Service is stopping.")
-                self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+                self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                bufsize=0, env=env)
                 process = self.process
+            output = threading.Thread(target=self.mirror_output, args=(process.stdout, log, sys.stderr), daemon=True)
+            output.start()
             try:
                 code = process.wait(timeout=self.timeout)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-                raise RuntimeError(f"Generation timed out after {self.timeout} seconds.") from None
+                raise RuntimeError(f"MFLUX download/generation timed out after {self.timeout} seconds.") from None
             finally:
+                output.join()
+                process.stdout.close()
                 with self.lock:
                     self.process = None
-        if code or not png_path.is_file():
+        if code:
             with log_path.open("rb") as log:
                 log.seek(max(0, log_path.stat().st_size - 2000))
                 detail = log.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"MFLUX generation failed (exit {code}). {detail}")
+            raise RuntimeError(f"MFLUX worker failed (exit {code}). {detail}")
+
+    def prepare(self):
+        print("[INFO] Checking FLUX.2 Klein 4B model cache; missing files will download below.", flush=True)
+        print("[INFO] Startup progress log: " + str(self.directory / "startup-model.log"), flush=True)
+        # Let the pinned MFLUX version resolve its own quantized repositories,
+        # tokenizers and VAE. Do not guess cache filenames or download bf16 twice.
+        code = ("from mflux.models.flux2.cli.flux2_generate import build_parser, Flux2Command; "
+                "args = build_parser().parse_args(); Flux2Command.load(args)")
+        self.run_worker([sys.executable, "-u", "-c", code, "--model", MODEL, "-q", "4",
+                         "--low-ram", "--prompt", "Model cache preparation."],
+                        self.directory / "startup-model.log")
+        print("[INFO] FLUX model cache ready. Preparation worker exited and released model memory.", flush=True)
+        self.model_cache_ready = True
+
+    def generate(self, job_id, params):
+        prompt_path = self.directory / f"{job_id}.txt"
+        png_path = self.directory / f"{job_id}.png"
+        jpg_path = self.directory / f"{job_id}.jpg"
+        log_path = self.directory / f"{job_id}.log"
+        prompt = params["prompt"]
+        editing = bool(params.get("parent_job_id"))
+        if editing:
+            # The current change comes first so long conversations do not push
+            # the latest instruction beyond the model text encoder's window.
+            context = "\n".join(params.get("history", [])[:-1])[-1500:]
+            prompt = ("Edit the provided image. Apply the following latest instruction; "
+                      "it overrides conflicting earlier instructions:\n" + prompt +
+                      "\nPreserve other image details unless this change requires otherwise.")
+            if context:
+                prompt += "\nEarlier user instructions for context only:\n" + context
+        prompt_path.write_text(prompt, encoding="utf-8")
+        module = "flux2_edit_generate" if editing else "flux2_generate"
+        command = [
+            sys.executable, "-u", "-c",
+            f"from mflux.models.flux2.cli.{module} import main; main()",
+            "--model", MODEL, "--prompt-file", str(prompt_path),
+            "--width", str(params["width"]), "--height", str(params["height"]),
+            "--seed", str(params["seed"]), "--steps", "4", "-q", "4", "--low-ram",
+            "--no-exif", "--output", str(png_path),
+        ]
+        if editing:
+            command.extend(["--image-paths", str(self.directory / f"{params['parent_job_id']}.jpg")])
+        print(f"[INFO] FLUX job {job_id}: loading cached model and generating image; progress follows.", flush=True)
+        self.run_worker(command, log_path)
+        if not png_path.is_file():
+            raise RuntimeError("MFLUX worker finished without producing an image.")
         from PIL import Image
         with Image.open(png_path) as image:
             image.convert("RGB").save(jpg_path, "JPEG", quality=95)
@@ -125,6 +258,14 @@ class FluxEngine:
             result = {"status": "failed", "error": str(exc)}
         with self.lock:
             self.jobs[job_id].update(result, elapsed_seconds=round(time.monotonic() - started, 2))
+            if result["status"] == "completed":
+                self.model_cache_ready = True
+                temporary = self.directory / f"{job_id}.json.tmp"
+                try:
+                    temporary.write_text(json.dumps(self.jobs[job_id], ensure_ascii=False), encoding="utf-8")
+                    temporary.replace(self.directory / f"{job_id}.json")
+                except OSError as exc:
+                    self.jobs[job_id].update(status="failed", error=f"Unable to save image turn metadata: {exc}")
             self.busy.release()
 
     def stop(self):
@@ -164,7 +305,10 @@ class FluxHandler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             self.write_json({"ok": True, "model": MODEL, "busy": self.server.engine.busy.locked(),
-                             "lazy_loading": True, "note": "Weights load in a worker for each generation."})
+                             "gpu": self.server.engine.gpu_health(),
+                             "supports_image_editing": True,
+                             "model_cache_prepared": self.server.model_cache_prepared or self.server.engine.model_cache_ready,
+                             "note": "Weights load in a worker for each generation."})
             return
         match = re.fullmatch(rf"/api/jobs/({JOB_ID})", path)
         if match:
@@ -214,6 +358,8 @@ def main():
     parser.add_argument("--port", type=int, default=26010)
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--skip-model-prepare", action="store_true",
+                        help="Defer cache download/validation until the first generation request.")
     args = parser.parse_args()
     args.key_file.parent.mkdir(parents=True, exist_ok=True)
     if not args.key_file.exists():
@@ -226,19 +372,32 @@ def main():
     engine = FluxEngine(args.output_dir.resolve())
     server = ThreadingHTTPServer((args.host, args.port), FluxHandler)
     server.engine, server.api_key = engine, key
+    server.model_cache_prepared = False
+    serving = threading.Event()
     def stop(*_args):
         engine.stop()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        if serving.is_set():
+            threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    print(f"[INFO] FLUX API ready: {args.host}:{args.port}; model downloads on first generation.", flush=True)
-    print(f"[INFO] Router API key file: {args.key_file} (copy its contents into image generation settings).", flush=True)
     try:
+        if not args.skip_model_prepare:
+            engine.prepare()
+            server.model_cache_prepared = True
+        serving.set()
+        if engine.stopping:
+            return 0
+        print(f"[INFO] FLUX API ready: {args.host}:{args.port}; model cache prepared: {server.model_cache_prepared}.", flush=True)
+        print(f"[INFO] Router API key file: {args.key_file} (copy its contents into image generation settings).", flush=True)
         server.serve_forever()
+    except RuntimeError as exc:
+        if not engine.stopping:
+            print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
+            return 1
     finally:
         engine.stop()
         server.server_close()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

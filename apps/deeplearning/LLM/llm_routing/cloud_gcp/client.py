@@ -158,6 +158,20 @@ class GoogleAIStudioClient:
                 ]
         return {"response": "".join(text_parts), "raw": data}
 
+    def probe_connection(self, timeout: int = 3) -> dict[str, Any]:
+        """Validate model metadata and credentials without a generation request."""
+        url = self.endpoint_url.rsplit(":generateContent", 1)[0]
+        request = urllib.request.Request(url, headers={"x-goog-api-key": self._api_key()}, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Google AI Studio model probe returned HTTP {exc.code}.") from None
+        ok = bool(data.get("name"))
+        return {"ok": ok, "model_ok": ok, "model": self.model_id, "gpu_ok": None,
+                "gpu_managed": True, "message": "GCP 모델 API 연결 정상" if ok else "모델 정보를 확인하지 못했습니다.",
+                "gpu_message": "클라우드 관리 · GPU 장치 상태는 직접 조회할 수 없습니다."}
+
 
 # Backward-compatible name for imports made before the AI Studio migration.
 GCPVertexClient = GoogleAIStudioClient

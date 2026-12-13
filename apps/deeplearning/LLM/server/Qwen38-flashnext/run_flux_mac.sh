@@ -36,9 +36,11 @@ echo "[INFO] API key: $KEY_FILE; JPG output: $OUTPUT_DIR"
 print_service_address "$PORT" "$BIND_HOST" "$(detect_local_ips)" imagegen
 if (( dry_run )); then exit 0; fi
 if (( setup )); then
+  echo "[INFO] Installing FLUX Python dependencies (this is separate from model download)..."
   "$PYTHON" -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ required"'
   if [[ ! -x "$VENV/bin/python" ]]; then "$PYTHON" -m venv "$VENV"; fi
   "$VENV/bin/python" -m pip install -r "${SCRIPT_DIR}/requirements-flux.txt"
+  echo "[INFO] FLUX Python dependencies installed."
 fi
 if [[ ! -x "$VENV/bin/python" ]]; then
   echo "[ERROR] Run $0 --setup once to install MFLUX." >&2; exit 1
@@ -47,5 +49,6 @@ fi
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   echo "[ERROR] Port $PORT is occupied; existing service is left running." >&2; exit 1
 fi
-exec "$VENV/bin/python" "${SCRIPT_DIR}/flux_server.py" --host "$BIND_HOST" --port "$PORT" \
+echo "[INFO] Preparing FLUX model cache. Download progress will appear in this terminal."
+exec "$VENV/bin/python" -u "${SCRIPT_DIR}/flux_server.py" --host "$BIND_HOST" --port "$PORT" \
   --key-file "$KEY_FILE" --output-dir "$OUTPUT_DIR"

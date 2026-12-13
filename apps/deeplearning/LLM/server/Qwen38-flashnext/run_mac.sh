@@ -3,6 +3,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../service_address.sh"
+source "${SCRIPT_DIR}/../model_progress.sh"
 
 usage() {
   cat <<EOF
@@ -144,9 +145,7 @@ if (( ready == 0 )); then
   echo "[ERROR] Ollama did not become ready within 60 seconds." >&2
   exit 1
 fi
-if ! "$OLLAMA_BIN" show "$MODEL" >/dev/null 2>&1; then
-  "$OLLAMA_BIN" pull "$MODEL"
-fi
+pretty_ensure_model "$OLLAMA_BIN" "$MODEL"
 echo "[INFO] Ready. The first request loads the model into memory. Stop with Ctrl+C."
 echo "[INFO] GPU check: OLLAMA_HOST=127.0.0.1:${PORT} \"$OLLAMA_BIN\" ps"
 print_service_address "$PORT" "$BIND_HOST" "$(detect_local_ips)"

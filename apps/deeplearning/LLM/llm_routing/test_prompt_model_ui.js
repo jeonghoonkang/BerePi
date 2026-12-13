@@ -21,11 +21,13 @@ function setup() {
   ];
   const context = vm.createContext({
     document: {getElementById(id) {
-      return elements[id] ||= {value:'', textContent:'', innerHTML:'', disabled:false, options:[{textContent:'Mac'}], selectedIndex:0};
-    }},
+      return elements[id] ||= {value:'', textContent:'', innerHTML:'', disabled:false, checked:id === 'image_continue', options:[{textContent:'Mac'}], selectedIndex:0, focus() {}};
+    }, querySelectorAll:() => []},
     localStorage: {getItem:key => saved.get(key) || null, setItem:(key,value) => saved.set(key,value), removeItem:key => saved.delete(key)},
     state: {targets}, esc:String, testModelLookupKey:null, testModelLookupSequence:0,
     selectedTestTargetId:'', promptAttachments:[],
+    syncConnectionMonitors:() => {},
+    imageTurns:[], imageParentId:'', imageConversationServer:'', imageConversationBusy:false,
     promptHistoryEnabled:() => false,
     imageData:async file => ({dataUrl:file.dataUrl}),
     api:async (url, options) => {
@@ -161,4 +163,75 @@ test('recent image job can be resumed after refreshing the page', async () => {
   await h.context.resumeImageJob();
   assert.ok(h.get('image_result').innerHTML.includes(`${id}.jpg?download=1`));
   assert.equal(h.get('image_resume').disabled,false);
+});
+
+test('image turns continue from the latest image and can branch from an earlier result', async () => {
+  const h=setup();
+  h.context.activateImageConversation({host:'mac',port:26010});
+  const ids=['1'.repeat(32),'2'.repeat(32),'3'.repeat(32)];
+  h.get('image_width').value='512'; h.get('image_height').value='512';
+  let index=0;
+  h.context.api=async (url,options) => {
+    const payload=JSON.parse(options.body);
+    h.calls.push({url,payload});
+    return {job:{id:ids[index++],status:'completed',...payload,seed:1}};
+  };
+  h.get('image_prompt').value='A red cat';
+  await h.context.generateImage();
+  assert.equal(h.calls[0].payload.parent_job_id,undefined);
+  assert.equal(h.context.imageParentId,ids[0]);
+  h.get('image_prompt').value='Make it blue';
+  await h.context.generateImage();
+  assert.equal(h.calls[1].payload.parent_job_id,ids[0]);
+  assert.equal(h.calls[1].payload.prompt,'Make it blue');
+  assert.equal(h.context.imageParentId,ids[1]);
+  h.context.useImageTurn(ids[0]);
+  h.context.reuseImagePrompt(ids[1]);
+  assert.equal(h.get('image_prompt').value,'Make it blue');
+  assert.equal(h.context.imageParentId,ids[0]);
+  await h.context.generateImage();
+  assert.equal(h.calls[2].payload.parent_job_id,ids[0]);
+  assert.equal(h.context.imageTurns.length,3);
+  assert.ok(h.get('image_turns').innerHTML.includes('JPG 다운로드'));
+  assert.ok(h.get('image_reference').innerHTML.includes(ids[2]));
+});
+
+test('image conversation restores by server and new conversation clears the parent only on this page', () => {
+  const h=setup();
+  const id='c'.repeat(32);
+  h.context.activateImageConversation({host:'mac',port:26010});
+  h.context.showGeneratedImage({id,prompt:'A cat',width:512,height:512,seed:1});
+  h.context.activateImageConversation({host:'spark',port:26010});
+  assert.equal(h.context.imageTurns.length,0);
+  assert.equal(h.context.imageParentId,'');
+  h.context.activateImageConversation({host:'mac',port:26010});
+  assert.equal(h.context.imageParentId,id);
+  assert.equal(h.context.imageTurns[0].prompt,'A cat');
+  h.context.newImageConversation();
+  assert.equal(h.context.imageParentId,'');
+  assert.equal(h.context.imageTurns.length,0);
+  assert.equal(h.get('image_continue').checked,true);
+});
+
+test('failed edit preserves the reference and duplicate submissions do not dispatch', async () => {
+  const h=setup();
+  const id='d'.repeat(32);
+  h.context.showGeneratedImage({id,prompt:'original cat',width:512,height:512,seed:1});
+  h.get('image_prompt').value='Change the background';
+  let rejectRequest;
+  h.context.api=async () => {
+    h.calls.push('generate');
+    return new Promise((_resolve,reject) => {rejectRequest=reject;});
+  };
+  const request=h.context.generateImage();
+  await h.context.generateImage();
+  h.context.newImageConversation();
+  assert.equal(h.calls.length,1);
+  assert.equal(h.context.imageParentId,id);
+  rejectRequest(new Error('edit failed'));
+  await request;
+  assert.equal(h.context.imageTurns.length,1);
+  assert.equal(h.context.imageParentId,id);
+  assert.equal(h.get('image_new').disabled,false);
+  assert.match(h.get('image_status').textContent,/edit failed/);
 });
