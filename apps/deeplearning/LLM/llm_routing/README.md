@@ -24,6 +24,13 @@ openai, ollama api 를 지원 합니다.
 뜻합니다. 표시 옆에 마지막 확인 시각·다음 확인 시각·현재 확인 간격을 보여 줍니다.
 신호등 버튼을 누르면 즉시 다시 확인합니다.
 
+자동 선택에서는 모델 상태를 **전체 정상(초록) / 일부 정상(11/12, 노랑) /
+전체 실패(빨강)**로 구분합니다. 일부 정상은 사용 가능한 후보가 있다는 뜻이며,
+나머지 후보의 실패를 전체 서버 연결 실패로 표시하지 않습니다.
+GPU도 정상·실패·미확인 개수를 별도로 표시합니다. **미확인은 회색**이며 연결 실패와
+다릅니다. 일부 GPU만 정상이면 노란색으로 정상 비율과 실패·미확인 개수를 보여 줍니다.
+모델 전체 정상이어도 GPU 정보가 부족하면 GPU 표시는 미확인일 수 있습니다.
+
 - 처음에는 즉시 확인하고 이후 기본 5초마다 검사합니다.
 - 현재 간격에서 5회 연속 정상이면 성공 횟수를 초기화하고 간격을 두 배로 늘립니다.
   정상 유지 시 `5초 → 10초 → 20초 → 40초 → …`입니다.
@@ -49,6 +56,34 @@ UI의 일반 상태 갱신은 `/api/status?probe=0`으로 캐시 상태만 읽�
 상태 확인 API는 로그인 세션이 필요한 `POST /api/connection-status`이며 서버 저장 인증을
 사용합니다. 배포 시 `server_routing.py`와 `connection_monitor.js`, `connection_status.py`를
 함께 업데이트하세요.
+
+### 회신의 이미지·영상·Mermaid 미리보기
+
+프롬프트 테스트 회신은 Markdown 본문과 함께 다음 형식을 표시합니다.
+
+- 이미지: `![설명](https://example.com/result.jpg)` 또는 이미지 파일의 직접 URL.
+  PNG/JPEG/WebP/GIF/AVIF URL, PNG/JPEG/WebP/GIF의 base64 data URL을 지원합니다.
+- 영상: `[영상](https://example.com/result.mp4)` 또는 MP4/WebM/OGV/OGG/MOV 직접 URL.
+  재생 버튼을 누르면 재생하며, 실제 재생 가능 여부는 브라우저의 코덱 지원에 따릅니다.
+- 도표: `mermaid` 언어를 지정한 코드 블록. 예:
+
+  ````text
+  ```mermaid
+  flowchart LR
+    A[입력] --> B[모델 처리] --> C[회신]
+  ```
+  ````
+
+**미리보기 / Markdown / 복사** 전환과 원본 JSON 응답은 유지됩니다.
+Mermaid는 로컬에 포함한 12.4.1 번들을 필요할 때 불러오며 CDN 접속이 필요 없습니다.
+문법 오류나 로딩 실패 시 원문을 남깁니다. 모델이 반환한 임의 HTML은 실행하지 않습니다.
+도표는 [Mermaid의 strict 설정](https://mermaid.js.org/config/schema-docs/config.html#securitylevel)으로 렌더링합니다.
+미디어 URL은 브라우저에서 접근 가능해야 하고 HTTPS 화면에서는 HTTPS URL을 사용하는 것이 좋습니다.
+LLM이 URL이나 Mermaid 코드만 반환해도 표시할 수 있지만, 이 기능 자체가 일반 텍스트 모델에
+이미지·영상 생성 기능을 추가하지는 않습니다.
+
+배포 시 `response_renderer.js`와 `vendor/mermaid/`도 함께 복사하세요.
+추가 검증: `node --test test_response_renderer.js`.
 
 검증: `node --test test_connection_monitor.js test_prompt_model_ui.js` 및
 `python3 -m unittest test_connection_status test_server_routing test_image_generation cloud_gcp.test_client -q`.

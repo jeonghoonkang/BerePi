@@ -31,7 +31,7 @@ from typing import Any
 from cloud_bedrock import BedrockClient
 from cloud_gcp import GoogleAIStudioClient
 from image_generation import ImageGenerationClient
-from connection_status import probe_target
+from connection_status import probe_target, summarize_candidates
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -2893,6 +2893,8 @@ def connection_status_payload(payload: dict[str, Any]) -> dict[str, Any]:
         if requested_id:
             targets = [target for target in targets if target.id == requested_id]
         if not targets:
+            if not requested_id:
+                return {**summarize_candidates([]), "message": "활성화된 자동 선택 후보 서버가 없습니다."}
             raise ValueError("선택한 활성 서버가 없습니다.")
         def check(target):
             model = str(payload.get("model") or "") if requested_id else target.model
@@ -2907,13 +2909,9 @@ def connection_status_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 metric.status = "ok" if item["model_ok"] else "error"
                 metric.last_error = "" if item["model_ok"] else item["message"]
                 store_metric(item["target_id"], metric)
-        if len(items) == 1:
+        if requested_id:
             return items[0]
-        model_ok = all(item["model_ok"] for item in items)
-        gpu_ok = False if any(item["gpu_ok"] is False for item in items) else True if all(item["gpu_ok"] is True for item in items) else None
-        return {"ok": all(item["ok"] for item in items), "model_ok": model_ok, "gpu_ok": gpu_ok,
-                "message": f"자동 후보 모델 연결 {sum(item['model_ok'] for item in items)}/{len(items)}",
-                "gpu_message": "자동 후보 GPU 상태 · 상세 상태를 확인하세요.", "items": items}
+        return summarize_candidates(items)
     except Exception as exc:
         return {"ok": False, "model_ok": False, "gpu_ok": None, "message": str(exc)[:300],
                 "gpu_managed": kind == "gcp" or payload.get("target_id") == GCP_TARGET_ID,
@@ -3151,6 +3149,7 @@ INDEX_HTML = """<!doctype html>
     .connection-lamps { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
     .connection-lamp { border-radius:999px; min-height:32px; font-weight:700; }
     .connection-lamp.green { color:#166534; background:#dcfce7; border:1px solid #86efac; }
+    .connection-lamp.partial { color:#854d0e; background:#fef9c3; border:1px solid #fde047; }
     .connection-lamp.red { color:#991b1b; background:#fee2e2; border:1px solid #fca5a5; }
     .connection-lamp.unknown { color:#475569; background:#f1f5f9; border:1px solid #cbd5e1; }
     .connection-detail { margin-top:6px; color:var(--muted); overflow-wrap:anywhere; }
@@ -3172,6 +3171,11 @@ INDEX_HTML = """<!doctype html>
     .history-content { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.55; }
     .test-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:12px; }
     .test-output { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; margin-top:12px; }
+    .response-media { display:block; margin:12px 0; }
+    .response-media img, .response-media video { display:block; max-width:100%; max-height:520px; height:auto; border-radius:8px; }
+    .response-diagram { overflow:auto; margin:12px 0; padding:12px; border:1px solid var(--line); border-radius:8px; }
+    .mermaid-preview svg { max-width:100%; height:auto; }
+    .diagram-error { color:#92400e; }
     .response-box { margin:0; min-height:630px; max-height:630px; overflow:auto; background:#fff; color:#1f2937; border:1px solid #cbd5e1; border-radius:10px; padding:22px 24px; line-height:1.68; box-shadow:inset 0 1px 2px rgba(15,23,42,.04); }
     .markdown-header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
     .markdown-header h3 { margin-bottom:8px; }
@@ -3426,14 +3430,14 @@ INDEX_HTML = """<!doctype html>
   </section>
   <section id="imagegen">
     <div class="panel">
-      <h2>FLUX.2 Klein 4B · 이미지 생성</h2>
+      <h2>이미지 생성</h2>
       <div id="connection_imagegen" class="connection-status" role="status" aria-live="polite">모델·GPU 연결 확인 중...</div>
       <p>Mac의 FLUX 서버에서 그림을 생성하고 JPG로 내려받습니다. Qwen 대화 요청과 별도로 실행됩니다.</p>
-      <label for="image_target">Qwen 서버 주소 가져오기</label>
+      <label for="image_target">LLM 서버 주소</label>
       <select id="image_target"><option value="">등록 서버 선택</option></select>
       <button type="button" onclick="applyImageTarget()">주소 적용</button>
       <div class="form-grid">
-        <label>FLUX 서버 IP<input id="image_host" placeholder="192.168.100.64"></label>
+        <label>이미지 생성 모델 IP<input id="image_host" placeholder="192.168.100.64"></label>
         <label>FLUX PORT<input id="image_port" type="number" value="26010"></label>
         <label>FLUX API Key<input id="image_key" type="password" autocomplete="new-password" placeholder="flux_api_key.conf 내용"></label>
         <button id="image_save" type="button" onclick="saveImageSettings()">연결 저장 및 확인</button>
@@ -3492,6 +3496,7 @@ INDEX_HTML = """<!doctype html>
   </section>
 </main>
 <script src="/connection_monitor.js"></script>
+<script src="/response_renderer.js"></script>
 <script>
 let state = {};
 let selectedTestTargetId = localStorage.getItem('llmRoutingTestTargetId') || '';
@@ -3518,6 +3523,9 @@ for (const btn of document.querySelectorAll('nav button')) {
 }
 function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function inlineMarkdown(text) {
+  return ResponseRenderer.inline(String(text), inlineMarkdownText, esc);
+}
+function inlineMarkdownText(text) {
   return esc(text)
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
@@ -3546,8 +3554,7 @@ function renderMarkdown(text) {
     const fence = line.trim().match(/^```\\s*([\\w+-]*)/);
     if (fence) {
       if (inCode) {
-        const languageClass = codeLanguage ? ` class="language-${esc(codeLanguage)}"` : '';
-        html.push(`<pre><code${languageClass}>${esc(codeLines.join('\\n'))}</code></pre>`);
+        html.push(ResponseRenderer.codeBlock(codeLanguage, codeLines.join('\\n'), esc));
         codeLines = [];
         codeLanguage = '';
         inCode = false;
@@ -3614,8 +3621,7 @@ function renderMarkdown(text) {
     }
   }
   if (inCode) {
-    const languageClass = codeLanguage ? ` class="language-${esc(codeLanguage)}"` : '';
-    html.push(`<pre><code${languageClass}>${esc(codeLines.join('\\n'))}</code></pre>`);
+    html.push(ResponseRenderer.codeBlock(codeLanguage, codeLines.join('\\n'), esc));
   }
   closeList();
   return html.join('');
@@ -3625,6 +3631,7 @@ function setMarkdownContent(id, text) {
   element.dataset.markdown = String(text || '');
   element.classList.remove('source-mode');
   element.innerHTML = renderMarkdown(element.dataset.markdown);
+  void ResponseRenderer.hydrate(element);
 }
 function setMarkdownMode(id, mode) {
   const element = document.getElementById(id);
@@ -3635,6 +3642,7 @@ function setMarkdownMode(id, mode) {
   } else {
     element.classList.remove('source-mode');
     element.innerHTML = renderMarkdown(markdown);
+    void ResponseRenderer.hydrate(element);
   }
 }
 async function copyMarkdown(id) {
@@ -3913,10 +3921,10 @@ async function refresh() {
 }
 function renderConnectionIndicator(tab, result) {
   const waiting = result.state === 'checking';
-  const modelClass = waiting ? 'unknown' : result.model_ok ? 'green' : 'red';
-  const gpuClass = waiting || result.gpu_ok == null ? 'unknown' : result.gpu_ok ? 'green' : 'red';
-  const modelText = waiting ? '확인 중' : result.model_ok ? '연결 정상' : '연결 실패';
-  const gpuText = waiting ? '확인 중' : result.gpu_managed ? '클라우드 관리' : result.gpu_ok == null ? '미확인' : result.gpu_ok ? '연결 정상' : '연결 실패';
+  const modelClass = waiting ? 'unknown' : result.model_status === 'partial' ? 'partial' : result.model_ok ? 'green' : 'red';
+  const gpuClass = waiting ? 'unknown' : result.gpu_status === 'partial' ? 'partial' : result.gpu_ok == null ? 'unknown' : result.gpu_ok ? 'green' : 'red';
+  const modelText = waiting ? '확인 중' : result.model_status ? ({all:'전체 정상', partial:`일부 정상 (${result.model_connected}/${result.total})`, failed:'전체 실패'}[result.model_status]) : result.model_ok ? '연결 정상' : '연결 실패';
+  const gpuText = waiting ? '확인 중' : result.gpu_managed ? '클라우드 관리' : result.gpu_status ? ({all:'전체 정상', partial:`일부 정상 (${result.gpu_connected}/${result.total}) · 실패 ${result.gpu_failed} · 미확인 ${result.gpu_unknown}`, failed:`연결 실패 ${result.gpu_failed} · 미확인 ${result.gpu_unknown}`, unknown:`미확인 (${result.gpu_unknown}/${result.total})`}[result.gpu_status]) : result.gpu_ok == null ? '미확인' : result.gpu_ok ? '연결 정상' : '연결 실패';
   const timing = waiting ? '선택한 연결을 확인합니다.' : `확인 간격 ${result.interval / 1000}초 · 연속 정상 ${result.streak}/5 · 마지막 ${new Date(result.checked_at).toLocaleTimeString()} · 다음 ${new Date(result.next_at).toLocaleTimeString()}`;
   const details = [result.message, result.gpu_message, ...(result.items || []).map(item => `${item.message} / ${item.gpu_message}`)].filter(Boolean).join(' · ');
   document.getElementById(`connection_${tab}`).innerHTML = `<div class="connection-lamps"><button type="button" class="connection-lamp ${modelClass}" onclick="connectionMonitors.${tab}.refresh()" title="클릭하면 즉시 재확인">● 모델 ${modelText}</button><button type="button" class="connection-lamp ${gpuClass}" onclick="connectionMonitors.${tab}.refresh()" title="클릭하면 즉시 재확인">● GPU ${gpuText}</button><span>${esc(timing)}</span></div><div class="connection-detail">${esc(details)}</div>`;
@@ -3960,7 +3968,7 @@ async function loadImageSettings() {
     document.getElementById('image_port').value = data.port;
     document.getElementById('image_key').value = '';
     activateImageConversation(data);
-    document.getElementById('image_connection').textContent = data.api_key_configured ? '연결 설정과 키가 저장되어 있습니다.' : 'FLUX 서버 IP, 포트, API 키를 입력하고 저장하세요.';
+    document.getElementById('image_connection').textContent = data.api_key_configured ? '연결 설정과 키가 저장되어 있습니다.' : '이미지 생성 모델 IP, 포트, API 키를 입력하고 저장하세요.';
   } catch (err) { document.getElementById('image_connection').textContent = String(err); }
 }
 async function saveImageSettings() {
@@ -4943,8 +4951,8 @@ class RoutingHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_path = urllib.parse.urlparse(self.path)
         request_path = parsed_path.path.rstrip("/") or "/"
-        if request_path == "/connection_monitor.js":
-            body = (APP_DIR / "connection_monitor.js").read_bytes()
+        if request_path in {"/connection_monitor.js", "/response_renderer.js", "/vendor/mermaid/mermaid.min.js"}:
+            body = (APP_DIR / request_path.lstrip("/")).read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/javascript; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

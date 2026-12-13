@@ -27,6 +27,38 @@ class ConnectionStatusTests(unittest.TestCase):
         self.assertTrue(result['ok']); self.assertTrue(result['model_ok']); self.assertTrue(result['gpu_ok'])
         self.assertIn('1.00 GiB',result['gpu_message'])
 
+    def test_auto_model_states_are_all_partial_and_failed(self):
+        good = {'ok':True, 'model_ok':True, 'gpu_ok':True}
+        bad = {'ok':False, 'model_ok':False, 'gpu_ok':None}
+        for items, expected, connected in [([good,good],'all',2), ([good,bad],'partial',1), ([bad,bad],'failed',0)]:
+            with self.subTest(expected=expected):
+                result = connection_status.summarize_candidates(items)
+                self.assertEqual(result['model_status'],expected)
+                self.assertEqual(result['model_connected'],connected)
+                self.assertEqual(result['total'],2)
+                self.assertEqual(result['ok'],expected == 'all')
+
+    def test_auto_gpu_unknown_is_separate_from_failed(self):
+        def item(gpu): return {'ok':gpu is True, 'model_ok':True, 'gpu_ok':gpu}
+        for gpus, status, counts in [([None,None],'unknown',(0,0,2)),
+                                    ([True,None],'partial',(1,0,1)),
+                                    ([False,None],'failed',(0,1,1)),
+                                    ([True,False,None],'partial',(1,1,1))]:
+            with self.subTest(gpus=gpus):
+                result = connection_status.summarize_candidates([item(gpu) for gpu in gpus])
+                self.assertEqual(result['model_status'],'all')
+                self.assertEqual(result['gpu_status'],status)
+                self.assertEqual(tuple(result[key] for key in ('gpu_connected','gpu_failed','gpu_unknown')),counts)
+                self.assertFalse(result['ok'])
+
+    def test_auto_with_no_candidates_is_not_healthy(self):
+        with patch.object(server_routing,'load_targets',return_value=[]):
+            result=server_routing.connection_status_payload({'kind':'prompt'})
+        self.assertEqual(result['model_status'],'failed')
+        self.assertEqual(result['gpu_status'],'unknown')
+        self.assertFalse(result['ok'])
+        self.assertFalse(result['model_ok'])
+
     def test_missing_model_cpu_only_and_unloaded_gpu_are_distinct(self):
         self.assertFalse(self.probe('missing:8b')['model_ok'])
         self.data['/api/ps']['models'][0]['size_vram']=0

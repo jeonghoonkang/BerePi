@@ -2,6 +2,25 @@
 from concurrent.futures import ThreadPoolExecutor
 
 
+def summarize_candidates(items):
+    total = len(items)
+    connected = sum(item['model_ok'] for item in items)
+    gpu_connected = sum(item['gpu_ok'] is True for item in items)
+    gpu_failed = sum(item['gpu_ok'] is False for item in items)
+    gpu_unknown = total - gpu_connected - gpu_failed
+    model_status = 'all' if total and connected == total else 'partial' if connected else 'failed'
+    gpu_status = ('all' if total and gpu_connected == total else 'partial' if gpu_connected
+                  else 'failed' if gpu_failed else 'unknown')
+    return {'ok': bool(total) and all(item['ok'] for item in items), 'model_ok': bool(total) and connected == total,
+            'gpu_ok': True if total and gpu_connected == total else False if gpu_failed else None,
+            'model_status': model_status, 'gpu_status': gpu_status,
+            'model_connected': connected, 'total': total,
+            'gpu_connected': gpu_connected, 'gpu_failed': gpu_failed, 'gpu_unknown': gpu_unknown,
+            'message': f'자동 후보 모델 연결 {connected}/{total}',
+            'gpu_message': f'GPU 정상 {gpu_connected} · 실패 {gpu_failed} · 미확인 {gpu_unknown}',
+            'items': items}
+
+
 def reported_gpu(health, selected=""):
     gpu = health.get("gpu")
     if isinstance(gpu, dict) and isinstance(gpu.get("available"), bool):
