@@ -302,3 +302,15 @@ OpenAI 호환 API 주소는 `http://<DGX-SPARK-IP>:26000/v1`입니다.
 - [Ollama Docker / NVIDIA 설정](https://docs.ollama.com/docker)
 - [Ollama GPU 지원 — GB10 (DGX Spark)](https://docs.ollama.com/gpu)
 - [Qwen 모델 카드](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)
+
+### 실행 명령 기록
+
+네 실행 스크립트는 호출한 파일명과 인자를 같은 디렉터리의 `history.cmd.txt`에 저장합니다. 실제 Docker, Ollama 또는 FLUX 서버를 시작할 때에는 서버 명령도 별도 줄에 기록합니다. 통합 실행기의 내부 스크립트 호출은 중복 기록을 생략합니다. 가장 최근 500개 명령을 오래된 순서로 보관합니다. 인자는 Bash에서 다시 사용할 수 있도록 인용하며 원래 입력한 공백이나 따옴표 표기는 달라질 수 있습니다.
+
+```bash
+python3 flux_server.py --history
+# 또는
+./run_mac.sh --history
+```
+
+조회는 서버를 시작하지 않으며 기록에 추가되지 않습니다.

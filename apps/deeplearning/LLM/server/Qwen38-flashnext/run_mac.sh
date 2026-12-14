@@ -2,6 +2,7 @@
 # Native Ollama server for Apple Silicon MacBook Pro (including late 2024).
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/command_history.sh"
 source "${SCRIPT_DIR}/../service_address.sh"
 source "${SCRIPT_DIR}/../model_progress.sh"
 
@@ -120,6 +121,7 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
 fi
 
 export OLLAMA_HOST="${BIND_HOST}:${PORT}"
+record_command env "OLLAMA_HOST=$OLLAMA_HOST" "OLLAMA_CONTEXT_LENGTH=$OLLAMA_CONTEXT_LENGTH" "$OLLAMA_BIN" serve
 "$OLLAMA_BIN" serve &
 server_pid=$!
 cleanup() {

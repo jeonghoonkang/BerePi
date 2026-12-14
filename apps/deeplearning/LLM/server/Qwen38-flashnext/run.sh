@@ -4,6 +4,7 @@ set -euo pipefail
 
 SCRIPT_VERSION="1.1.0"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/command_history.sh"
 source "${SCRIPT_DIR}/../service_address.sh"
 
 usage() {
@@ -74,7 +75,7 @@ echo "[INFO] Default Q4_K_M download is about 120GB; leave room for runtime memo
 LOCAL_IPS="$(detect_local_ips)"
 DOCKER_INTERACTIVE=(-i)
 if [[ -t 0 && -t 1 ]]; then DOCKER_INTERACTIVE+=(-t); fi
-exec "${DOCKER[@]}" run --rm "${DOCKER_INTERACTIVE[@]}" \
+server_command=("${DOCKER[@]}" run --rm "${DOCKER_INTERACTIVE[@]}" \
   --name "qwen38-flashnext-${PORT}" \
   --gpus all \
   --network host \
@@ -127,4 +128,6 @@ echo "[INFO] The first request loads the model; inspect GPU allocation with olla
 source /opt/berepi/service_address.sh
 print_service_address "$API_PORT" 0.0.0.0 "$LOCAL_IPS"
 wait "$server_pid"
-'
+')
+record_command "${server_command[@]}"
+exec "${server_command[@]}"

@@ -2,6 +2,7 @@
 # Start native Qwen and FLUX together; stop only processes started here.
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/command_history.sh"
 QWEN_PORT="${1:-26000}"
 FLUX_PORT="${2:-26010}"
 if [[ "$QWEN_PORT" == --help || "$QWEN_PORT" == -h ]]; then

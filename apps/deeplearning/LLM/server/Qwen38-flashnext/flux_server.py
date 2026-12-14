@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from command_history import record, show_history
+
 MODEL = "flux2-klein-4b"
 JOB_ID = r"[0-9a-f]{32}"
 
@@ -354,6 +356,10 @@ class FluxHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--history", action="store_true", help="Show up to 500 saved launcher and server commands.")
+    if sys.argv[1:] == ["--history"]:
+        show_history()
+        return 0
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=26010)
     parser.add_argument("--key-file", type=Path, required=True)
@@ -361,6 +367,9 @@ def main():
     parser.add_argument("--skip-model-prepare", action="store_true",
                         help="Defer cache download/validation until the first generation request.")
     args = parser.parse_args()
+    if args.history:
+        parser.error("use --history by itself")
+    record(getattr(sys, "orig_argv", [sys.executable, *sys.argv]))
     args.key_file.parent.mkdir(parents=True, exist_ok=True)
     if not args.key_file.exists():
         fd = os.open(args.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

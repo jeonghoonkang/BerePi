@@ -2,3 +2,5 @@
 flux_api_key.conf
 flux_outputs/
 logs/
+history.cmd.txt
+history.cmd.lock
