@@ -19,11 +19,13 @@ def completion_text(activity, values):
     slice_info = summary.get('last_apply_slice' if activity['name'] == 'db-prune-apply' else 'last_plan_slice') or {}
     hours, remainder = divmod(round(values['duration_seconds']), 3600)
     minutes, seconds = divmod(remainder, 60)
+    days, day_hours = divmod(hours, 24)
+    day_duration = f'{days}일 {day_hours}시간 {minutes}분 {seconds}초 · ' if days else ''
     lines = [f"DB prune 종료 요약 · {activity['name']}",
              f"상태: {STATUS_LABELS.get(status, status)} ({status}) · 종료 코드 {values['code']}",
              f"시작: {state.get('started_at', '기록 없음')}",
              f"종료: {state.get('finished_at', '기록 없음')}",
-             f"소요 시간: {hours}시간 {minutes}분 {seconds}초 ({values['duration_seconds'] / 60:.2f}분)",
+             f"소요 시간: {hours}시간 {minutes}분 {seconds}초 ({day_duration}{values['duration_seconds'] / 60:.2f}분)",
              f"진행 로그: {result.get('progress_log', state.get('log_file', '생성 전 중단'))}"]
     if state.get('plan') and not result.get('read_only'):
         lines.append(f"계획 파일: {state['plan']}")

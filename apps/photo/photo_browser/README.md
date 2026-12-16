@@ -2579,6 +2579,128 @@ apply 결과와 `db-prune-status`의 `last_apply_verification`은 마지막 실�
 
 위 정리 명령은 `--server-stopped`로 대상 내장 서버의 정상 종료를 요청합니다. 자동 종료를 지원하지 않는 서비스와 다른 CLI 작업은 직접 종료하세요. 정리 후 웹서버를 다시 시작하여 사진 조회·검색과 필요한 이어하기/되돌리기를 확인하세요. 현재 병합은 변경된 청크만 저장하지만 기존에 누적된 과거 세대를 자동으로 삭제하지는 않습니다. 이전 버전에서 누적된 파일과 실제 변경으로 남은 이전 청크는 이 CLI에서 별도로 검증·정리합니다.
 
+### 과거 메타데이터 차이 보고서와 검토 후 정리
+
+`historical_metadata_not_covered`로 보존된 과거 JSON을 `db-metadata-review`로 비교할 수 있습니다.
+기존 prune 계획을 읽기 전용으로 사용하고, 별도 SQLite 보고서와 같은 이름의 `.json` 보고서를 생성합니다.
+이 단계는 과거 JSON을 삭제하지 않으며 실제 사진 해시를 다시 계산하지 않습니다.
+현재 DB·작업·복구 참조가 일관되어야 하므로 review와 apply는 기존 prune과 같이 서버를 중단하고 잠금을 확보합니다.
+`--server-stopped`는 대상 내장 서버의 정상 종료를 허용하며, 완료 후 자동으로 서버를 재시작하지는 않습니다.
+
+```bash
+# 저장소 루트에서 실행. 운영 중인 DB 경로는 실제 설정에 맞추세요.
+CLI=apps/photo/photo_browser/cli.py
+DB=/home/tinyos/devel/BerePi/apps/photo_browser/db
+PLAN=/var/tmp/photo-db-prune-cached.sqlite
+REPORT=/var/tmp/photo-metadata-review.sqlite
+BACKUP=/data/photo-json-history-backup
+
+# 1. 작은 범위부터 진단: 최대 1,000개, 최대 10분
+python3 "$CLI" --db "$DB" db-metadata-review \
+  --from-plan "$PLAN" --report "$REPORT" --server-stopped \
+  --max-files 1000 --max-seconds 600
+
+# 같은 보고서에 이어서 진단. 두 제한 중 먼저 도달하면 저장 후 종료합니다.
+python3 "$CLI" --db "$DB" db-metadata-review \
+  --from-plan "$PLAN" --report "$REPORT" --server-stopped \
+  --resume --max-seconds 600
+
+# 2. 보고서 검토: SQLite 경로 뒤에 .json을 붙입니다.
+python3 -m json.tool "$REPORT.json" | less
+```
+
+JSON 보고서의 `summary`에는 `report_id`, 검사 완료 여부(`complete`), 분류별 수·용량,
+핵심 일치 후보(`counts.pending`)와 보존 사유(`reasons`)가 있습니다.
+`pending`은 메타데이터 기준 후보이며 실제 파일 검증을 마쳤다는 뜻은 아닙니다.
+`differences`에는 다음 내용이 저장됩니다.
+
+| 항목 | 의미 |
+| --- | --- |
+| `field` | `classification.category_id`, `classification.tags[]`, `locations[].path` 등 차이가 난 필드 |
+| `kind` | 값 변경, 타입 변경, 필드 누락, 과거 목록 요소 누락, 현재 항목 부재 |
+| `occurrences` | 해당 필드·유형 차이의 발생 건수. 여러 과거 세대에서 같은 사진이 반복 집계될 수 있음 |
+| `json_files` | 해당 차이가 있는 JSON 파일 수. 한 파일은 여러 필드에 포함될 수 있음 |
+| `examples` | 과거 JSON 경로, `media_id`, 과거 값(`old`), 현재 값(`current`) |
+
+예제는 필드·유형별 기본 3개(`--examples 1~20`)이며, 값이 2,000자를 넘으면 `truncated` 표시와 함께 잘립니다.
+태그 목록은 순서에 관계없이 과거 요소가 현재에 포함되는지 비교합니다. 위치 목록은 같은 역할의 현재 위치가
+하나로 특정될 때만 `locations[].path`처럼 내부 차이도 표시하고, 여러 후보가 있으면 목록 전체를 예제로 남깁니다.
+기존 prune처럼 `revision`, `last_seen_at`, 최상위 `verification`, 위치별 `status`·`verified_at`·`merge_verification`은 제외합니다.
+필드별 건수의 합은 서로 다른 JSON 파일 수와 같지 않습니다. 보고서는 예제만 담으며 과거 정보 전체 보존은 백업 모드를 사용하세요.
+
+**정리 기준:** 같은 `media_id`의 `SHA-256`과 `size_bytes`까지 같아야 합니다.
+apply에서는 현재 원본과 available 상태 managed 파일의 실제 크기·SHA-256도 확인합니다.
+청크 안의 모든 사진이 조건을 만족해야 그 과거 JSON을 정리합니다. 현재 항목 부재, 핵심 필드 불일치,
+현재 인덱스·작업·복구 기록의 참조가 있는 청크는 보존합니다.
+유지하는 최신 기록은 파일 수정 시각이 아니라 **현재 `index.json`이 참조하는 청크**입니다.
+사진별 최신 기록이 여러 청크에 나뉘어 있어도 현재 청크 모두를 유지하며 현재 DB를 다시 저장하지 않습니다.
+
+**삭제 직전 사진–현재 JSON 매칭 검사:** 현재 인덱스와 참조 청크의 해시를 사전 검증 결과와 대조하고,
+각 과거 사진의 `media_id`가 어느 현재 청크에 남아 있는지 임시 SQLite 매핑으로 확인합니다.
+그 현재 항목의 `SHA-256`·크기와 실제 원본·available managed 사진의 크기·SHA-256이 일치해야 합니다.
+원본과 managed 각각 검증 가능한 로컬 파일이 하나 이상 있어야 하며 원격만 있거나 파일이 없으면 삭제하지 않습니다.
+사진 해시는 검증된 파일의 상태가 같을 때 캐시를 재사용합니다. 현재 인덱스·청크도 상태가 같으면 검증된 해시를 재사용하고,
+상태가 달라졌으면 내용을 다시 읽어 기존 해시와 비교합니다. 파일마다 사진 전체를 무조건 재해시하는 방식은 아닙니다.
+사진 검증이 끝난 뒤 인덱스·해당 청크·사진 경로의 링크 여부와 파일 상태를 다시 확인하며,
+백업 보관 시에는 백업 후 JSON 제거 직전에도 매칭 검사를 반복합니다. 외부 프로그램으로 파일을 변경하지 마세요.
+하나라도 불일치·누락·검증 중 변경이 있으면 미처리 JSON을 유지하고 중단합니다.
+보고서 SQLite의 각 `entries.match_evidence`에 검증 시각, 매칭 사진 수, 현재 인덱스 해시,
+남겨 둔 청크 경로·해시와 매칭 증거 해시를 기록합니다. JSON 보고서에는 `match_examples`로 최대 3개 예제를 표시하고,
+apply 매칭 실패 시 `last_match_failure`에 대상 경로와 원인을 남깁니다.
+
+```bash
+# 3. 보고서 검토 후, 출력된 실제 report_id를 지정합니다.
+REPORT_ID=보고서에_표시된_report_id
+
+# 권장: 과거 JSON을 복사·SHA 검증한 뒤 DB 안의 과거 사본만 제거합니다.
+python3 "$CLI" --db "$DB" db-metadata-apply \
+  --report "$REPORT" --confirm "$REPORT_ID" --accept-metadata-loss \
+  --mode backup --backup-dir "$BACKUP" --server-stopped --max-seconds 600
+
+# 백업 없이 과거 JSON을 영구 삭제하려는 경우에만 사용합니다.
+# 위 backup 실행과 같은 보고서의 모드를 바꿀 수는 없습니다.
+python3 "$CLI" --db "$DB" db-metadata-apply \
+  --report "$REPORT" --confirm "$REPORT_ID" --accept-metadata-loss \
+  --mode delete --server-stopped --max-seconds 600
+```
+
+`--accept-metadata-loss`는 과거 태그·분류·경로 등 현재와 다른 기록을 활성 DB 밖으로 제외하는 승인을 뜻합니다.
+사진 바이너리, 원본 파일, managed 파일과 현재 인덱스·청크는 삭제하지 않습니다.
+백업은 `$BACKUP/$REPORT_ID/media/...`에 원래 DB 상대 경로로 저장합니다.
+백업은 압축하지 않으므로 같은 파일시스템에 보관하면 백업 삭제 전까지 전체 공간이 줄지 않습니다.
+보고서 SQLite와 `.json` 파일도 함께 보관하세요. SQLite에는 파일별 해시·정리 상태·백업 시각이 기록됩니다.
+과거 JSON을 원래 DB 상대 경로로 복사하면 그 과거 기록 파일을 다시 보관할 수 있지만,
+이것만으로 현재 인덱스나 사진의 최신 분류를 과거 상태로 되돌리는 것은 아닙니다.
+
+apply를 같은 인수로 다시 실행하면 완료한 항목은 건너뛰고 미처리·중단된 항목을 확인하여 이어갑니다.
+review는 최대 100개 단위로 진행 위치와 집계를 함께 저장하며 Ctrl+C 시 마지막 저장 이후 최대 99개는 다시 검사할 수 있습니다.
+시간 제한·개수 제한은 종료 코드 2, Ctrl+C는 130이며, 제한 없이 해당 범위를 마치면 0입니다.
+시간 한도에는 사전 검사 시간이 포함되며 사전 검사·단일 JSON 처리는 한도를 초과할 수 있습니다.
+현재 DB·설정·참조가 변경되면 기존 보고서의 review 재개와 apply는 거부하므로 새 보고서 경로로 다시 진단하세요.
+진단 일부만 마친 보고서도 그때까지 확인된 후보에 apply할 수 있습니다.
+계획·보고서·백업 경로는 DB·원본·managed와 겹치지 않아야 하며 링크·정션은 거부합니다.
+파일이 바뀌거나 검증·백업에 실패하면 중단하며 미처리 원본 JSON을 보존합니다.
+
+```bash
+# 4. 백업 시각 기준 30일 이상 지난 파일의 삭제 미리보기 (실제 삭제 없음)
+python3 "$CLI" --db "$DB" db-metadata-backup-purge \
+  --report "$REPORT" --older-than-days 30 --max-files 1000
+
+# 미리보기 확인 후 해당 백업만 영구 삭제
+python3 "$CLI" --db "$DB" db-metadata-backup-purge \
+  --report "$REPORT" --older-than-days 30 --max-files 1000 --confirm "$REPORT_ID" --server-stopped
+```
+
+백업 정리는 자동 예약되지 않으며 원하는 시점에 위 명령으로 실행합니다. 최소 보관 기간은 1일입니다.
+파일 수정 시각 대신 백업 작업 기록의 UTC 시각을 기준으로 합니다. 보고서에 기록된 경로와 해시가 일치하는
+백업만 삭제하며 다른 파일·디렉토리를 재귀 삭제하지 않습니다. 보고서 자체도 남습니다.
+미리보기는 서버를 켠 상태에서 실행할 수 있으며 기간·백업 해시 기준 후보만 보여 줍니다.
+실제 백업 삭제는 **그 시점의 현재 JSON과 실제 원본·managed 사진이 여전히 일치하는지** 위 매칭 검사를 다시 수행하므로
+`--server-stopped`가 필요합니다. 대상 내장 서버를 정상 종료하고 잠금을 확보하며 자동 재시작하지 않습니다.
+백업 이후 현재 태그·분류가 바뀌어도 핵심 필드와 실제 사진이 일치하면 삭제할 수 있지만,
+현재 항목이나 실제 사진이 사라졌거나 바뀌었다면 백업을 보존합니다.
+같은 보고서의 apply와 백업 삭제는 보고서 잠금으로 동시 실행을 막습니다.
+
 ## 원격 클라이언트 업로드 전 중복 확인
 
 [client_preprep 사용법](client_preprep/README.md): 클라이언트에서 여러 사진 폴더의
@@ -2586,6 +2708,8 @@ SQLite 목록을 생성하고 SHA-256/크기만 서버에 보내 기존 DB의 �
 확인합니다. 원본 업로드 없이 업로드 후보 보고서를 만들 수 있습니다.
 
 ### DB prune 종료 요약과 telegram-send 알림
+
+24시간 이상 걸린 작업은 기존 총 시간·소수 분과 함께 일 단위도 표시합니다. 예: `소요 시간: 41시간 34분 37초 (1일 17시간 34분 37초 · 2494.62분)`. 터미널과 telegram-send 메시지에 동일하게 적용됩니다.
 
 검사·개수 조회·삭제가 끝나면 stdout의 최종 JSON과 별도로 stderr에 종료 요약을 출력합니다. 상단 고정 화면을 복원한 뒤 **종료 상태, 시작·종료 시각, 소요 시간, 처리 건수, 보존 사유, 실제 진행 로그 경로**를 다시 출력하므로 긴 결과 JSON 뒤에서도 경로를 확인할 수 있습니다. `ready`는 검사 완료·삭제 대기이며 실제 삭제 완료를 뜻하지 않습니다. `historical_metadata_not_covered`는 보존 사유로 표시합니다.
 

@@ -29,6 +29,32 @@ class PruneCompletionTests(unittest.TestCase):
                      '실제 JSON 삭제는 수행하지 않았습니다.'):
             self.assertIn(text, message)
 
+    def test_long_duration_adds_days_and_preserves_total_hours_and_minutes(self):
+        for duration, expected in (
+                (149677, '41시간 34분 37초 (1일 17시간 34분 37초 · 2494.62분)'),
+                (273600, '76시간 0분 0초 (3일 4시간 0분 0초 · 4560.00분)'),
+                (86400, '24시간 0분 0초 (1일 0시간 0분 0초 · 1440.00분)'),
+                (86399.6, '24시간 0분 0초 (1일 0시간 0분 0초 · 1439.99분)')):
+            with self.subTest(duration=duration):
+                values = self.values()
+                values['duration_seconds'] = duration
+                self.assertIn('소요 시간: ' + expected, completion_text({'name': 'db-prune-apply'}, values))
+
+    def test_short_duration_keeps_existing_format(self):
+        for duration, expected in ((0, '0시간 0분 0초 (0.00분)'),
+                                   (3661, '1시간 1분 1초 (61.02분)'),
+                                   (86399, '23시간 59분 59초 (1439.98분)')):
+            with self.subTest(duration=duration):
+                values = self.values()
+                values['duration_seconds'] = duration
+                self.assertIn('소요 시간: ' + expected, completion_text({'name': 'db-prune-plan'}, values))
+
+    def test_day_duration_is_printed_and_sent_in_the_same_telegram_summary(self):
+        with patch('prune_completion.send_telegram') as send, contextlib.redirect_stderr(io.StringIO()) as err:
+            PruneCompletion()({'name': 'db-prune-apply'}, self.values())
+        self.assertIn('1일 7시간 57분 5초', send.call_args.args[0])
+        self.assertIn(send.call_args.args[0], err.getvalue())
+
     def test_print_without_send_and_explicit_api_transport_avoids_duplicate(self):
         api = Mock()
         with patch('prune_completion.send_telegram') as send, contextlib.redirect_stderr(io.StringIO()) as err:

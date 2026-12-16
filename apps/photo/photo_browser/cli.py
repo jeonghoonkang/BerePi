@@ -67,6 +67,27 @@ def main(argv=None):
     show.add_argument('--file', required=True, help='DB 내부 상대 경로 (예: index.json)')
     show.add_argument('--limit', type=bounded_number(1, 1000), default=3, help='배열·JSONL 레코드 표시 개수')
     show.add_argument('--max-bytes', type=bounded_number(1, 1024 * 1024 * 1024), default=1024 * 1024, help='JSON 읽기 한도 바이트 (기본 1 MiB)')
+    metadata_review = commands.add_parser('db-metadata-review', help='과거 JSON 보존 필드 차이·예제 집계 및 핵심 동일 정리 계획 저장')
+    metadata_review.add_argument('--from-plan', required=True, help='historical_metadata_not_covered가 기록된 기존 prune SQLite')
+    metadata_review.add_argument('--resume', action='store_true')
+    metadata_review.add_argument('--examples', type=bounded_number(1, 20), default=3, help='필드·차이 유형별 과거·현재 예제 수')
+    metadata_apply = commands.add_parser('db-metadata-apply', help='검토한 핵심 동일 과거 JSON을 백업 보관 또는 영구 삭제')
+    metadata_apply.add_argument('--confirm', required=True, help='검토한 보고서 report_id')
+    metadata_apply.add_argument('--accept-metadata-loss', action='store_true', help='과거 태그·분류·경로 등 현재와 다른 정보 제외 승인')
+    metadata_apply.add_argument('--mode', choices=['backup', 'delete'], default='backup')
+    metadata_apply.add_argument('--backup-dir', help='DB·원본·managed 밖 백업 경로. report_id 하위에 저장')
+    metadata_purge = commands.add_parser('db-metadata-backup-purge', help='보관 기간이 지난 과거 JSON 백업만 삭제 (기본 미리보기)')
+    metadata_purge.add_argument('--older-than-days', type=bounded_number(1, 36500), default=30)
+    metadata_purge.add_argument('--confirm', help='생략하면 미리보기. report_id 지정 시 백업만 영구 삭제')
+    metadata_purge.add_argument('--server-stopped', action='store_true', help='실제 백업 삭제 전 현재 JSON·사진 매칭 검증을 위한 서버 정상 종료 허용')
+    metadata_purge.add_argument('--server-stop-timeout', type=bounded_number(1, 86400), default=120)
+    for command in (metadata_review, metadata_apply, metadata_purge):
+        command.add_argument('--report', required=True, help='DB·원본·managed 밖 메타데이터 보고서 SQLite 경로')
+        command.add_argument('--max-files', type=bounded_number(1, 1000000000))
+    for command in (metadata_review, metadata_apply):
+        command.add_argument('--server-stopped', action='store_true', help='서버 정상 종료 허용 및 오프라인 잠금')
+        command.add_argument('--server-stop-timeout', type=bounded_number(1, 86400), default=120)
+        command.add_argument('--max-seconds', type=refresh_interval, help='시간 한도 초. 사전 검사·단일 작업 시간만큼 초과할 수 있음')
     prune = commands.add_parser('db-prune-plan', help='현재 DB 정보와 소스·managed SHA-256을 검증해 과거 JSON 삭제 계획 생성')
     prune.add_argument('--plan', help='DB·원본·managed 밖의 새 SQLite 계획 파일')
     prune.add_argument('--count-only', action='store_true', help='JSON 파일 총 개수만 조회. 내용·해시 검사나 삭제·계획 생성 없이 종료 (--plan 생략 가능)')
@@ -231,6 +252,41 @@ def main(argv=None):
 def dispatch(args, parser, info, activity):
     from version_info import version_logging
     with version_logging(info, args.version_log_interval):
+        if args.command in {'db-metadata-review', 'db-metadata-apply', 'db-metadata-backup-purge'}:
+            import sqlite3
+            from prune_metadata import review_metadata, apply_metadata, purge_backups
+            from prune_memory import MemoryBudgetError
+            last_progress = [0.0]
+            def metadata_progress(phase, count, path):
+                if time.monotonic() - last_progress[0] >= 5:
+                    print(f'{phase}: {count:,} · {path}', file=sys.stderr, flush=True)
+                    last_progress[0] = time.monotonic()
+            try:
+                common = dict(max_files=args.max_files, progress=metadata_progress)
+                if args.command == 'db-metadata-review':
+                    result = review_metadata(args.db, args.from_plan, args.report, resume=args.resume,
+                                             examples=args.examples, stopped=args.server_stopped,
+                                             max_seconds=args.max_seconds, stop_timeout=args.server_stop_timeout, **common)
+                elif args.command == 'db-metadata-apply':
+                    result = apply_metadata(args.db, args.report, args.confirm, mode=args.mode,
+                                            backup_dir=args.backup_dir, accept_metadata_loss=args.accept_metadata_loss,
+                                            stopped=args.server_stopped, max_seconds=args.max_seconds,
+                                            stop_timeout=args.server_stop_timeout, **common)
+                else:
+                    result = purge_backups(args.db, args.report, older_than_days=args.older_than_days,
+                                           confirm=args.confirm, stopped=args.server_stopped,
+                                           stop_timeout=args.server_stop_timeout, **common)
+                activity.result = result
+                print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+                stop = result.get('last_stop') if args.command == 'db-metadata-review' else result.get('last_apply_stop')
+                return 130 if stop == 'interrupted' else 2 if stop else 0
+            except KeyboardInterrupt:
+                print('중단했습니다. 같은 보고서로 다시 실행하세요.', file=sys.stderr)
+                return 130
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, MemoryBudgetError) as exc:
+                activity.error = str(exc)
+                print('오류: ' + str(exc), file=sys.stderr)
+                return 1
         if args.command == 'db-retention':
             from retention import Retention
             from db_locks import LockBusyError
