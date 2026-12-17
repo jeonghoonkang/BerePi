@@ -64,6 +64,9 @@ def main(argv=None):
     audit.add_argument('--max-files', type=bounded_number(1, 1000000000), help='지정 개수까지만 부분 집계')
     audit.add_argument('--max-json-mib', type=bounded_number(1, 1024), default=32, help='현재 청크·인덱스 하나당 JSON 읽기 한도 MiB')
     audit.add_argument('--progress-interval', type=refresh_interval, default=5, help='진행 상황 stderr 출력 간격(초)')
+    photo_summary = commands.add_parser('db-photo-summary', help='현재 활성 사진 수와 참조 JSON 수·용량 집계')
+    photo_summary.add_argument('--max-json-mib', type=bounded_number(1, 1024), default=32,
+                               help='현재 인덱스·청크 하나당 JSON 읽기 한도 MiB')
     show = commands.add_parser('db-show', help='DB 내부 JSON/JSONL 내용·크기 미리보기 (읽기 전용)')
     show.add_argument('--file', required=True, help='DB 내부 상대 경로 (예: index.json)')
     show.add_argument('--limit', type=bounded_number(1, 1000), default=3, help='배열·JSONL 레코드 표시 개수')
@@ -365,7 +368,7 @@ def dispatch(args, parser, info, activity):
                 activity.error = str(exc)
                 print('오류: ' + str(exc), file=sys.stderr)
                 return 1
-        if args.command in {'db-audit', 'db-show'}:
+        if args.command in {'db-audit', 'db-show', 'db-photo-summary'}:
             # Do not construct Library or StorageUsage: inspection must not migrate,
             # create locks/caches, or launch a second traversal of a huge DB.
             try:
@@ -373,6 +376,16 @@ def dispatch(args, parser, info, activity):
                 if args.command == 'db-show':
                     result = inspect_json(args.db, args.file, args.limit, args.max_bytes)
                     print(json.dumps(result, ensure_ascii=False, indent=2))
+                    return 0
+                if args.command == 'db-photo-summary':
+                    result = DBAudit(args.db, args.max_json_mib * 1024 * 1024).photo_summary()
+                    photo_bytes = result['photo_json_bytes']
+                    current_bytes = result['current_json_bytes']
+                    print(f"활성 사진 DB 항목: {result['active_photo_count']:,}개\n"
+                          f"활성 사진을 담은 JSON: {result['photo_json_count']:,}개\n"
+                          f"해당 JSON 총용량: {human_bytes(photo_bytes)} ({photo_bytes:,} bytes)\n"
+                          f"현재 미디어 JSON 전체: {result['current_json_count']:,}개\n"
+                          f"현재 미디어 JSON 전체 용량: {human_bytes(current_bytes)} ({current_bytes:,} bytes)")
                     return 0
                 last_progress = [0.0]
                 def progress(phase, count, value):

@@ -49,6 +49,32 @@ class DBAuditTests(unittest.TestCase):
             code = main(['--db', str(self.db), *args])
         return code, out.getvalue(), errors.getvalue()
 
+    def test_photo_summary_counts_unique_active_photos_and_referenced_json_bytes(self):
+        mixed = self.put('media/mixed.json', {'items': [self.item('one'), self.item('three'),
+                         dict(self.item('video'), media_type='video')]})
+        video = self.put('media/video.json', {'items': [dict(self.item('other-video'), media_type='video')]})
+        self.put('media/unreferenced.json', b'not valid JSON')
+        self.put('index.json', {'chunks': [{'path': self.chunk}, {'path': 'media/mixed.json'},
+                                          {'path': 'media/video.json'}]})
+        photo_bytes = (self.db / self.chunk).stat().st_size + mixed.stat().st_size
+        current_bytes = photo_bytes + video.stat().st_size
+
+        with patch.object(DBAudit, 'scan', side_effect=AssertionError('must not scan the whole DB')):
+            code, out, errors = self.call('db-photo-summary')
+        self.assertEqual(code, 0, errors)
+        self.assertIn('활성 사진 DB 항목: 2개', out)
+        self.assertIn('활성 사진을 담은 JSON: 2개', out)
+        self.assertIn('현재 미디어 JSON 전체: 3개', out)
+        self.assertIn(f'({photo_bytes:,} bytes)', out)
+        self.assertIn(f'({current_bytes:,} bytes)', out)
+
+    def test_photo_summary_reports_missing_chunk_without_partial_totals(self):
+        (self.db / self.chunk).unlink()
+        code, out, errors = self.call('db-photo-summary')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '')
+        self.assertIn(self.chunk, errors)
+
     def test_classes_totals_manifest_references_and_contents(self):
         before = {str(path): path.read_bytes() for path in self.db.rglob('*') if path.is_file()}
         report = DBAudit(self.db).scan(top=2)

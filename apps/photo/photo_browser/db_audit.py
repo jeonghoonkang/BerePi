@@ -108,6 +108,40 @@ class DBAudit:
         if head in {'source-path-health', 'storage-usage', 'pair-history', 'source_comparisons'}: return 'monitoring'
         return 'metadata' if '/' not in relative else 'other'
 
+    def photo_summary(self):
+        """Count active photo IDs and the sizes of their current JSON chunks."""
+        if self.manifest is None:
+            raise ValueError(f"현재 index.json을 읽을 수 없습니다: {self.errors[0]['error']}")
+
+        photo_ids = set()
+        photo_json_count = photo_json_bytes = current_json_bytes = 0
+        for relative in sorted(self.current):
+            try:
+                data = self.read_bytes(relative)
+                page = json.loads(data)
+                if not isinstance(page, dict) or not isinstance(page.get('items'), list):
+                    raise ValueError('미디어 청크의 items가 올바르지 않습니다.')
+                has_photos = False
+                for item in page['items']:
+                    if not isinstance(item, dict):
+                        raise ValueError('미디어 항목이 객체가 아닙니다.')
+                    if item.get('media_type') == 'image' and item['lifecycle']['status'] == 'active':
+                        photo_ids.add(item['media_id'])
+                        has_photos = True
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise ValueError(f'현재 청크를 집계할 수 없습니다: {relative}: {exc}') from exc
+
+            current_json_bytes += len(data)
+            if has_photos:
+                photo_json_count += 1
+                photo_json_bytes += len(data)
+
+        if hashlib.sha256(self.read_bytes('index.json')).hexdigest() != self.index_fingerprint:
+            raise ValueError('집계 중 index.json이 변경되었습니다. 다시 실행하세요.')
+        return dict(active_photo_count=len(photo_ids), photo_json_count=photo_json_count,
+                    photo_json_bytes=photo_json_bytes, current_json_count=len(self.current),
+                    current_json_bytes=current_json_bytes)
+
     def contents(self, progress=None):
         summary = {'expected_chunks': len(self.current), 'read_chunks': 0, 'records': 0,
                    'active_items': 0, 'inactive_items': 0, 'media_types': Counter(),
