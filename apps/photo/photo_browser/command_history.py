@@ -124,7 +124,7 @@ def read_commands(db, limit=HISTORY_LIMIT):
     return {'directory': str(directory), 'items': items}
 
 
-def print_commands(db, limit=HISTORY_LIMIT, output_format='shell', empty_notice=True):
+def print_commands(db, limit=HISTORY_LIMIT, output_format='text', empty_notice=True):
     """Shared read-only history display for both executable entry points."""
     try:
         history = read_commands(db, limit)
@@ -133,10 +133,15 @@ def print_commands(db, limit=HISTORY_LIMIT, output_format='shell', empty_notice=
         return 1
     if empty_notice and not history['items']:
         print('저장된 실행 명령이 없습니다. 명령 기록 기능 적용 후 실행한 내역부터 조회할 수 있습니다.', file=sys.stderr)
-    if output_format == 'shell':
+    if output_format in {'text', 'shell'}:
         for item in history['items']:
             command = item['command']
-            print(command.get('replay_posix', command['command_posix']))
+            line = command.get('replay_posix', command['command_posix'])
+            if output_format == 'text':
+                started = item.get('time') or '시각 기록 없음'
+                line = f'[{started}] {line}'
+                line = line.replace('\r', r'\r').replace('\n', r'\n')
+            print(line)
     else:
         print(json.dumps(history, ensure_ascii=False, indent=2))
     return 0

@@ -83,7 +83,8 @@ class CommandHistoryTests(unittest.TestCase):
             rows = []
             for i in range(125):
                 command = capture_command(['--db', str(db), 'db-prune-status', '--plan', f'/tmp/{i}.sqlite'], __file__)
-                rows.append(json.dumps({'kind': 'cli', 'event': 'start', 'command': command}))
+                rows.append(json.dumps({'kind': 'cli', 'event': 'start', 'command': command,
+                                        'time': '2026-12-05T09:15:30+09:00'}))
             path = logs / '2026-12-05.jsonl'
             path.write_text('\n'.join(rows) + '\n')
             original = path.read_bytes()
@@ -93,6 +94,7 @@ class CommandHistoryTests(unittest.TestCase):
                 self.assertEqual(main(['--history']), 0)
             lines = out.getvalue().splitlines()
             self.assertEqual(len(lines), 100)
+            self.assertTrue(lines[0].startswith('[2026-12-05T09:15:30+09:00] '))
             self.assertIn('/tmp/124.sqlite', lines[0])
             self.assertIn('/tmp/25.sqlite', lines[-1])
             self.assertEqual(path.read_bytes(), original)
@@ -177,7 +179,7 @@ class CommandHistoryTests(unittest.TestCase):
             db = Path(folder) / 'db'
             for kind, name in [('cli', 'db-prune-plan'), ('server', 'serve')]:
                 remember_command(db, {'id': kind, 'kind': kind, 'name': name,
-                                      'command': {'command_posix': kind + '-test-command'}})
+                                      'command': {'command_posix': kind + '-test-command\ncontinued'}})
             path = history_directory(db) / 'command-history.sqlite'
             before = path.read_bytes()
             app_out, cli_out = io.StringIO(), io.StringIO()
@@ -189,7 +191,9 @@ class CommandHistoryTests(unittest.TestCase):
             with contextlib.redirect_stdout(cli_out):
                 self.assertEqual(main(['--db', str(db), '--history']), 0)
             self.assertEqual(app_out.getvalue(), cli_out.getvalue())
-            self.assertEqual(app_out.getvalue().splitlines(), ['server-test-command', 'cli-test-command'])
+            self.assertEqual(app_out.getvalue().splitlines(),
+                             [r'[시각 기록 없음] server-test-command\ncontinued',
+                              r'[시각 기록 없음] cli-test-command\ncontinued'])
             self.assertEqual(path.read_bytes(), before)
             self.assertFalse(db.exists())
 

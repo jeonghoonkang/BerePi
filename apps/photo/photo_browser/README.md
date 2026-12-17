@@ -2759,9 +2759,9 @@ python3 apps/photo/photo_browser/cli.py --history
 python3 apps/photo/photo_browser/cli.py --db /home/tinyos/devel/BerePi/apps/photo/photo_browser/db --history
 ```
 
-명령 히스토리는 `<DB 이름>.runtime-logs/command-history.sqlite`에 최근 **100개**만 보관하며, 101번째부터 가장 오래된 명령을 제거합니다. 첫 적용 시 기존 실행 로그의 최근 100개를 가져옵니다. `command-history --limit` 범위는 1~100입니다. 일별 실행 감사 로그(JSONL)는 별도 기록으로 기존 보존 방식을 유지합니다.
+명령 히스토리는 `<DB 이름>.runtime-logs/command-history.sqlite`에 실행 시작 날짜·시각과 명령을 같은 항목으로 최근 **100개**까지 보관합니다. 101번째부터 가장 오래된 명령을 제거합니다. 첫 적용 시 기존 실행 로그의 최근 100개를 가져옵니다. `command-history --limit` 범위는 1~100입니다. 일별 실행 감사 로그(JSONL)는 별도 기록으로 기존 보존 방식을 유지합니다.
 
-출력은 작업 디렉토리 이동과 실제 인수 전체를 포함한 명령입니다. 조회 자체는 기록하거나 실행하지 않습니다. `--history`는 하위 명령과 함께 사용하지 않으며, 아래 `command-history`의 `--limit`·`--format`은 상세 조회가 필요할 때 사용합니다. 이 옵션은 앱이 저장한 서버·CLI 실행 기록을 조회하며 부모 Bash의 메모리 내 히스토리 전체를 읽는 옵션은 아닙니다.
+`--history`와 `command-history --format text`는 항목마다 `[2026-12-18T09:15:30+09:00] cd ... && python3 ...`처럼 저장된 시작 시각과 명령을 한 줄로 표시합니다. 시각은 기록 당시 시간대 오프셋을 포함합니다. 시각이 없는 이전 항목은 `[시각 기록 없음]`으로 표시합니다. 명령만 복사해 실행하려면 `command-history --format shell`을 사용하세요. 조회 자체는 기록하거나 실행하지 않습니다. `--history`는 하위 명령과 함께 사용하지 않으며 `command-history`의 `--limit`·`--format`으로 상세 조회할 수 있습니다.
 
 `app.py`와 `cli.py`는 유효한 명령을 실행할 때 실제 Python 실행 파일·스크립트 경로·전체 인수를 stderr에 출력하고, DB 옆 `<DB 이름>.runtime-logs/YYYY-MM-DD.jsonl`의 시작·종료 기록에 `command` 객체로 저장합니다. DB prune은 진행 로그와 최종 결과의 `completion.command`에도 저장합니다. 기존 명령 그대로 사용할 수 있습니다.
 

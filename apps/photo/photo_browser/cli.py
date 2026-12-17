@@ -53,7 +53,8 @@ def main(argv=None):
     mode.add_argument('--watch', action='store_true', help='서버가 꺼진 동안 설정한 주기로 실행')
     command_history = commands.add_parser('command-history', help='DB별 최근 서버·CLI 실행 명령 조회 (조회 자체는 기록하지 않음)')
     command_history.add_argument('--limit', type=bounded_number(1, 100), default=100)
-    command_history.add_argument('--format', choices=['json', 'shell'], default='json', help='shell: 실제 인수로 재구성한 POSIX 명령만 출력')
+    command_history.add_argument('--format', choices=['json', 'shell', 'text'], default='json',
+                                 help='text: 시작 시각과 명령을 한 줄로 출력, shell: POSIX 명령만 출력')
     commands.add_parser('pair-history', help='소스·DB·관리 폴더 연결 변경 이력 조회 (최근 100건)')
     commands.add_parser('config', help='저장된 설정 조회')
     audit = commands.add_parser('db-audit', help='읽기 전용 DB 분류별 파일 수·JSON 내용 요약·용량 집계')
@@ -193,7 +194,7 @@ def main(argv=None):
     if args.history:
         if args.command is not None:
             parser.error('--history는 하위 명령 없이 단독 조회에 사용하세요.')
-        args.command, args.limit, args.format = 'command-history', 100, 'shell'
+        args.command, args.limit, args.format = 'command-history', 100, 'text'
     elif args.command is None:
         parser.error('실행할 하위 명령 또는 --history를 지정하세요.')
     if args.command == 'command-history':
