@@ -38,6 +38,7 @@ function setup() {
     setAnswer:() => {}, promptResponseDetails:() => '', selectedTargetLabel:() => '',
     rememberPromptExchange:async () => {}, refresh:async () => {},
   });
+  vm.runInContext(require('node:fs').readFileSync(require.resolve('./pdf_prompt.js'), 'utf8'), context);
   for (const [start,end] of [
     ['async function loadPromptTestModels(', 'function renderAutoTargetRows('],
     ['async function promptTestPayload(', 'async function rememberPromptExchange('],

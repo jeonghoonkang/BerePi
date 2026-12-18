@@ -3317,8 +3317,8 @@ INDEX_HTML = """<!doctype html>
       <div id="test_model_status" class="model-status" role="status"></div>
       <textarea id="test_prompt" placeholder="전송할 prompt">다른 내용 없이 ok 만 회신</textarea>
       <div id="test_paste_zone" class="clipboard-image-drop" tabindex="0">클릭 후 Ctrl+V / Cmd+V로 캡처 이미지를 붙여넣으세요. 프롬프트 입력란에서도 붙여넣을 수 있습니다.</div>
-      <label for="test_files">이미지·텍스트 파일 첨부 (최대 10개, 합계 20 MiB / UTF-8 텍스트)</label>
-      <input id="test_files" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,text/*,.txt,.md,.csv,.json,.log,.py,.js,.yaml,.yml">
+      <label for="test_files">PDF·이미지·텍스트 첨부 (최대 10개, PDF 외 합계 20 MiB)</label>
+      <input id="test_files" type="file" multiple accept=".pdf,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/*,.txt,.md,.csv,.json,.log,.py,.js,.yaml,.yml">
       <button type="button" onclick="readPromptClipboard()">클립보드 이미지 가져오기</button>
       <button type="button" onclick="clearPromptAttachments()">첨부 모두 지우기</button>
       <div id="test_attachments" aria-live="polite"></div>
@@ -3496,6 +3496,7 @@ INDEX_HTML = """<!doctype html>
   </section>
 </main>
 <script src="/connection_monitor.js"></script>
+<script src="/pdf_prompt.js"></script>
 <script src="/response_renderer.js"></script>
 <script>
 let state = {};
@@ -3757,8 +3758,9 @@ let promptAttachments = [];
 function addPromptAttachments(files) {
   const incoming = Array.from(files);
   const all = [...promptAttachments.map(item => item.file), ...incoming];
-  if (all.length > 10 || all.reduce((sum, file) => sum + file.size, 0) > 20 * 1024 * 1024) throw new Error('첨부는 최대 10개, 합계 20 MiB까지 가능합니다.');
+  if (all.length > 10 || all.filter(file => !isPdf(file)).reduce((sum, file) => sum + file.size, 0) > 20 * 1024 * 1024) throw new Error('첨부는 최대 10개, PDF 외 합계 20 MiB까지 가능합니다.');
   for (const file of incoming) {
+    if (isPdf(file)) continue;
     if (!(file.type.startsWith('text/') || /^image\\/(png|jpeg|webp|gif)$/.test(file.type) || /\\.(txt|md|csv|json|log|py|js|yaml|yml)$/i.test(file.name))) throw new Error(`지원하지 않는 파일: ${file.name}`);
   }
   for (const file of incoming) promptAttachments.push({file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : ''});
@@ -3820,6 +3822,7 @@ async function promptTestPayload(clientId) {
   let prompt = document.getElementById('test_prompt').value;
   const images = [];
   for (const {file} of [...promptAttachments]) {
+    if (isPdf(file)) continue;
     if (file.type.startsWith('image/')) images.push((await imageData(file)).dataUrl);
     else {
       let text;
@@ -3830,6 +3833,7 @@ async function promptTestPayload(clientId) {
     }
   }
   if (!prompt.trim() && images.length) prompt = '첨부 이미지를 설명해 주세요.';
+  if (!prompt.trim() && promptAttachments.some(item => isPdf(item.file))) prompt = '첨부 문서를 설명해 주세요.';
   const payload = {client_id: clientId};
   if (images.length) payload.images = images;
   if (!promptHistoryEnabled() || !prompt.trim()) {
@@ -4592,7 +4596,7 @@ async function sendPrompt() {
   setAnswer('');
   document.getElementById('test_result').textContent = 'Running...';
   try {
-    const data = await api('/api/generate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const data = await sendPromptPages('/api/generate', payload);
     const elapsedSeconds = (performance.now() - startedAt) / 1000;
     document.getElementById('test_status').textContent = '완료';
     document.getElementById('test_elapsed').textContent = `${elapsedSeconds.toFixed(2)}s`;
@@ -4671,7 +4675,7 @@ async function compareAllPrompts() {
   document.getElementById('test_result').textContent = 'Running comparison...';
   document.getElementById('compareRows').innerHTML = '';
   try {
-    const data = await api('/api/compare', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const data = await sendPromptPages('/api/compare', payload);
     const elapsedSeconds = (performance.now() - startedAt) / 1000;
     const results = data.results || [];
     const successCount = results.filter(item => item.ok).length;
@@ -4951,7 +4955,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_path = urllib.parse.urlparse(self.path)
         request_path = parsed_path.path.rstrip("/") or "/"
-        if request_path in {"/connection_monitor.js", "/response_renderer.js", "/vendor/mermaid/mermaid.min.js"}:
+        if request_path in {"/connection_monitor.js", "/response_renderer.js", "/pdf_prompt.js", "/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs", "/vendor/mermaid/mermaid.min.js"}:
             body = (APP_DIR / request_path.lstrip("/")).read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/javascript; charset=utf-8")
