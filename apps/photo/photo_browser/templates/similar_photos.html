@@ -32,6 +32,19 @@
     <label><input id="similar-history" type="checkbox"> 원본 삭제 이력만 보기</label>
     <button id="similar-prev" disabled>이전</button><button id="similar-next" disabled>다음</button>
   </div>
+  <div class="tools">
+    <button id="similar-select-all">동일 원본 일괄 선택</button>
+    <button id="similar-clear">선택 해제</button>
+    <button id="similar-apply" disabled>선택 삭제</button>
+    <span id="similar-selected" role="status"></span>
+  </div>
+  <p id="similar-rule"></p>
+  <dialog id="similar-batch">
+    <h3 id="similar-question"></h3>
+    <p id="similar-warning"></p>
+    <ol id="similar-review"></ol>
+    <div class="tools"><button id="similar-back" autofocus>취소</button><button id="similar-proceed"></button></div>
+  </dialog>
   <p>사진을 누르면 새 창에서 열립니다. 일치한 소스 사진은 보관용으로 복사하며 이후 검색에서 같은 복사본을 재사용합니다. 유사 후보는 서로 다른 사진일 수 있으니 원본을 삭제하기 전에 직접 확인하세요.</p>
   <div id="similar-results"></div>
   <dialog id="similar-confirm">

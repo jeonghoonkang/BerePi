@@ -22,3 +22,16 @@
 #similar-keep {width:100%; margin-top:8px}
 #similar-error,#similar-victim,#similar-delete,.similar-grid button {color:#ffb5aa}
 #similar-survivor {color:#a4efc5}
+#tab-runs {padding:12px 16px; margin:0 0 18px; border:1px solid #394555; border-radius:10px; background:#151e29; line-height:1.6}
+#tab-runs strong {font-size:.94rem; font-weight:500}
+#tab-runs summary {color:#a4efc5; cursor:pointer; font-size:.9rem}
+#tab-runs ol {padding-left:22px; margin-bottom:0; font-size:.9rem}
+#similar-batch {width:min(92vw,800px); background:#17212d; color:#eef3fa; border:1px solid #66778b; border-radius:12px; padding:22px}
+#similar-batch::backdrop {background:#000a}
+#similar-review {max-height:42vh; overflow:auto; overflow-wrap:anywhere; white-space:pre-line}
+#similar-review li {padding:6px 0}
+#similar-results article:has(input:checked),#duplicates-list label:has(input:checked) {background:#203a38; outline:1px solid #a4efc5}
+#duplicates-list label {display:flex; align-items:center; gap:10px; padding:8px; flex-wrap:wrap}
+#duplicates-list label span {flex:1; min-width:min(100%,180px)}
+#similar-results label {padding:10px 0; cursor:pointer}
+#similar-warning,#similar-apply:not(:disabled),#duplicate-remove:not(:disabled) {color:#ffd38a}

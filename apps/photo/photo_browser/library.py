@@ -1513,7 +1513,8 @@ class Library:
                 remember(self.db, 'merge_preview', source_id, report, plan_id=report['plan_id'])
         return report
 
-    def trash(self, ids):
+    def trash(self, ids, *, duplicates_only=False, progress=None):
+        ids = set(ids)
         with self.writing():
             items = self.items()
             selected = [i for i in items if i['media_id'] in ids and i['lifecycle']['status'] == 'active']
@@ -1524,6 +1525,16 @@ class Library:
             paths = {l['path'] for i in selected for l in i['locations'] if l['role'] == 'managed'}
             shared = {l['path'] for i in items if i['media_id'] not in selected_ids and i['lifecycle']['status'] == 'active' for l in i['locations'] if l['role'] == 'managed'}
             entry = {'trash_id': uid(), 'created_at': now(), 'status': 'moving', 'media_ids': sorted(selected_ids), 'moves': []}
+            if duplicates_only:
+                if selected_ids != ids or len(ids) > 3000:
+                    raise ValueError('중복 목록이 변경되었습니다. 다시 조회하세요.')
+                remaining = {i.get('sha256') for i in items if i['media_id'] not in ids
+                             and i['lifecycle']['status'] == 'active'}
+                if any(not i.get('sha256') or i['sha256'] not in remaining for i in selected):
+                    raise ValueError('내용이 같은 파일을 그룹마다 하나 이상 남겨야 합니다.')
+                expected = {loc['path']: item['sha256'] for item in selected
+                            for loc in item['locations'] if loc['role'] == 'managed'}
+                entry['duplicates_only'] = True
             record = self.db / 'trash' / (entry['trash_id'] + '.json')
             for value in sorted(paths - shared):
                 path = self.local(value)
@@ -1534,15 +1545,22 @@ class Library:
                 target = root / '.trash' / entry['trash_id'] / path.relative_to(root)
                 if not target.resolve().is_relative_to(root / '.trash'):
                     raise ValueError('휴지통 경계 밖입니다.')
-                entry['moves'].append({'original': str(path), 'trash': str(target), 'sha256': digest(path), 'moved': False})
+                checksum = digest(path)
+                if duplicates_only and (str(path) != value or checksum != expected[value]):
+                    raise ValueError(f'관리 파일이 변경되었습니다. 다시 검사하세요. {path}')
+                entry['moves'].append({'original': str(path), 'trash': str(target), 'sha256': checksum, 'moved': False})
             atomic_json(record, entry)
             try:
-                for move in entry['moves']:
+                for position, move in enumerate(entry['moves'], 1):
                     path, target = Path(move['original']), Path(move['trash'])
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(path, target)
                     move['moved'] = True
-                    atomic_json(record, entry)
+                    # The full move list is already durable. Restore checks both paths.
+                    if not duplicates_only or position % 100 == 0:
+                        atomic_json(record, entry)
+                    if progress:
+                        progress(dict(processed=position, total=len(entry['moves'])))
                 for item in selected:
                     item['lifecycle'] = {'status': 'trashed', 'trash_entry_id': entry['trash_id']}
                 self.commit(items)
@@ -1557,18 +1575,21 @@ class Library:
     def trash_entries(self):
         return [read_json(p) for p in sorted((self.db / 'trash').glob('*.json'))]
 
-    def restore(self, trash_id):
+    def restore(self, trash_id, *, duplicates_only=False, progress=None):
         with self.writing():
             record = self.db / 'trash' / (component(trash_id) + '.json')
             entry = read_json(record)
             if not entry or entry['status'] not in {'trashed', 'moving', 'recovery_required', 'restoring'}:
                 raise ValueError('복원할 휴지통 항목이 없습니다.')
             root = self.local(self.config()['managed_root'])
+            if duplicates_only and not entry.get('duplicates_only'):
+                raise ValueError('중복 파일 휴지통 기록이 아닙니다.')
             # A shared managed file may have been moved by a later trash operation.
             items = self.items()
+            restored_ids = set(entry['media_ids'])
             recorded = {m['original'] for m in entry['moves']}
             for item in items:
-                if item['media_id'] not in entry['media_ids']:
+                if item['media_id'] not in restored_ids:
                     continue
                 for location in item['locations']:
                     if location['role'] != 'managed' or location['path'] in recorded or Path(location['path']).exists():
@@ -1591,13 +1612,15 @@ class Library:
                     raise ValueError('복원 파일 해시가 다릅니다.')
             entry['status'] = 'restoring'
             atomic_json(record, entry)
-            for move in entry['moves']:
+            for position, move in enumerate(entry['moves'], 1):
                 target, source = self.local(move['original']), self.local(move['trash'])
                 if source.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(source, target)
+                if progress:
+                    progress(dict(processed=position, total=len(entry['moves'])))
             for item in items:
-                if item['media_id'] in entry['media_ids']:
+                if item['media_id'] in restored_ids:
                     item['lifecycle'] = {'status': 'active'}
             self.commit(items)
             entry['status'] = 'restored'

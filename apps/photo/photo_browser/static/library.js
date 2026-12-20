@@ -27,6 +27,10 @@
   function jobLabel(status) {
     if (status.kind === 'source_folder_sync') return '하위 폴더 새 파일 스캔·병합';
     if (status.kind?.startsWith('duplicate_db_')) return '중복 DB 항목 정리';
+    if (status.kind === 'similar_remove') return '유사 사진 원본 삭제';
+    if (status.kind === 'similar_restore') return '유사 사진 원본 복원';
+    if (status.kind === 'duplicate_trash') return '중복 파일 삭제';
+    if (status.kind === 'duplicate_restore') return '중복 파일 복원';
     if (status.kind === 'similar_scan') return '유사 사진 찾기';
     if (status.kind === 'source_compare') return '소스 사진 비교';
     if (['merge', 'merge_preview'].includes(status.kind)) {
@@ -37,8 +41,8 @@
   }
   const stateNames = {queued:'대기', running:'실행 중', stopping:'중지 요청 · 저장 대기', stopped:'중지됨', blocked_low_space:'공간 부족 · 실행 안 함', paused_low_space:'공간 부족 · 일시 정지', completed:'완료', failed:'오류 · 중단', interrupted:'서버 재시작 · 중단'};
   const notify = message => { el('notice').textContent = message; };
-  async function api(path, method = 'GET', data) {
-    const response = await fetch(path, {method, cache: 'no-store', headers: {'Content-Type': 'application/json', 'X-Photo-Browser': '1'}, body: data === undefined ? undefined : JSON.stringify(data)});
+  async function api(path, method = 'GET', data, background = false) {
+    const response = await fetch(path, {method, cache: 'no-store', headers: {'Content-Type': 'application/json', 'X-Photo-Browser': '1', 'X-Photo-Tab': background ? 'background' : managedOnly ? 'managed' : 'library'}, body: data === undefined ? undefined : JSON.stringify(data)});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
     return result;
@@ -749,20 +753,106 @@
       el('trash-list').append(row);
     }
   }
-  async function loadDuplicates() {
-    const result = await api('api/duplicates'); el('duplicates-list').replaceChildren();
+  let duplicateRows = [], duplicatePaths = {}, duplicateSelection = new Set(), duplicateJob, duplicateUndo;
+  function duplicateButtons() {
+    const n = duplicateSelection.size;
+    el('duplicate-remove').textContent = '선택 삭제 · ' + n.toLocaleString() + '개';
+    el('duplicate-remove').disabled = !!duplicateJob || !n;
+    el('duplicate-reset').disabled = !!duplicateJob || !n;
+    el('duplicate-auto').disabled = !!duplicateJob || !duplicateRows.length;
+    el('duplicate-restore').hidden = !duplicateUndo;
+    el('duplicate-restore').disabled = !!duplicateJob;
+    el('duplicates-list').querySelectorAll('input').forEach(input => {
+      input.disabled = !!duplicateJob;
+      input.checked = duplicateSelection.has(input.value);
+    });
+  }
+  async function loadDuplicates(background = false) {
+    const result = await api('api/duplicates?paths=1', 'GET', undefined, background === true);
+    duplicateRows = result.exact;
+    duplicatePaths = result.paths;
+    duplicateSelection.clear();
+    const list = el('duplicates-list');
+    list.replaceChildren();
     for (const key of ['exact', 'candidates']) {
-      el('duplicates-list').append(make('h3', key === 'exact' ? '동일 파일' : '촬영 시각·위치 후보'));
-      for (const group of result[key]) {
-        const row = make('div', '', 'source-row'); row.append(make('p', group.sha256 || group.reason));
-        for (const id of group.members) row.append(action(id, async () => {
-          const item = await api(`api/library/${id}`); detail(item);
-        }));
-        el('duplicates-list').append(row);
-      }
-      if (!result[key].length) el('duplicates-list').append(make('p', '해당 항목이 없습니다.'));
+      list.append(make('h3', key === 'exact' ? '동일 파일' : '촬영 시각·위치 후보'));
+      let shown = 0;
+      const more = make('button', '다음 50개 그룹');
+      const append = () => {
+        for (const group of result[key].slice(shown, shown + 50)) {
+          const row = make('div', '', 'source-row');
+          row.append(make('p', group.sha256 || group.reason));
+          for (const id of group.members) {
+            const info = action(id, async () => detail(await api('api/library/' + encodeURIComponent(id))));
+            if (key === 'exact') {
+              const label = make('label'), check = make('input');
+              check.type = 'checkbox'; check.value = id;
+              check.onchange = () => {
+                if (!check.checked) duplicateSelection.delete(id);
+                else if (duplicateSelection.size >= 3000) el('duplicate-status').textContent = '최대 3,000개까지 선택할 수 있습니다.';
+                else if (group.members.every(other => other === id || duplicateSelection.has(other))) {
+                  el('duplicate-status').textContent = '각 그룹에서 한 항목은 남겨야 합니다.';
+                } else duplicateSelection.add(id);
+                duplicateButtons();
+              };
+              label.append(check, make('span', duplicatePaths[id] || id));
+              row.append(label);
+            }
+            row.append(info);
+          }
+          list.insertBefore(row, more);
+          shown++;
+        }
+        more.hidden = shown >= result[key].length;
+        duplicateButtons();
+      };
+      list.append(more);
+      more.onclick = append;
+      append();
+      if (!result[key].length) list.append(make('p', '해당 항목이 없습니다.'));
     }
   }
+  el('duplicate-auto').onclick = () => {
+    duplicateSelection.clear();
+    for (const group of duplicateRows) {
+      for (const id of group.members.slice(1)) {
+        if (duplicateSelection.size >= 3000) break;
+        duplicateSelection.add(id);
+      }
+      if (duplicateSelection.size >= 3000) break;
+    }
+    el('duplicate-status').textContent = '전체 그룹에서 첫 항목을 남기고 최대 3,000개를 선택했습니다.';
+    duplicateButtons();
+  };
+  el('duplicate-reset').onclick = () => { duplicateSelection.clear(); duplicateButtons(); };
+  async function duplicateAction(restore) {
+    const ids = Array.from(duplicateSelection);
+    const message = restore ? '방금 삭제한 중복 항목을 모두 복원할까요?' :
+      ids.length.toLocaleString() + '개를 휴지통으로 옮길까요? 소스 원본과 공유 관리 파일은 유지됩니다.\n' +
+      ids.slice(0, 8).map(id => duplicatePaths[id] || id).join('\n') + (ids.length > 8 ? '\n외 ' + (ids.length - 8) + '개' : '');
+    if (!confirm(message)) return;
+    const status = el('duplicate-status');
+    duplicateJob = true;
+    duplicateButtons();
+    try {
+      const started = await api(restore ? 'api/duplicates/trash/' + duplicateUndo + '/restore' :
+        'api/duplicates/trash', 'POST', restore ? {} : {ids});
+      let current;
+      do {
+        current = await api('api/jobs/' + started.job_id);
+        const p = current.progress;
+        status.textContent = (restore ? '복원 중' : '휴지통 이동 중') + (p ? ' · ' + p.processed + '/' + p.total : '…');
+        if (activeStates.includes(current.status)) await new Promise(resolve => setTimeout(resolve, 1000));
+      } while (activeStates.includes(current.status));
+      if (current.status !== 'completed') throw Error(current.error || '작업이 중단되었습니다. 휴지통을 확인하세요.');
+      duplicateUndo = restore ? null : current.result.trash_id;
+      status.textContent = current.result.count + (restore ? '개 복원 완료' : '개 삭제 완료 · 휴지통에서 복원 가능');
+      await loadDuplicates(true);
+    } catch (error) { status.textContent = error.message; }
+    finally { duplicateJob = false; duplicateButtons(); }
+  }
+  el('duplicate-remove').onclick = () => duplicateAction(false);
+  el('duplicate-restore').onclick = () => duplicateAction(true);
   async function loadDuplicateSources() {
     const status = el('duplicate-sources-status'), list = el('duplicate-sources-list');
     const button = el('find-duplicate-sources');

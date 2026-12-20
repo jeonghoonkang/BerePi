@@ -59,12 +59,14 @@
     el('summary-note').textContent = data.note;
     renderGroups();
   }
-  async function update(force = false) {
+  async function update(force = false, manual = false) {
     if (loading || !panel.open || document.hidden) return;
     loading = true; el('summary-refresh').disabled = true;
     if (!data) el('summary-status').textContent = '현재 DB의 모든 청크를 읽는 중…';
     try {
-      const response = await fetch(`api/library-summary${force ? '?refresh=1' : ''}`, {cache: 'no-store'});
+      const response = await fetch(`api/library-summary${force ? '?refresh=1' : ''}`, {
+        cache: 'no-store', headers: force || manual ? {'X-Photo-Tab':'library-summary'} : {}
+      });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
       data = result; render(); panel.removeAttribute('data-stale');
@@ -73,10 +75,10 @@
       panel.dataset.stale = 'true';
     } finally { loading = false; el('summary-refresh').disabled = false; }
   }
-  function poll() { clearTimeout(timer); if (!panel.open) return; update(); timer = setTimeout(poll, 5000); }
+  function poll(manual = false) { clearTimeout(timer); if (!panel.open) return; update(false, manual); timer = setTimeout(poll, 5000); }
   const toggle = el('summary-toggle');
   toggle.onclick = () => { panel.open = !panel.open; if (panel.open) panel.scrollIntoView({block: 'start'}); };
-  panel.addEventListener('toggle', () => { toggle.setAttribute('aria-expanded', String(panel.open)); poll(); });
+  panel.addEventListener('toggle', () => { toggle.setAttribute('aria-expanded', String(panel.open)); poll(true); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && panel.open) poll(); });
   window.addEventListener('pagehide', () => clearTimeout(timer));
   el('summary-refresh').onclick = () => update(true);

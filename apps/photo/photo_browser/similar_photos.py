@@ -336,7 +336,7 @@ class SimilarPhotos:
                                 managed=False, copy=str(self.copy_path(m)) if m['copied'] else None) for m in members]))
         return result
 
-    def verify(self, row, check_hash=True):
+    def source_path(self, row):
         source = self.sources().get(row['source'])
         path = Path(row['path'])
         managed = Path(self.library.config()['managed_root']).resolve()
@@ -344,40 +344,166 @@ class SimilarPhotos:
                 not path.is_relative_to(source['root']) or
                 (not source.get('recursive', True) and path.parent != Path(source['root'])) or
                 any(path.is_relative_to(p) for p in (self.library.db, managed, self.root)) or
-                path.suffix.lower() not in IMAGE_EXTENSIONS or
-                signature(path)[0] != row['signature'] or (check_hash and digest(path) != row['sha'])):
+                path.suffix.lower() not in IMAGE_EXTENSIONS):
+            raise ValueError('소스 경로 또는 등록 정보가 변경되었습니다.')
+        return path
+
+    def verify(self, row, check_hash=True):
+        path = self.source_path(row)
+        if signature(path)[0] != row['signature'] or (check_hash and digest(path) != row['sha']):
             raise ValueError('원본 경로 또는 내용이 변경되었습니다. 다시 검색하세요.')
         return path
 
     def remove(self, data):
         with self.library.writing(), self.connect() as db:
             selected, scope = self.selection(data.get('source_ids'))
-            rows = db.execute("""SELECT p.*,m.group_id,m.source FROM members m JOIN photos p USING(id)
-                WHERE scope=? AND id IN (?,?) AND deleted IS NULL""",
-                (scope, data['id'], data['keep'])).fetchall()
-            if len(rows) != 2 or rows[0]['group_id'] != rows[1]['group_id']:
-                raise ValueError('같은 그룹에 보존할 다른 원본이 필요합니다.')
-            victim, keep = sorted(rows, key=lambda row: row['id'] != data['id'])
-            if len(selected) > 1 and victim['source'] == keep['source']:
-                raise ValueError('다른 소스에서 보존할 원본을 선택하세요.')
-            if data.get('confirm_path') != victim['path'] or not similar(victim, keep):
-                raise ValueError('삭제 경로와 보존할 유사 사진을 다시 확인하세요.')
-            survivor = self.verify(keep)
-            original = self.verify(victim)
-            if not victim['copied']:
-                self.archive(db, victim)
-            backup = self.copy_path(victim)
-            backup_signature = signature(backup)[0]
-            if digest(backup) != victim['sha']:
-                raise ValueError('보관용 복사본 검증에 실패했습니다. 삭제하지 않습니다.')
-            if (signature(survivor)[0] != keep['signature'] or
-                    signature(original)[0] != victim['signature'] or original.resolve() != original):
-                raise ValueError('확인 중 파일이 변경되었습니다.')
-            if survivor.resolve() != survivor or signature(backup)[0] != backup_signature:
-                raise ValueError('확인 중 보존 경로가 변경되었습니다.')
-            db.execute('UPDATE photos SET deleted=? WHERE id=?', (now(), victim['id']))
+            return self.remove_one(db, selected, scope, data, exact_only=False)
+
+    def remove_one(self, db, selected, scope, data, exact_only):
+        rows = db.execute("""SELECT p.*,m.group_id,m.source FROM members m JOIN photos p USING(id)
+            WHERE scope=? AND id IN (?,?) AND deleted IS NULL""",
+            (scope, data['id'], data['keep'])).fetchall()
+        if len(rows) != 2 or rows[0]['group_id'] != rows[1]['group_id']:
+            raise ValueError('같은 그룹에 보존할 다른 원본이 필요합니다.')
+        victim, keep = sorted(rows, key=lambda row: row['id'] != data['id'])
+        if len(selected) > 1 and victim['source'] == keep['source']:
+            raise ValueError('다른 소스에서 보존할 원본을 선택하세요.')
+        if data.get('confirm_path') != victim['path'] or not similar(victim, keep):
+            raise ValueError('삭제 경로와 보존할 유사 사진을 다시 확인하세요.')
+        if exact_only and (not victim['sha'] or victim['sha'] != keep['sha']):
+            raise ValueError('일괄 삭제는 내용이 동일한 원본만 가능합니다.')
+        survivor = self.verify(keep)
+        original = self.verify(victim)
+        if not victim['copied']:
+            self.archive(db, victim)
+        backup = self.copy_path(victim)
+        backup_signature = signature(backup)[0]
+        if digest(backup) != victim['sha']:
+            raise ValueError('보관용 복사본 검증에 실패했습니다. 삭제하지 않습니다.')
+        if (signature(survivor)[0] != keep['signature'] or
+                signature(original)[0] != victim['signature'] or original.resolve() != original):
+            raise ValueError('확인 중 파일이 변경되었습니다.')
+        if survivor.resolve() != survivor or signature(backup)[0] != backup_signature:
+            raise ValueError('확인 중 보존 경로가 변경되었습니다.')
+        db.execute('UPDATE photos SET deleted=? WHERE id=?', (now(), victim['id']))
+        # A crash after unlink must still leave a durable restore record.
+        db.commit()
+        try:
             original.unlink()
-            return dict(deleted=str(original), copy=str(backup))
+        except OSError:
+            db.execute('UPDATE photos SET deleted=NULL WHERE id=?', (victim['id'],))
+            db.commit()
+            raise
+        return dict(deleted=str(original), copy=str(backup))
+
+    def restore_one(self, db, scope, data):
+        row = db.execute("""SELECT p.*,m.source FROM photos p JOIN members m USING(id)
+            WHERE m.scope IN (?,?) AND p.id=? AND p.deleted IS NOT NULL
+              AND m.source<>'@managed' AND p.copied=1""",
+            (scope, scope.removeprefix(SOURCE_SCOPE), data['id'])).fetchone()
+        if not row or data['confirm_path'] != row['path']:
+            raise ValueError('이 소스 조합에서 복원할 원본을 찾을 수 없습니다.')
+        target = self.source_path(row)
+        if target.exists() or target.is_symlink() or db.execute(
+                'SELECT 1 FROM photos WHERE path=? AND deleted IS NULL', (str(target),)).fetchone():
+            raise ValueError('복원 경로에 이미 파일 또는 활성 기록이 있습니다.')
+        source = self.copy_path(row)
+        if not source.is_file() or source.resolve() != source:
+            raise ValueError('보관용 복사본을 찾을 수 없습니다.')
+        if not target.parent.is_dir():
+            raise ValueError('원본 폴더 연결과 경로를 확인하세요.')
+        # Stage on the destination filesystem. Linking is atomic and never replaces
+        # a file created by someone else while the backup was being checked.
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+            staging = Path(out.name)
+        try:
+            shutil.copyfile(source, staging)
+            if digest(staging) != row['sha']:
+                raise ValueError('보관용 복사본의 해시가 다릅니다.')
+            mtime = int(row['signature'].split(':')[3])
+            os.utime(staging, ns=(mtime, mtime))
+            if self.source_path(row) != target:
+                raise ValueError('복원 중 원본 경로가 변경되었습니다.')
+            os.link(staging, target)
+        finally:
+            staging.unlink(missing_ok=True)
+        db.execute('UPDATE photos SET deleted=NULL,signature=? WHERE id=?',
+                   (signature(target)[0], row['id']))
+        db.commit()
+
+    def suggestions(self, ids, restore):
+        sources, scope = self.selection(ids)
+        with self.connect() as db:
+            if restore:
+                rows = db.execute("""SELECT DISTINCT p.id,p.path,p.deleted FROM members m JOIN photos p USING(id)
+                    WHERE m.scope IN (?,?) AND m.source<>'@managed' AND p.deleted IS NOT NULL
+                    AND p.copied=1 ORDER BY p.deleted DESC,p.id LIMIT 3000""",
+                    (scope, scope.removeprefix(SOURCE_SCOPE)))
+                return [dict(id=row['id'], confirm_path=row['path']) for row in rows]
+            # Stream exact groups from all pages. Retain the first source/path,
+            # and never nominate a same-source survivor for a multi-source search.
+            rows = db.execute("""WITH eligible AS (
+                    SELECT group_id FROM members JOIN photos USING(id)
+                    WHERE scope=? AND deleted IS NULL GROUP BY group_id
+                    HAVING count(*)>1 AND count(sha)=count(*) AND min(sha)=max(sha))
+                SELECT m.group_id,m.source,p.id,p.path FROM eligible JOIN members m USING(group_id)
+                    JOIN photos p USING(id) WHERE m.scope=? AND p.deleted IS NULL
+                    ORDER BY m.group_id,m.source,p.path""", (scope, scope))
+            result, keep = [], None
+            for row in rows:
+                if keep is None or keep['group_id'] != row['group_id']:
+                    keep = row
+                elif len(sources) == 1 or keep['source'] != row['source']:
+                    result.append(dict(id=row['id'], confirm_path=row['path'],
+                                       keep=keep['id'], keep_path=keep['path']))
+                    if len(result) == 3000:
+                        break
+            return result
+
+    def prepare_batch(self, data):
+        ids, items, action = data.get('source_ids'), data.get('items'), data.get('action')
+        selected, scope = self.selection(ids)
+        if action not in ('remove', 'restore') or not isinstance(items, list) or not 1 <= len(items) <= 3000:
+            raise ValueError('삭제 또는 복원할 원본을 1~3,000장 선택하세요.')
+        keys = ('id', 'confirm_path', 'keep') if action == 'remove' else ('id', 'confirm_path')
+        if any(not isinstance(item, dict) or any(not isinstance(item.get(k), str) or not item[k]
+                                                 for k in keys) for item in items):
+            raise ValueError('원본 선택 정보가 올바르지 않습니다.')
+        victims = {item['id'] for item in items}
+        if len(victims) != len(items) or (action == 'remove' and any(item['keep'] in victims for item in items)):
+            raise ValueError('선택이 중복되었거나 보존할 원본이 삭제 대상에 포함되어 있습니다.')
+
+        def run(progress, stopped):
+            state = dict(scope=scope, source_ids=ids, phase=action, processed=0, total=len(items),
+                         succeeded=0, failed=0, errors=[])
+            with self.library.writing(), self.connect() as db:
+                if self.selection(ids)[1] != scope:
+                    raise ValueError('소스 설정이 변경되었습니다.')
+                for item in items:
+                    if stopped():
+                        state['status'] = 'stopped'
+                        break
+                    state['current'] = item['confirm_path']
+                    progress(dict(state))
+                    try:
+                        if action == 'remove':
+                            self.remove_one(db, selected, scope, item, exact_only=True)
+                        else:
+                            self.restore_one(db, scope, item)
+                    except (OSError, ValueError) as exc:
+                        db.rollback()
+                        state['failed'] += 1
+                        if len(state['errors']) < 10:
+                            state['errors'].append(f"{item['confirm_path']} · {exc}")
+                    else:
+                        state['succeeded'] += 1
+                    state['processed'] += 1
+                    progress(dict(state))
+            state.pop('current', None)
+            if state['failed'] and 'status' not in state:
+                state['status'] = 'failed'
+            return state
+        return run, 'similar_' + action
 
     def preview(self, photo_id, small):
         with self.connect() as db:
@@ -427,3 +553,11 @@ def register_similar(app, library, launch, body):
     @app.post('/api/similar/remove')
     def similar_remove():
         return jsonify(store.remove(body()))
+
+    @app.get('/api/similar/selection')
+    def similar_selection():
+        return jsonify(items=store.suggestions(request.args.getlist('source'), request.args.get('history') == '1'))
+
+    @app.post('/api/similar/batch')
+    def similar_batch():
+        return launch(*store.prepare_batch(body()))

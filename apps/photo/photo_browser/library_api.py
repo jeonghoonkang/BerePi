@@ -95,6 +95,8 @@ def register_library(app, boundary, db):
             previous['warning'] = '서버가 재시작되었습니다. 이어하기 버튼으로 재개하세요.'
             atomic_json(path, previous)
         jobs[previous['job_id']] = previous
+    from tab_runs import JOBS, panel_for, register_tab_runs
+    record_tab_job = register_tab_runs(app, library.db, jobs)
     tickets = {}
 
     @app.after_request
@@ -115,7 +117,12 @@ def register_library(app, boundary, db):
             raise ValueError('올바른 미디어 ID 목록을 지정하세요.')
         return values
 
-    def launch(function, kind=None, source_id=None):
+    tracked_jobs = {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'category_merge',
+                    'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare',
+                    'similar_scan', 'similar_remove', 'similar_restore'}
+    progress_jobs = tracked_jobs | {'download', 'duplicate_trash', 'duplicate_restore'}
+
+    def launch(function, kind='verify', source_id=None):
         job_id = uid()
         stop = threading.Event()
         with guard:
@@ -123,6 +130,7 @@ def register_library(app, boundary, db):
                 raise ValueError('서버 재시작 또는 종료 중입니다. 새 작업을 시작할 수 없습니다.')
             active = [j for j in jobs.values() if j['status'] in {'queued', 'running', 'stopping'}]
             exclusive = {'source_path_repair', 'source_folder_sync', 'source_rename', 'source_update', 'source_cleanup', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'duplicate_db_preview', 'duplicate_db_cleanup', 'duplicate_db_undo', 'similar_scan'}
+            exclusive.update({'duplicate_trash', 'duplicate_restore', 'similar_remove', 'similar_restore'})
             if (kind in exclusive and active) or any(j.get('kind') in exclusive for j in active):
                 raise ValueError('실행 중인 작업이 있습니다. 작업이 완료되거나 중지된 뒤 다시 시도하세요.')
             if kind == 'merge' and any(j.get('kind') == 'merge' and j['status'] in {'queued', 'running', 'stopping'} for j in jobs.values()):
@@ -130,6 +138,7 @@ def register_library(app, boundary, db):
             if kind == 'scan' and any(j.get('source_id') == source_id and j['status'] in {'queued', 'running', 'stopping'} for j in jobs.values()):
                 raise ValueError('이 소스는 이미 스캔 중입니다.')
             jobs[job_id] = {'job_id': job_id, 'status': 'queued', 'kind': kind, 'source_id': source_id, 'created_at': now()}
+            jobs[job_id]['tab'] = 'folder' if request.path == '/api/folder-downloads' else panel_for(JOBS[kind][0])
             controls[job_id] = stop
             atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
         def run():
@@ -146,20 +155,23 @@ def register_library(app, boundary, db):
             with guard:
                 jobs[job_id]['status'] = 'stopping' if stop.is_set() else 'running'
                 jobs[job_id]['started_at'] = now()
+                record_tab_job(jobs[job_id])
                 atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
             from runtime_log import Activity
             activity = Activity(library.db, 'job', kind, job_id)
             try:
-                result = function(progress, stop.is_set) if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'download', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare', 'similar_scan'} else function()
+                result = function(progress, stop.is_set) if kind in progress_jobs else function()
                 if kind == 'merge' and result.get('unchanged_merge'):
                     result = {**result, 'operations': []}
-                update = {'status': result.get('status', 'completed') if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare', 'similar_scan'} else 'completed', 'result': result}
+                status = result.get('status', 'completed') if kind in tracked_jobs else 'completed'
+                update = {'status': status, 'result': result}
             except Exception as exc:
                 update = {'status': 'failed', 'error': str(exc)}
             activity.code = 0 if update['status'] == 'completed' else 1
             activity.finish(update['status'])
             with guard:
                 jobs[job_id].update(update, finished_at=now())
+                record_tab_job(jobs[job_id])
                 job_path = library.db / 'jobs' / (job_id + '.json')
                 atomic_json(job_path, jobs[job_id])
                 controls.pop(job_id, None)
@@ -414,7 +426,7 @@ def register_library(app, boundary, db):
     def stop_scan(job_id):
         with guard:
             job = jobs.get(job_id)
-            if not job or job.get('kind') not in {'source_folder_sync', 'scan', 'merge', 'category_merge', 'location_scan', 'similar_scan'}:
+            if not job or job.get('kind') not in {'source_folder_sync', 'scan', 'merge', 'category_merge', 'location_scan', 'similar_scan', 'similar_remove', 'similar_restore'}:
                 raise ValueError('중지할 스캔 또는 병합 작업이 없습니다.')
             if job['status'] in {'queued', 'running', 'stopping'}:
                 controls[job_id].set()
@@ -661,7 +673,37 @@ def register_library(app, boundary, db):
 
     @app.get('/api/duplicates')
     def duplicates():
-        return jsonify(library.duplicates())
+        result = library.duplicates()
+        if request.args.get('paths') == '1':
+            needed = {mid for group in result['exact'] for mid in group['members']}
+            paths = {}
+            for chunk in read_json(library.db / 'index.json', {}).get('chunks', []):
+                if not needed or ('media_ids' in chunk and needed.isdisjoint(chunk['media_ids'])):
+                    continue
+                for item in read_json(library.db / chunk['path'])['items']:
+                    if item['media_id'] in needed:
+                        origin = next((loc for loc in item['locations'] if loc['role'] == 'source'), {})
+                        paths[item['media_id']] = origin.get('path') or origin.get('uri') or item['name']
+            result['paths'] = paths
+        return jsonify(result)
+
+    @app.post('/api/duplicates/trash')
+    def trash_duplicates():
+        values = ids(body())
+        if not 1 <= len(values) <= 3000 or len(set(values)) != len(values):
+            raise ValueError('중복 파일을 1~3,000개 선택하세요.')
+
+        def move(progress, stopped):
+            entry = library.trash(values, duplicates_only=True, progress=progress)
+            return dict(trash_id=entry['trash_id'], count=len(entry['media_ids']))
+        return launch(move, 'duplicate_trash')
+
+    @app.post('/api/duplicates/trash/<trash_id>/restore')
+    def restore_duplicates(trash_id):
+        def recover(progress, stopped):
+            entry = library.restore(trash_id, duplicates_only=True, progress=progress)
+            return dict(trash_id=entry['trash_id'], count=len(entry['media_ids']))
+        return launch(recover, 'duplicate_restore')
 
     @app.get('/api/duplicate-sources')
     def duplicate_sources():

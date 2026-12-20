@@ -30,8 +30,93 @@
     el('limit').disabled = !!id;
     el('auto').disabled = !!id;
     el('stop').hidden = !id;
+    selectionTools();
     el('results').querySelectorAll('button').forEach(button => { button.disabled = !!id; });
   }
+  const marked = new Map();
+  let batch;
+  function selectionTools() {
+    const restore = el('history').checked;
+    el('selected').textContent = number(marked.size) + '장 선택 · 최대 3,000장';
+    el('select-all').textContent = restore ? '삭제 원본 일괄 선택' : '동일 원본 일괄 선택';
+    el('apply').textContent = restore ? '선택 복원…' : '선택 삭제…';
+    el('rule').textContent = restore ?
+      '원래 경로로 복원합니다. 이미 파일이 있으면 건너뜁니다. 일괄 선택은 최근 삭제한 원본부터 적용합니다.' :
+      '전체 결과에서 내용이 동일한 그룹만 일괄 선택합니다. 소스 ID와 경로 순으로 첫 원본을 남기고, 여러 소스에서는 그 소스 전체를 남깁니다. 삭제 후 원본 삭제 이력에서 복원할 수 있습니다.';
+    el('apply').disabled = el('clear').disabled = !!jobId || !marked.size;
+    el('select-all').disabled = !!jobId || !selected().length;
+    el('history').disabled = !!jobId;
+    el('results').querySelectorAll('input[type=checkbox]').forEach(box => {
+      box.checked = marked.has(box.value);
+      box.disabled = !!jobId;
+    });
+  }
+  function markControl(item, items) {
+    const label = make('label'), input = make('input');
+    input.type = 'checkbox';
+    input.value = item.id;
+    input.checked = marked.has(item.id);
+    input.disabled = !!jobId;
+    input.onchange = () => {
+      el('error').textContent = '';
+      if (!input.checked) marked.delete(item.id);
+      else if (marked.size >= 3000) el('error').textContent = '한 번에 최대 3,000장을 선택하세요.';
+      else {
+        marked.set(item.id, {id:item.id, confirm_path:item.path, group:items, source:item.source});
+        if (!item.deleted && !items.some(o => !marked.has(o.id))) {
+          marked.delete(item.id);
+          el('error').textContent = '그룹마다 원본 한 장 이상을 남겨야 합니다.';
+        }
+      }
+      selectionTools();
+    };
+    label.append(input, item.deleted ? ' 복원 선택' : ' 삭제 선택');
+    return label;
+  }
+  el('clear').onclick = () => { marked.clear(); selectionTools(); };
+  el('select-all').onclick = safe(async () => {
+    const token = generation, query = new URLSearchParams({history:el('history').checked ? '1' : '0'});
+    selected().forEach(id => query.append('source', id));
+    const result = await api('similar/selection?' + query);
+    if (token !== generation || jobId) return;
+    marked.clear();
+    result.items.forEach(item => marked.set(item.id, item));
+    if (!marked.size) el('error').textContent = '일괄 선택할 원본이 없습니다.';
+    selectionTools();
+  });
+  el('apply').onclick = safe(async () => {
+    const restore = el('history').checked;
+    const review = el('review');
+    review.replaceChildren();
+    const items = [];
+    for (const row of marked.values()) {
+      const {id, confirm_path} = row;
+      let {keep, keep_path} = row;
+      if (!restore && row.group) {
+        const survivor = row.group.find(o => !marked.has(o.id) &&
+          (page.selection.length === 1 || o.source !== row.source));
+        keep = survivor?.id; keep_path = survivor?.path;
+      }
+      if (!restore && (!keep || marked.has(keep))) {
+        throw Error('보존할 원본을 선택에서 빼세요. 여러 소스를 비교하면 다른 소스의 원본이 필요합니다. ' + confirm_path);
+      }
+      items.push({id, confirm_path, keep});
+      review.append(make('li', restore ? confirm_path : '삭제 · ' + confirm_path + '\n보존 · ' + keep_path));
+    }
+    batch = {action:restore ? 'restore' : 'remove', source_ids:selected(), items};
+    el('question').textContent = '선택한 원본 ' + number(items.length) + '장을 ' + (restore ? '복원할까요?' : '삭제할까요?');
+    el('warning').textContent = restore ? '기존 파일은 덮어쓰지 않습니다. 복원할 공간과 원본 폴더 연결을 확인하세요.' :
+      '아래 소스 파일을 실제로 삭제합니다. 보관용 복사본을 검증한 뒤 삭제하며 관리 파일은 유지합니다.';
+    el('proceed').textContent = number(items.length) + (restore ? '장 복원' : '장 삭제');
+    el('batch').showModal();
+  });
+  el('back').onclick = () => el('batch').close();
+  el('proceed').onclick = safe(async () => {
+    el('batch').close();
+    const job = await api('similar/batch', batch);
+    marked.clear();
+    display({...job, status:'queued', progress:{phase:batch.action, total:batch.items.length, processed:0}});
+  });
   function confirmRemoval(item, items) {
     pending = {id: item.id, confirm_path: item.path, source_ids: page.selection};
     el('victim').textContent = item.path;
@@ -47,7 +132,7 @@
     keep.onchange();
     el('confirm').showModal();
   }
-  function card(item, items) {
+  function card(item, items, exact) {
     const box = make('article');
     const link = make('a');
     link.href = 'api/similar/' + item.id + '/file';
@@ -62,6 +147,7 @@
     if (item.copy) details.append(make('summary', '보관용 복사본 경로'), make('small', item.copy));
     else details.hidden = true;
     box.append(link, make('strong', item.source), make('p', item.path), details);
+    if ((item.deleted && item.copy) || (exact && !el('history').checked)) box.append(markControl(item, items));
     if (item.deleted) {
       box.append(make('small', '원본 삭제 · ' + new Date(item.deleted).toLocaleString('ko-KR')));
     } else if (!el('history').checked) {
@@ -90,7 +176,7 @@
       const more = make('button');
       function appendItems() {
         for (const item of items.slice(shown, shown + 24)) {
-          row.append(card(item, items));
+          row.append(card(item, items, exact));
           shown++;
         }
         more.textContent = '경로 더 보기 · 남은 ' + number(items.length - shown) + '장';
@@ -151,6 +237,15 @@
     return title + ' ' + number(done) + ' / ' + number(total) + '장 (' + percent + '%)';
   }
   function showProgress(p, active) {
+    if (['remove', 'restore'].includes(p.phase)) {
+      el('overall').hidden = true;
+      el('batch-label').hidden = el('progress').hidden = false;
+      el('batch-label').textContent = progressText(p.phase === 'remove' ? '원본 삭제' : '원본 복원', p.processed, p.total);
+      el('progress').max = p.total;
+      el('progress').value = p.processed;
+      el('current').textContent = active ? p.current || '' : '';
+      return;
+    }
     const comparing = p.phase === 'compare';
     const overall = comparing && p.found > 0;
     el('overall').hidden = !overall;
@@ -196,6 +291,10 @@
         ...(p.total ? [] : ['이번 검사 대상 없음']),
         '일치 추가 ' + number(p.matched) + '장', '남은 사진 ' + number(p.remaining) + '장');
     }
+    if (['remove','restore'].includes(p.phase)) {
+      summary.push('성공 ' + number(p.succeeded || 0) + '장', '실패 ' + number(p.failed || 0) + '장');
+      if (p.errors?.length) el('error').textContent = p.errors.join('\n');
+    }
     if (p.invalid) summary.push('이미지 읽기 실패 ' + number(p.invalid) + '장');
     el('state').textContent = summary.join(' · ');
     showProgress(p, active);
@@ -207,12 +306,16 @@
     const job = await api('jobs/' + jobId);
     if (job.job_id !== jobId) return;
     display(job);
-    if (!jobId) await load();
+    if (!jobId) {
+      await load();
+      if (job.result?.errors?.length) el('error').textContent = job.result.errors.join('\n');
+    }
   });
   const open = safe(async () => {
     clearTimeout(timer);
+    marked.clear();
     await load(0, true);
-    const job = (await api('jobs?limit=100')).items.find(item => item.kind === 'similar_scan' &&
+    const job = (await api('jobs?limit=100')).items.find(item => ['similar_scan','similar_remove','similar_restore'].includes(item.kind) &&
       (['queued', 'running', 'stopping'].includes(item.status) ||
         (page.scope && (item.result || item.progress)?.scope === page.scope)));
     if (job) display(job);
@@ -227,6 +330,7 @@
     else open();
   }).observe(el('panel'), {attributes: true, attributeFilter: ['hidden']});
   el('sources').onchange = safe(async () => {
+    marked.clear();
     busy(jobId);
     el('state').textContent = '';
     showRemaining(null);
@@ -243,19 +347,22 @@
         source_ids, limit: Number(el('limit').value), auto_continue: el('auto').checked
       });
       page.remaining = null;
+      marked.clear();
       el('history').checked = false;
       display({...job, status: 'queued', progress: {source_ids}});
     } finally { busy(jobId); }
   });
   el('stop').onclick = safe(async () => display(await api('jobs/' + jobId + '/stop', {})));
   el('reload').onclick = open;
-  el('history').onchange = safe(() => load());
+  el('history').onchange = safe(() => { marked.clear(); selectionTools(); return load(); });
   el('prev').onclick = safe(() => load(Math.max(0, page.offset - page.limit)));
   el('next').onclick = safe(() => load(page.offset + page.limit));
   el('cancel').onclick = () => el('confirm').close();
   el('delete').onclick = safe(async () => {
     el('confirm').close();
     const result = await api('similar/remove', {...pending, keep: el('keep').value});
+    marked.clear();
+    selectionTools();
     el('state').textContent = '원본 삭제 완료 · 보관용 복사본 ' + result.copy;
     await load(page.offset);
   });
