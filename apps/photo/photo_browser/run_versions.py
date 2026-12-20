@@ -103,6 +103,11 @@ def remember(db, kind, source_id, result, **ids):
         result['warning'] = ((result.get('warning') or '') + ' 작업 기록 정리 보류 · ' + str(exc)).strip()
 
 
+def job_order(job):
+    order = job.get('sequence')
+    return (order if type(order) is int else 0, job['created_at'])
+
+
 def trim_jobs(db, jobs, latest):
     """The caller owns the jobs lock. Explicit TXT archives have independent lives."""
     result = latest.get('result') or {}
@@ -113,7 +118,7 @@ def trim_jobs(db, jobs, latest):
     versions = result.get('history_versions', [version])
     previous = sorted((j for j in jobs.values() if j is not latest and j.get('kind') == latest['kind']
                        and j['status'] == 'completed' and (j.get('result') or {}).get('history_scope') == scope),
-                      key=lambda job: job['created_at'], reverse=True)
+                      key=job_order, reverse=True)
     kept = {version}
     for job in previous:
         other = job['result'].get('content_version')

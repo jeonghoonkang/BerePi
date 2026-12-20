@@ -1,4 +1,5 @@
 """Small, persistent execution summaries independent of full job retention."""
+import time
 from threading import Lock
 
 from flask import g, jsonify, request
@@ -86,7 +87,20 @@ def job_progress(job):
     return None
 
 
-def register_tab_runs(app, db, jobs, guard):
+def scan_timing(job, starts):
+    latest = job.get('result') or job.get('progress') or {}
+    fields = {k: latest[k] for k in ('run_id', 'scope_run', 'result_version', 'clock_warning') if k in latest}
+    start = starts.get(job['job_id'])
+    if start is not None:
+        fields['elapsed_ms'] = (time.monotonic_ns() - start) // 1_000_000
+    if 'elapsed_ms' in job:
+        fields['elapsed_ms'] = job['elapsed_ms']
+    if 'elapsed_ms' in (job.get('result') or {}):
+        fields['elapsed_ms'] = latest['elapsed_ms']
+    return fields
+
+
+def register_tab_runs(app, db, jobs, guard, scan_starts):
     path = db / 'tab-runs.json'
     lock = Lock()
     try:
@@ -115,9 +129,19 @@ def register_tab_runs(app, db, jobs, guard):
             counters = job_progress(run)
             if counters:
                 item['progress'] = counters
-            rows = [r for r in history.get(panel, []) if r['id'] != item['id']]
-            rows.append(item)
-            history[panel] = sorted(rows, key=lambda r: r['started_at'], reverse=True)[:5]
+            if run.get('kind') == 'similar_scan':
+                item.update(scan_timing(run, scan_starts))
+            previous = history.get(panel, [])
+            rows = [r for r in previous if r['id'] != item['id']]
+            if panel == 'similar':
+                # Keep insertion order on disk. An old job loaded at startup must
+                # never displace a newer entry whose full report has been retired.
+                index = next((i for i, r in enumerate(previous) if r['id'] == item['id']), 0)
+                rows.insert(index, item)
+                history[panel] = rows[:5]
+            else:
+                rows.append(item)
+                history[panel] = sorted(rows, key=lambda r: r['started_at'], reverse=True)[:5]
             if save:
                 persist()
 
@@ -131,8 +155,12 @@ def register_tab_runs(app, db, jobs, guard):
         for item in rows:
             if item['status'] in ('queued', 'running', 'stopping'):
                 item['status'] = 'interrupted'
-    for job in jobs.values():
+    from run_versions import job_order
+    saved_similar = {row['id'] for row in history.get('similar', [])}
+    for job in sorted(jobs.values(), key=job_order):
         if job.get('kind') in JOBS:
+            if saved_similar and JOBS[job['kind']][0] == 'similar' and job['job_id'] not in saved_similar:
+                continue
             job_record(job, False)
 
     @app.before_request
@@ -170,6 +198,8 @@ def register_tab_runs(app, db, jobs, guard):
                     job = jobs.get(row['id'])
                     if job and job['status'] in ('queued', 'running', 'stopping'):
                         row = dict(row, status=job['status'], progress=job_progress(job))
+                        if job.get('kind') == 'similar_scan':
+                            row.update(scan_timing(job, scan_starts))
                     snapshot[panel].append(row)
             response = jsonify(snapshot)
             response.headers['X-Photo-Server-Time'] = now()

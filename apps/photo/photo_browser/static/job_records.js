@@ -24,12 +24,17 @@
     const start = Date.parse(status.kind === 'merge' ? firstMerge || started : started);
     const end = active(status.status) ? currentTime : Date.parse(status.finished_at);
     if (status.status !== 'queued' && Number.isFinite(start) && Number.isFinite(end)) {
-      let seconds = Math.max(0, Math.floor((end - start) / 1000));
+      const sampled = Date.parse(status.server_time);
+      const live = active(status.status) && Number.isFinite(sampled) ? Math.max(0, currentTime - sampled) : 0;
+      const duration = Number.isFinite(status.elapsed_ms) ? status.elapsed_ms + live : end - start;
+      let seconds = Math.max(0, Math.floor(duration / 1000));
       const days = Math.floor(seconds / 86400); seconds %= 86400;
       const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);
       const durationLabel = active(status.status) ? '경과 시간' : '소요 시간';
       parts.push(`${durationLabel}: ${days ? days + '일 ' : ''}${String(hours).padStart(2, '0')}시간 ${String(minutes).padStart(2, '0')}분 ${String(seconds % 60).padStart(2, '0')}초`);
     }
+    if (status.run_id) parts.unshift('검색 #' + status.run_id + (status.result_version ? ' · 결과 v' + status.result_version : ''));
+    if (status.clock_warning) parts.push(status.clock_warning);
     return parts.join(' · ');
   }
   function createArchiveControls(request) {

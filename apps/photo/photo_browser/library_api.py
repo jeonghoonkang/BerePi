@@ -95,8 +95,12 @@ def register_library(app, boundary, db):
             previous['warning'] = '서버가 재시작되었습니다. 이어하기 버튼으로 재개하세요.'
             atomic_json(path, previous)
         jobs[previous['job_id']] = previous
-    from tab_runs import JOBS, panel_for, register_tab_runs
-    record_tab_job = register_tab_runs(app, library.db, jobs, guard)
+    from itertools import count
+    from tab_runs import JOBS, panel_for, register_tab_runs, scan_timing
+    # Keep new jobs ordered across restarts, even after a server-clock rollback.
+    sequence = count(max((j['sequence'] for j in jobs.values() if type(j.get('sequence')) is int), default=0) + 1)
+    scan_starts = {}
+    record_tab_job = register_tab_runs(app, library.db, jobs, guard, scan_starts)
     tickets = {}
 
     @app.after_request
@@ -122,8 +126,8 @@ def register_library(app, boundary, db):
                     'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup'}
     progress_jobs = tracked_jobs | {'download', 'duplicate_trash', 'duplicate_restore'}
 
-    def launch(function, kind='verify', source_id=None):
-        job_id = uid()
+    def launch(function, kind='verify', source_id=None, job_id=None):
+        job_id = job_id or uid()
         stop = threading.Event()
         with guard:
             if restart.pending or restart.stopping:
@@ -137,7 +141,7 @@ def register_library(app, boundary, db):
                 raise ValueError('이미 병합 작업이 실행 중입니다.')
             if kind == 'scan' and any(j.get('source_id') == source_id and j['status'] in {'queued', 'running', 'stopping'} for j in jobs.values()):
                 raise ValueError('이 소스는 이미 스캔 중입니다.')
-            jobs[job_id] = {'job_id': job_id, 'status': 'queued', 'kind': kind, 'source_id': source_id, 'created_at': now()}
+            jobs[job_id] = {'job_id': job_id, 'sequence': next(sequence), 'status': 'queued', 'kind': kind, 'source_id': source_id, 'created_at': now()}
             jobs[job_id]['tab'] = 'folder' if request.path == '/api/folder-downloads' else panel_for(JOBS[kind][0])
             controls[job_id] = stop
             atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
@@ -155,6 +159,8 @@ def register_library(app, boundary, db):
             with guard:
                 jobs[job_id]['status'] = 'stopping' if stop.is_set() else 'running'
                 jobs[job_id]['started_at'] = now()
+                if kind == 'similar_scan':
+                    scan_starts[job_id] = time.monotonic_ns()
                 record_tab_job(jobs[job_id])
                 atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
             from runtime_log import Activity
@@ -171,6 +177,9 @@ def register_library(app, boundary, db):
             activity.finish(update['status'])
             with guard:
                 jobs[job_id].update(update, finished_at=now())
+                if kind == 'similar_scan':
+                    jobs[job_id].update(scan_timing(jobs[job_id], scan_starts))
+                    scan_starts.pop(job_id, None)
                 record_tab_job(jobs[job_id])
                 job_path = library.db / 'jobs' / (job_id + '.json')
                 atomic_json(job_path, jobs[job_id])
@@ -368,6 +377,8 @@ def register_library(app, boundary, db):
 
     def job_with_clock(job):
         value = {**job, 'server_time': now()}
+        if job.get('kind') == 'similar_scan':
+            value.update(scan_timing(job, scan_starts))
         if job.get('kind') == 'merge':
             detail = job.get('result') or job.get('progress') or {}
             if detail.get('merge_started_at'):
@@ -417,7 +428,8 @@ def register_library(app, boundary, db):
     @app.get('/api/jobs')
     def job_list():
         with guard:
-            ordered = sorted(jobs.values(), key=lambda j: j['created_at'], reverse=True)
+            from run_versions import job_order
+            ordered = sorted(jobs.values(), key=job_order, reverse=True)
             limit = min(100, max(1, int(request.args.get('limit', 30))))
             offset = max(0, int(request.args.get('offset', 0)))
             return jsonify(items=[job_with_clock(j) for j in ordered[offset:offset + limit]], total=len(ordered), offset=offset, limit=limit)

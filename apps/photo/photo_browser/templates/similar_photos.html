@@ -29,6 +29,18 @@
     <button id="similar-stop" hidden>중지하고 저장</button>
     <button id="similar-reload">다시 불러오기</button>
   </div>
+  <details id="similar-runs">
+    <summary>검색 실행 기록 · <span id="similar-run-count">불러오는 중</span></summary>
+    <p>실행 번호순으로 표시합니다. 같은 소스 조합에서 결과가 그대로면 버전은 유지됩니다. 기록 기능 적용 이후의 검색만 집계합니다. 이전 기록을 열어도 현재 사진과 삭제 대상은 바뀌지 않습니다.</p>
+    <div class="tools">
+      <label><input type="checkbox" id="similar-runs-all"> 모든 소스 조합</label>
+      <button id="similar-runs-latest">최신 기록</button>
+      <button id="similar-runs-newer" disabled>더 최근 기록</button>
+      <button id="similar-runs-older" disabled>더 오래된 기록</button>
+    </div>
+    <p id="similar-runs-error" role="alert"></p>
+    <div id="similar-run-list"></div>
+  </details>
   <p id="similar-remaining" role="status" hidden></p>
   <p id="similar-timing" hidden></p>
   <div id="similar-state" role="status"></div>

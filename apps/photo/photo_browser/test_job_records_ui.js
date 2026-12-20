@@ -38,6 +38,11 @@ async function main() {
   assert.match(timingText({...job, status: 'queued', started_at: undefined}, Date.now()), /시작 시각: 대기 중/);
   assert.doesNotMatch(timingText({...job, kind: 'merge', status: 'queued', merge_started_at: job.started_at}, Date.now()), /경과 시간/);
   assert.match(timingText({status: 'failed'}, Date.now()), /종료 시각: 기록 없음/);
+  const skew = {...running, started_at:'2030-01-01T00:00:00Z', server_time:'2026-01-01T00:00:00Z',
+    run_id:10, elapsed_ms:4000};
+  assert.match(timingText(skew, Date.parse(skew.server_time)+2000), /검색 #10.*경과 시간: 00시간 00분 06초/);
+  assert.match(timingText({...skew, status:'completed', result_version:3, clock_warning:'시각 확인',
+    finished_at:skew.server_time}, 0), /결과 v3.*소요 시간: 00시간 00분 04초.*시각 확인/);
   const resumed = timingText({...job, kind: 'merge', merge_started_at: '2026-11-01T00:00:00Z'}, Date.now());
   assert.match(resumed, /최초 병합 시작/);
   assert.match(resumed, /1일 01시간 02분 03초/);

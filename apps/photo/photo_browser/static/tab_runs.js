@@ -60,7 +60,11 @@
       if (!response.ok) throw Error();
       const data = await response.json();
       if (version !== revision) return;
-      clock = serverClock(response.headers.get('X-Photo-Server-Time'));
+      const sampled = response.headers.get('X-Photo-Server-Time');
+      clock = serverClock(sampled);
+      for (const row of data.similar || []) {
+        if (active(row) && Number.isFinite(row.elapsed_ms)) row.server_time = sampled;
+      }
       history = data;
       render();
     } catch {

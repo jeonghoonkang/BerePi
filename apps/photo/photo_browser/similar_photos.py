@@ -16,6 +16,7 @@ from PIL import Image, ImageChops, ImageOps, ImageStat
 
 from library import IMAGE_EXTENSIONS, digest, now
 from scan_engine import local_media_files
+import similar_runs
 
 
 # Keep legacy deletion records and photo features, but never resume a managed comparison.
@@ -79,7 +80,9 @@ def similar(left, right):
 
 
 class SimilarPhotos:
-    def __init__(self, library):
+    def __init__(self, library, version=None, job_id=None):
+        self.version = version
+        self.job_id = job_id
         self.library = library
         self.root = library.db.parent / 'similar_find'
         key = hashlib.sha256(str(library.db).encode()).hexdigest()[:16]
@@ -117,7 +120,7 @@ class SimilarPhotos:
         try:
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('PRAGMA journal_mode=WAL')
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + similar_runs.SCHEMA)
             with db:
                 yield db
         finally:
@@ -258,15 +261,28 @@ class SimilarPhotos:
             (SELECT m.id FROM members m JOIN photos p USING(id) LEFT JOIN inventory i ON i.path=p.path
              WHERE m.scope=? AND p.deleted IS NULL AND i.path IS NULL)""", (scope, scope))
 
+    @contextmanager
+    def scan_session(self, state, limit, auto_continue):
+        with self.library.writing(), self.connect() as db:
+            selected, scope = self.selection(state['source_ids'])
+            state['scope'] = scope
+            run = similar_runs.ScanRun(db, state, selected, limit, auto_continue, self.version, self.job_id,
+                                       self.library.config()['managed_root'])
+            try:
+                yield db, selected, scope, run
+                run.save(state, state.get('status', 'completed'))
+            except Exception as exc:
+                db.rollback()
+                run.save(state, 'failed', str(exc)[:1000])
+                raise
+
     def scan(self, ids, limit, progress, stopped, auto_continue=False):
         state = dict(phase='inventory', source_ids=ids, found=0, processed=0, matched=0)
         def check():
             if stopped():
                 raise Stopped
 
-        with self.library.writing(), self.connect() as db:
-            selected, scope = self.selection(ids)
-            state['scope'] = scope
+        with self.scan_session(state, limit, auto_continue) as (db, selected, scope, run):
             db.execute("INSERT OR REPLACE INTO settings VALUES('selection',?)", (json.dumps(ids),))
             db.commit()
             db.execute('CREATE TEMP TABLE inventory(path TEXT PRIMARY KEY,source TEXT,signature TEXT,size INTEGER)')
@@ -298,7 +314,7 @@ class SimilarPhotos:
                 def checkpoint():
                     db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',
                                ('remaining:' + scope, str(state['remaining'])))
-                    db.commit()
+                    run.save(state)
 
                 checkpoint()
                 progress(dict(state))
@@ -323,10 +339,18 @@ class SimilarPhotos:
                 rows = db.execute('''SELECT m.id, m.group_id FROM members m JOIN photos p USING(id)
                                      WHERE m.scope=? AND p.deleted IS NULL ORDER BY m.id''', (scope,))
                 state.update(history_scope=scope, content_version=fingerprint(tuple(row) for row in rows))
+                query, params = self.active_groups(scope, len(selected))
+                state['groups'] = db.execute('SELECT count(*) FROM (' + query + ')', params).fetchone()[0]
             state['invalid'] = db.execute("""SELECT count(*) FROM members JOIN photos USING(id)
                 WHERE scope=? AND error IS NOT NULL""", (scope,)).fetchone()[0]
             progress(dict(state))
             return state
+
+    @staticmethod
+    def active_groups(scope, source_count):
+        return ("""SELECT scope,group_id FROM members JOIN photos USING(id)
+                   WHERE scope=? AND deleted IS NULL GROUP BY group_id HAVING """ +
+                ('count(DISTINCT source)>1' if source_count > 1 else 'count(*)>1')), (scope,)
 
     def page(self, ids, offset, history):
         sources = self.sources()
@@ -352,10 +376,7 @@ class SimilarPhotos:
                         (SELECT 1 FROM members n WHERE n.scope=? AND n.id=m.id)))"""
                 params = (scope, scope.removeprefix(SOURCE_SCOPE), scope)
             else:
-                groups = """SELECT scope,group_id FROM members JOIN photos USING(id)
-                    WHERE scope=? AND deleted IS NULL GROUP BY group_id HAVING """ + (
-                    'count(DISTINCT source)>1' if len(selected) > 1 else 'count(*)>1')
-                params = (scope,)
+                groups, params = self.active_groups(scope, len(selected))
             result['total'] = db.execute('SELECT count(*) FROM (' + groups + ')', params).fetchone()[0]
             for row in db.execute(groups + ' ORDER BY scope,group_id LIMIT ? OFFSET ?', (*params, result['limit'], offset)):
                 members = db.execute("""SELECT id,source,path,sha,p.size,deleted,copied FROM members m JOIN photos p USING(id)
@@ -654,6 +675,23 @@ class SimilarPhotos:
 def register_similar(app, library, launch, body):
     store = SimilarPhotos(library)
 
+    if store.db.is_file():
+        try:
+            with library.writing(), store.connect() as db:
+                similar_runs.interrupt_unfinished(db)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            app.logger.warning('유사 사진 검색 기록 복구 보류 · %s', exc)
+
+    @app.get('/api/similar/runs')
+    def similar_history():
+        ids = request.args.getlist('source')
+        scope = store.selection(ids)[1] if ids else None
+        before = int(request.args['before']) if 'before' in request.args else None
+        after = int(request.args['after']) if 'after' in request.args else None
+        with store.connect() as db:
+            db.execute('BEGIN')
+            return jsonify(similar_runs.history(db, scope, before, after, int(request.args.get('limit', 10))))
+
     @app.get('/api/similar')
     def similar_page():
         offset = max(0, int(request.args.get('offset', 0)))
@@ -669,8 +707,10 @@ def register_similar(app, library, launch, body):
         auto_continue = data.get('auto_continue', False)
         if not isinstance(auto_continue, bool):
             raise ValueError('자동 이어서 검사 설정을 확인하세요.')
-        return launch(lambda progress, stopped: store.scan(ids, limit, progress, stopped, auto_continue),
-                      'similar_scan')
+        job_id = uuid.uuid4().hex
+        scanner = SimilarPhotos(library, app.config.get('PHOTO_BROWSER_VERSION'), job_id)
+        return launch(lambda progress, stopped: scanner.scan(ids, limit, progress, stopped, auto_continue),
+                      'similar_scan', job_id=job_id)
 
     @app.get('/api/similar/<photo_id>/file')
     def similar_file(photo_id):

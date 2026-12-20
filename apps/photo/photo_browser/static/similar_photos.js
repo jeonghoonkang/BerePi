@@ -227,6 +227,71 @@
     if (!page.groups.length && offset) return load(Math.max(0, Math.floor((page.total - 1) / page.limit) * page.limit));
     render();
   }
+  let runsRequest = 0, runsPage, runningScan;
+  function runRow(run) {
+    const {formatTime} = window.photoBrowserJobRecords;
+    const box = make('details');
+    const status = {running:'진행 중', stopped:'중지', failed:'실패', interrupted:'중단',
+      completed:run.remaining ? '회차 완료' : '완료'}[run.status] || run.status;
+    const names = run.sources.map(s => s.source_id).join(', ');
+    const summary = ['#' + run.run_id, names + ' ' + number(run.scope_run) + '회차',
+      run.result_version ? '결과 v' + run.result_version : '결과 미확정', status, formatTime(run.started_at)];
+    if (run.clock_warning) summary.push('서버 시각 확인 필요');
+    box.append(make('summary', summary.join(' · ')));
+    const finished = run.finished_at ? '종료 ' + formatTime(run.finished_at) : '마지막 저장 ' + formatTime(run.updated_at);
+    box.append(make('p', '시작 ' + formatTime(run.started_at) + ' · ' + finished +
+      ' · ' + (run.finished_at ? '소요 ' : '저장 시점까지 ') + (run.elapsed_ms / 1000).toFixed(3) + '초'));
+    const counters = {found:'발견', unchanged:'기존', processed:'이번 처리', matched:'일치 추가',
+      remaining:'남은 사진', invalid:'읽기 실패', groups:'결과 그룹'};
+    box.append(make('p', Object.entries(counters).filter(([key]) => run[key] != null)
+      .map(([key, label]) => label + ' ' + number(run[key])).join(' · ')));
+    for (const source of run.sources) box.append(make('p', source.source_id + ' · ' + source.root +
+      (source.recursive ? ' · 하위 폴더 포함' : '')));
+    if (run.managed_root) box.append(make('p', '관리 폴더 (비교 제외) · ' + run.managed_root));
+    if (run.previous_run_id) box.append(make('p', '같은 조합의 직전 검색 #' + run.previous_run_id));
+    const software = run.software;
+    box.append(make('p', '검사 단위 ' + number(run.limit) + '장 · ' + (run.auto_continue ? '자동 이어서 검사' : '수동') +
+      ' · Photo Browser ' + software.version + (software.revision ? ' · ' + software.revision : '') +
+      (software.modified ? ' · 미커밋 변경 포함' : '')));
+    if (run.content_version) box.append(make('p', '결과 식별값 ' + run.content_version));
+    if (run.job_id) box.append(make('p', '작업 ID ' + run.job_id));
+    for (const warning of [run.clock_warning, run.error].filter(Boolean)) {
+      const node = make('p', warning);
+      node.className = 'run-warning';
+      box.append(node);
+    }
+    return box;
+  }
+  async function loadRuns(cursor = {}) {
+    const token = ++runsRequest;
+    const query = new URLSearchParams(cursor);
+    const ids = selected();
+    el('runs-all').disabled = !ids.length;
+    const all = el('runs-all').checked || !ids.length;
+    if (!all) ids.forEach(id => query.append('source', id));
+    el('runs-error').textContent = '';
+    el('runs-newer').disabled = el('runs-older').disabled = true;
+    try {
+      const data = await api('similar/runs?' + query);
+      if (token !== runsRequest) return;
+      runsPage = data;
+      const latest = !data.newer && data.items[0];
+      el('run-count').textContent = (all ? '전체 ' : '선택 조합 ') + number(data.total) + '회' +
+        (latest ? ' · 최근 #' + latest.run_id + (latest.result_version ? ' · 결과 v' + latest.result_version : '') : '');
+      el('run-list').replaceChildren(...data.items.map(runRow));
+      if (!data.total) el('run-list').append(make('p', '아직 저장된 검색 기록이 없습니다.'));
+      el('runs-newer').disabled = !data.newer;
+      el('runs-older').disabled = !data.older;
+    } catch (error) {
+      if (token !== runsRequest) return;
+      el('run-count').textContent = '조회 실패';
+      el('run-list').replaceChildren();
+      el('runs-error').textContent = error.message;
+    }
+  }
+  el('runs-older').onclick = () => loadRuns({before:runsPage.older});
+  el('runs-newer').onclick = () => loadRuns({after:runsPage.newer});
+  el('runs-latest').onclick = el('runs-all').onchange = () => loadRuns();
   function showRemaining(remaining) {
     const more = remaining > 0;
     el('remaining').hidden = !more;
@@ -296,6 +361,10 @@
     const p = job.result || job.progress || {};
     const active = ['queued', 'running', 'stopping'].includes(job.status);
     busy(active ? job.job_id : null);
+    if (active && job.kind === 'similar_scan' && p.run_id && runningScan !== p.run_id) {
+      runningScan = p.run_id;
+      loadRuns();
+    }
     showTiming(job, active);
     const labels = {queued: '대기 중', running: '검사 중', stopping: '중지 요청 중', stopped: '중지됨',
       completed: '완료', failed: '실패', interrupted: '서버 재시작으로 중단됨'};
@@ -304,6 +373,7 @@
     }
     showRemaining(active ? null : (job.result?.remaining ?? page?.remaining ?? p.remaining));
     const summary = [labels[job.status] || job.status];
+    if (p.run_id && !job.run_id) summary.push('검색 #' + p.run_id);
     if (p.source_ids) summary.push(p.source_ids.join(', '));
     if (p.phase === 'inventory') summary.push('파일 목록 확인 중 ' + number(p.found) + '장');
     if (p.phase === 'compare') {
@@ -337,6 +407,7 @@
     display(job);
     if (!jobId) {
       await load();
+      if (job.kind === 'similar_scan') loadRuns();
       if (job.result?.errors?.length) el('error').textContent = job.result.errors.join('\n');
     }
   });
@@ -344,6 +415,7 @@
     clearTimeout(timer);
     marked.clear();
     await load(0, true);
+    loadRuns();
     const job = (await api('jobs?limit=100')).items.find(item => ['similar_scan','similar_remove','similar_restore','similar_cleanup'].includes(item.kind) &&
       (['queued', 'running', 'stopping'].includes(item.status) ||
         item.kind === 'similar_cleanup' || (page.scope && (item.result || item.progress)?.scope === page.scope)));
@@ -367,6 +439,7 @@
     showRemaining(null);
     showProgress({}, false);
     el('results').replaceChildren();
+    loadRuns();
     await load();
   });
   el('start').onclick = safe(async () => {

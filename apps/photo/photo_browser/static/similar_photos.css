@@ -39,3 +39,9 @@
 #tab-progress progress {flex:1 1 14rem; min-width:0; height:16px; accent-color:#a4efc5}
 #similar-timing {margin:14px 0 6px; color:#c6d6e8; font-variant-numeric:tabular-nums}
 #similar-timing:not([hidden]) + #similar-state {margin-top:6px}
+
+#similar-runs {margin:16px 0; padding:12px; border:1px solid #46566a; border-radius:10px}
+#similar-runs summary {cursor:pointer; color:var(--panel-accent)}
+#similar-run-list details {border-top:1px solid #394555; padding:12px 0}
+#similar-run-list p {margin:6px 0}
+#similar-runs-error,#similar-run-list .run-warning {color:#ffd38a}
