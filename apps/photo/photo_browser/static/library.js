@@ -27,6 +27,7 @@
   function jobLabel(status) {
     if (status.kind === 'source_folder_sync') return '하위 폴더 새 파일 스캔·병합';
     if (status.kind?.startsWith('duplicate_db_')) return '중복 DB 항목 정리';
+    if (status.kind === 'similar_scan') return '유사 사진 찾기';
     if (status.kind === 'source_compare') return '소스 사진 비교';
     if (['merge', 'merge_preview'].includes(status.kind)) {
       const source = status.source_id || status.result?.scope_source_id || status.progress?.scope_source_id;
@@ -336,10 +337,12 @@
     }
     if (['merge', 'merge_preview'].includes(status.kind)) {
       const operations = result.operations || [];
-      const counts = {};
+      const summary = result.history_report?.summary;
+      const counts = result.unchanged_merge && !operations.length ? {reused: result.fast_skipped_count} : {};
       operations.forEach(operation => { counts[operation.status] = (counts[operation.status] || 0) + 1; });
       return [
         result.preview ? `미리보기: 복사 예정 ${count(counts.planned)}개 · 실제 복사하지 않음` : `병합 결과: 새 복사 ${count(counts.copied)}개 · 기존 파일 재사용 ${count(counts.reused)}개 (빠른 건너뛰기 ${count(result.fast_skipped_count)}개) · 건너뜀 ${count(counts.skipped)}개 · 오류 ${count(counts.error)}개`,
+        ...(summary ? [`이번에 복사한 파일 용량 ${count(summary.copied_bytes)} 바이트 · 기존 관리 파일 재사용 ${count(summary.reused_count)}개`] : []),
         `파일명 충돌로 이름을 구분한 항목: ${count(result.renamed_count)}개 (_중복, _중복_2 등)`,
         result.preview ? '병합 실행 시 관리 디렉토리에 복사본을 생성합니다.' : '성공한 복사본의 위치를 사진 JSON에 반영했습니다. 원본 파일은 유지합니다.',
       ];
@@ -510,6 +513,7 @@
         notify(warning); alert(warning); return;
       }
       await loadConfig();
+      if (status.result?.history_scope) await loadJobs();
       if (status.kind === 'merge') await loadMergeReports();
       if (!el('library-panel').hidden || !el('managed-panel').hidden) { await facets(); await load(); }
       notify(warning || (status.status === 'stopped' ? '작업을 중지하고 저장했습니다. 이어하기로 재개할 수 있습니다.' : '작업이 완료되었습니다. 결과의 오류 항목도 확인하세요.'));

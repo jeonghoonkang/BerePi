@@ -112,7 +112,7 @@ class SourceFolders:
                           'folder_total': len(registration['items'])})
             try:
                 scan = self.library.scan(source_id, mode='incremental', progress=update, stopped=stopped)
-                current['scan'] = {key: scan.get(key) for key in ('status', 'published', 'processed', 'total')}
+                current['scan'] = {key: scan.get(key) for key in ('status', 'published', 'processed', 'total', 'content_version')}
                 if scan['status'] == 'paused_low_space':
                     current['error'] = scan.get('warning', '스캔 저장 공간이 부족합니다.')
                     return result('paused_low_space')
@@ -125,7 +125,7 @@ class SourceFolders:
                     current['merge'] = {'status': 'skipped_empty', 'processed': 0, 'total': 0}
                     continue
                 merged = self.library.merge(source_id=source_id, progress=update, stopped=stopped)
-                current['merge'] = {key: merged.get(key) for key in ('status', 'merge_id', 'processed', 'total')}
+                current['merge'] = {key: merged.get(key) for key in ('status', 'merge_id', 'processed', 'total', 'content_version')}
                 if merged['status'] != 'completed' or any(op['status'] == 'error' for op in merged.get('operations', [])):
                     current['error'] = '병합이 완료되지 않았습니다. 작업 내역을 확인하세요.'
                 if merged['status'] in {'blocked_low_space', 'paused_low_space'}:
@@ -135,4 +135,9 @@ class SourceFolders:
                     return result('stopped')
             except (ValueError, OSError, KeyError) as exc:
                 current['error'] = str(exc)
-        return result('failed' if any(item.get('error') for item in results) else 'completed')
+        if any(item.get('error') for item in results):
+            return result('failed')
+        from run_versions import fingerprint
+        return dict(result('completed'), history_scope=fingerprint([str(root)]),
+                    content_version=fingerprint((item['source_id'], item['scan'].get('content_version'),
+                                                 item['merge'].get('content_version')) for item in results))

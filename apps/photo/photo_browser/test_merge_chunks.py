@@ -57,12 +57,16 @@ class MergeChunkTests(unittest.TestCase):
         self.assertEqual(set((self.library.db / 'duplicates').glob('*.json')), duplicates)
 
     def test_checkpoint_writes_scale_with_touched_pages_and_repeat_is_noop(self):
-        before_files = set((self.library.db / 'media').rglob('*.json'))
-        with patch.object(self.library, 'commit', side_effect=AssertionError('Full catalog write')):
+        before_files = {self.library.db / c['path'] for c in self.manifest()['chunks']}
+        with patch.object(self.library, 'commit', side_effect=AssertionError('Full catalog write')), \
+                patch('metadata_store.atomic_json', wraps=atomic_json) as writes:
             self.library.merge()
         added = set((self.library.db / 'media').rglob('*.json')) - before_files
-        # 205 items: four checkpoints for each 100-item page, then one for 5.
-        self.assertEqual(len(added), 9)
+        # Nine checkpoint writes still take place. Only the three final pages survive.
+        self.assertEqual(sum(c.args[0].name.startswith('media_') for c in writes.call_args_list), 9)
+        self.assertEqual(added, {self.library.db / chunk['path'] for chunk in self.manifest()['chunks']})
+        self.assertEqual(len(added), 3)
+        self.assertTrue(all(path.is_file() for path in before_files))
         before_index = (self.library.db / 'index.json').read_bytes()
         before_files = set((self.library.db / 'media').rglob('*.json'))
         with patch.object(self.library, 'commit', side_effect=AssertionError('Full catalog write')):

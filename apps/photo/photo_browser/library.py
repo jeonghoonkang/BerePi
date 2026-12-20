@@ -70,6 +70,12 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def unchanged_slot(source_id):
+    """One rolling summary per source (and one separate whole-library summary)."""
+    key = json.dumps(source_id, ensure_ascii=False).encode()
+    return 'unchanged_' + hashlib.sha256(key).hexdigest()[:24]
+
+
 def uid():
     return uuid.uuid4().hex
 
@@ -909,9 +915,9 @@ class Library:
         from metadata_store import patch_metadata
         return patch_metadata(self, changes, minimum_free_bytes)
 
-    def _patch_merge_items(self, changes, minimum_free_bytes=0):
+    def _patch_merge_items(self, changes, minimum_free_bytes=0, published=None):
         from metadata_store import patch_merge_items
-        return patch_merge_items(self, changes, minimum_free_bytes)
+        return patch_merge_items(self, changes, minimum_free_bytes, published)
 
     def merge_target(self, root, item):
         c, date = item['classification'], item['capture']['date_key']
@@ -937,7 +943,8 @@ class Library:
             target = Path(location['path'])
             try:
                 if (target.is_symlink() or not target.is_file()
-                        or target.parent.resolve() != original.parent.resolve()
+                        or (target.parent.resolve() != original.parent.resolve() and not verification.get('shared_managed'))
+                        or target.resolve() != target or target.is_relative_to(root / '.trash')
                         or not target.resolve().is_relative_to(root)):
                     continue
                 stat = target.stat()
@@ -955,6 +962,51 @@ class Library:
         return (os.path.normcase(str(path.absolute())), stat.st_dev, stat.st_ino,
                 stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
+    @staticmethod
+    def managed_by_content(items, excluded=()):
+        """Index existing catalog locations once, then verify disk bytes before sharing."""
+        paths = defaultdict(dict)
+        for item in items:
+            if item['lifecycle']['status'] != 'active' or item.get('media_type') != 'image':
+                continue
+            for loc in item['locations']:
+                if loc['role'] == 'managed' and loc.get('status') == 'available' and loc.get('path'):
+                    if loc['path'] not in excluded:
+                        paths[(item['sha256'], item['size_bytes'])][loc['path']] = True
+        return paths
+
+    def existing_managed_copy(self, root, item, reserved, hashes, on_compare):
+        # A deliberate classification change of an already merged item still relocates it.
+        if item.get('media_type') != 'image' or not hashes.get('managed'):
+            return None
+        for loc in item['locations']:
+            if loc['role'] == 'managed' and loc.get('status') == 'available':
+                verified = loc.get('merge_verification') or {}
+                if not verified.get('shared_managed') or verified.get('base_path') != str(self.merge_target(root, item)):
+                    return None
+        for value in hashes.get('managed', {}).get((item['sha256'], item['size_bytes']), ()):
+            path = Path(value)
+            key = os.path.normcase(str(path.absolute()))
+            try:
+                if (not path.is_relative_to(root) or path.is_relative_to(root / '.trash')
+                        or path.resolve() != path or not path.is_file()
+                        or reserved.get(key, item['sha256']) != item['sha256']):
+                    continue
+                stat = path.stat()
+                if stat.st_size != item['size_bytes']:
+                    continue
+                signature = self.merge_stat_signature(path, stat)
+                if signature not in hashes:
+                    if on_compare:
+                        on_compare(path)
+                    hashes[signature] = digest(path)
+                if hashes[signature] == item['sha256']:
+                    reserved[key] = item['sha256']
+                    return path
+            except OSError:
+                continue
+        return None
+
     def resolve_merge_target(self, root, item, reserved, hashes, on_compare=None, allow_fast=True):
         """Choose the same non-destructive path for preview, capacity check and copy."""
         fast = self.fast_merge_target(root, item, reserved) if allow_fast else None
@@ -962,6 +1014,9 @@ class Library:
             reserved[os.path.normcase(str(fast.absolute()))] = item['sha256']
             return fast
         original = self.merge_target(root, item)
+        shared = self.existing_managed_copy(root, item, reserved, hashes, on_compare)
+        if shared is not None:
+            return shared
         number = 0
         while True:
             suffix = '' if number == 0 else ('_중복' if number == 1 else f'_중복_{number}')
@@ -1015,6 +1070,7 @@ class Library:
     def merge_space(self, root, items, pending, progress, hashes=None, source_id=None):
         targets = {}
         reserved, hashes = {}, {} if hashes is None else hashes
+        hashes['managed'] = self.managed_by_content(items, hashes.pop('session_copies', ()))
         fast_count = 0
         dirty_estimates = []
         from place_lookup import current_policy
@@ -1164,8 +1220,18 @@ class Library:
             if result.get('estimated_remaining_seconds') is not None:
                 result['estimated_total_seconds'] = round(result['merge_elapsed_seconds'] + result['estimated_remaining_seconds'], 2)
             live.update({**result, 'phase': 'finished'}, force=True)
+            if result.get('summary_slot'):
+                path = live.path.with_name(result['merge_id'] + '.json')
+                os.replace(live.path, path)
+                live.path = path
             if result.get('plan_id'):
-                atomic_json(self.db / 'plans' / (result['plan_id'] + '.json'), result)
+                atomic_json(self.db / 'plans' / (result['plan_id'] + '.json'),
+                            {**result, 'operations': []} if result.get('unchanged_merge') else result)
+            if result.get('content_version') and result.get('history_report'):
+                from run_versions import remember
+                remember(self.db, 'merge', source_id, result, merge_id=result['merge_id'],
+                         plan_id=result['plan_id'], progress_id=live.path.stem,
+                         report_id=result['history_report']['report_id'])
             return result
 
     def _merge(self, ids=None, preview=False, progress=None, stopped=None, resume=None, history=None, source_id=None):
@@ -1181,6 +1247,8 @@ class Library:
             if preview or not session_path.exists():
                 raise ValueError('이어갈 병합 작업이 없습니다.')
             state = read_json(session_path)
+            if state.get('unchanged_merge'):
+                raise ValueError('변경 없이 완료된 병합입니다.')
             if state['managed_root'] != str(root):
                 raise ValueError('관리 경로가 변경되어 이어갈 수 없습니다.')
         else:
@@ -1204,6 +1272,11 @@ class Library:
             history.bind(state, items)
             state.setdefault('history_report_ids', []).append(history.report_id)
         reserved, hashes = {}, {}
+        if resume:
+            # Keep the original baseline across checkpoints within a single merge.
+            hashes['session_copies'] = {op['destination'] for op in operations if op['status'] == 'copied'}
+        if preview:
+            hashes['managed'] = self.managed_by_content(items)
         if not preview:
             pending = [item for item in items if item['media_id'] in wanted
                        and item['media_id'] not in completed and item['lifecycle']['status'] == 'active']
@@ -1220,19 +1293,27 @@ class Library:
         estimate = None if preview else MergeEstimate(len(wanted) - len(completed), state['disk_space']['fast_skip_files'])
         db_dirty = False
         merge_updates = {}
+        catalog_before = None
+        published = set()
         state['fast_skipped_count'] = sum(bool(op.get('fast_skipped')) for op in operations)
         def checkpoint(status='running'):
-            nonlocal db_dirty
+            nonlocal db_dirty, catalog_before
             state.update(status=status, processed=len(operations), total=len(wanted),
                          percent=round(len(operations) * 100 / len(wanted), 1) if wanted else 100,
                          inventory_complete=True, updated_at=now())
             if not preview:
                 if db_dirty:
-                    self._patch_merge_items(merge_updates)
+                    if catalog_before is None:
+                        catalog_before = read_json(self.db / 'index.json', {})
+                    self._patch_merge_items(merge_updates, published=published)
                     db_dirty = False
                     merge_updates.clear()
                 state.update(estimate.snapshot())
-                atomic_json(session_path, state)
+                if status == 'completed' and not resume and ids is None and state['fast_skipped_count'] == len(wanted):
+                    state['unchanged_merge'] = True
+                    atomic_json(session_path, {**state, 'ids': [], 'operations': []})
+                else:
+                    atomic_json(session_path, state)
                 estimate.checkpoint_finished()
                 state.update(estimate.snapshot())
             progress({key: value for key, value in state.items() if key not in {'ids', 'operations'}})
@@ -1290,7 +1371,9 @@ class Library:
                 def record_target():
                     op.update(destination=str(target), original_destination=str(original), renamed=target != original)
                     if target != original:
-                        op['rename_reason'] = 'name_collision'
+                        shared = str(target) in hashes.get('managed', {}).get((item['sha256'], item['size_bytes']), {})
+                        op['rename_reason'] = 'existing_managed' if shared else 'name_collision'
+                        op['renamed'] = not shared
                 record_target()
                 if preview:
                     file_progress(target, 'merge_destination', 'preview_target', emit=False)
@@ -1347,7 +1430,8 @@ class Library:
                     item['locations'] = [l for l in item['locations'] if not (l['role'] == 'managed' and l.get('path') == str(target))]
                     item['locations'].append({'role': 'managed', 'protocol': 'file', 'path': str(target), 'uri': target.as_uri(), 'status': 'available', 'verified_at': now(),
                                               'merge_verification': {'sha256': item['sha256'], 'size_bytes': stat.st_size,
-                                                                     'mtime_ns': stat.st_mtime_ns, 'base_path': str(original)}})
+                                                                     'mtime_ns': stat.st_mtime_ns, 'base_path': str(original),
+                                                                     'shared_managed': op.get('rename_reason') == 'existing_managed'}})
                     db_dirty = True
                     merge_updates[item['media_id']] = item
             except (MergeLowSpaceError, OSError) as exc:
@@ -1382,6 +1466,8 @@ class Library:
                   'merge_id': state['merge_id'], 'status': state['status'],
                   'total': state['total'], 'processed': state['processed'], 'percent': state['percent']}
         report['fast_skipped_count'] = state['fast_skipped_count']
+        if state.get('unchanged_merge'):
+            report['unchanged_merge'] = True
         if estimate:
             report.update(estimate.snapshot())
         report.update({key: state[key] for key in ('current_file', 'current_file_role', 'current_action', 'source_file', 'target_file') if key in state})
@@ -1404,12 +1490,27 @@ class Library:
         report['destination_conflicts'] = sorted(conflicts)
         report['renamed_count'] = sum(bool(op.get('renamed')) for op in operations)
         report['warning'] = ('같은 출력 경로에 서로 다른 내용의 파일이 예정되어 있습니다. 분류나 파일명을 조정하세요.'
-                             if conflicts else '동일 이름·동일 내용은 재사용하며, 내용이 다르면 _중복, _중복_2 등의 이름으로 보존합니다. 미리보기 이후 파일이 바뀌면 실행 경로도 달라질 수 있습니다.')
+                             if conflicts else '새 사진은 기존 관리 파일과 크기·SHA-256이 같으면 재사용합니다. 같은 이름에 내용이 다르면 _중복, _중복_2 등으로 보존합니다. 미리보기 이후 파일이 바뀌면 실행 경로도 달라질 수 있습니다.')
         if places and places.warning:
             report['warning'] += '\n' + places.warning
         if state.get('warning'):
             report['warning'] = state['warning'] + '\n' + report['warning']
-        atomic_json(self.db / 'plans' / (report['plan_id'] + '.json'), report)
+        if state['status'] == 'completed' and published and not any(o['status'] == 'error' for o in operations):
+            from run_versions import rotate_catalog
+            try:
+                rotate_catalog(self.db, catalog_before, published)
+            except (ValueError, OSError) as exc:
+                report['warning'] += '\n이전 카탈로그 정리 보류 · ' + str(exc)
+        if not resume and state['status'] == 'completed' and not any(o['status'] == 'error' for o in operations):
+            from run_versions import merge_version
+            report['content_version'] = merge_version(operations, by_id, root)
+        if preview:
+            if report.get('content_version'):
+                report['plan_id'] = 'preview_' + report['content_version'][:24] + unchanged_slot(source_id)[-24:]
+            atomic_json(self.db / 'plans' / (report['plan_id'] + '.json'), report)
+            if report.get('content_version'):
+                from run_versions import remember
+                remember(self.db, 'merge_preview', source_id, report, plan_id=report['plan_id'])
         return report
 
     def trash(self, ids):

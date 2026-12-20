@@ -142,6 +142,8 @@ def main(argv=None):
     prune_status.add_argument('--progress-interval', type=refresh_interval, default=5, help='상태 조회 진행 화면 갱신 간격, 초 (기본 5)')
     storage_parser = commands.add_parser('storage-usage', help='DB·원본·관리 폴더 사용량과 파일시스템별 여유 공간 조회')
     storage_parser.add_argument('--refresh', action='store_true', help='전체 폴더를 실제 집계하고 캐시 갱신 (대용량 경로는 시간이 걸릴 수 있음)')
+    storage_parser.add_argument('--export-profile', metavar='FILE', help='사진 크기 통계를 새 JSON 파일로 내보내기')
+    storage_parser.add_argument('--import-profile', metavar='FILE', help='다른 시스템에서 가져온 사진 크기 통계 저장')
     originals = commands.add_parser('original-paths', help='사진 DB의 원본 파일 경로와 현재 접근 상태 조회')
     originals.add_argument('--media-id', required=True)
     health = commands.add_parser('source-health', help='원본 이동·누락 점검 및 미해결·해결 이력 조회')
@@ -425,7 +427,23 @@ def run_command(args, parser, storage=None):
             from storage_usage import StorageUsage
             storage = StorageUsage(args.db, args.root)
         if args.command == 'storage-usage':
+            from photo_capacity import capacity_line, load_profile, normalize, profile_path
+            from library import atomic_json
+            if args.import_profile:
+                path = Path(args.import_profile).expanduser()
+                if path.stat().st_size > 16384:
+                    raise ValueError('사진 크기 통계 파일이 너무 큽니다.')
+                atomic_json(profile_path(storage.db), normalize(json.loads(path.read_text(encoding='utf-8'))))
             result = storage.measure() if args.refresh else storage.current()
+            result['photo_capacity'] = storage.capacity()
+            if result['photo_capacity']:
+                print(capacity_line(result['photo_capacity']), file=sys.stderr)
+            if args.export_profile:
+                profile = load_profile(storage.db)
+                if not profile:
+                    raise ValueError('저장된 통계가 없습니다. --refresh로 사진을 먼저 집계하세요.')
+                with Path(args.export_profile).expanduser().open('x', encoding='utf-8') as stream:
+                    json.dump(profile, stream, ensure_ascii=False, indent=2)
             if args.refresh and result.get('db_growth'):
                 from storage_usage import growth_line
                 print(growth_line(result), file=sys.stderr)

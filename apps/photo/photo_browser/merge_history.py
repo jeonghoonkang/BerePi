@@ -133,6 +133,8 @@ def render_html(report):
             parts.append('<p>조회 오류: ' + escape(' / '.join(snapshot['errors'])) + '</p>')
     parts.append('<h2>이름만 중복되어 새 이름으로 복사한 파일</h2>')
     parts.append(table(['미디어 ID', '원본 위치', '변경 전 예정 경로', '새 저장 경로', '용량(bytes)'], [(o['media_id'], ' / '.join(l.get('path') or l.get('uri', '') for l in o['source_locations']), o.get('original_destination', ''), o.get('destination', ''), o['size_bytes']) for o in report['renamed_files']]))
+    if report.get('compact'):
+        parts.append('<p>전체 파일이 이전 검증 결과와 동일해 파일별 상세 목록을 생략했습니다.</p>')
     parts.append('<h2>이번 실행 처리 내역 (오류·재사용 포함)</h2>')
     parts.append(table(['원본 이름', '소스 ID', '원본 위치', '저장 위치', '상태', '오류'], [(o['name'], ', '.join(l.get('source_id', '') for l in o['source_locations']), ' / '.join(l.get('path') or l.get('uri', '') for l in o['source_locations']), o.get('destination', ''), o['status'], o.get('error', '')) for o in report['operations']]))
     parts.append('<h2>실제로 추가된 파일</h2>')
@@ -210,6 +212,10 @@ class MergeHistory:
 
     def save(self):
         self.summarize()
+        if self.data.get('compact'):
+            self.data.update(operations=[], renamed_files=[])
+            for key in ('before', 'after'):
+                self.data[key].update(files={}, directories=[])
         atomic_json(self.directory / (self.report_id + '.json'), self.data)
         atomic_text(self.directory / (self.report_id + '.html'), render_html(self.data))
         metadata = {key: self.data[key] for key in ('report_id', 'merge_id', 'started_at', 'finished_at', 'duration_seconds', 'status', 'resumed', 'summary', 'managed_root')}
@@ -232,9 +238,37 @@ class MergeHistory:
                               'complete': before['complete'] and after['complete'],
                               'added_files': [{'path': key, **after['files'][key]} for key in sorted(added)],
                               'removed_files': sorted(removed), 'modified_files': sorted(modified)}
+        self.data['compact'] = bool(result.get('unchanged_merge') and not (added or removed or modified))
+        if after['complete']:
+            from photo_capacity import PhotoSizes, save_profile
+            sizes = PhotoSizes()
+            for path, info in after['files'].items():
+                sizes.add(Path(path), info['size_bytes'])
+            try:
+                save_profile(self.library.db, sizes.profile('managed'))
+            except OSError as exc:
+                result['warning'] = result.get('warning', '') + f' 사진 크기 통계 저장 실패 {exc}'
         self.data.update(status=result['status'], finished_at=now(), duration_seconds=round(time.monotonic() - self.clock, 3),
                          warning=result.get('warning'), disk_space=result.get('disk_space'))
-        return self.save()
+        if not self.data['compact']:
+            return self.save()
+        # Replace only our temporary running report. Full and interrupted histories
+        # keep their original IDs and never share this rolling summary slot.
+        from library import unchanged_slot
+        slot = unchanged_slot([result.get('scope_source_id'), result['content_version']])
+        old_report = self.report_id
+        session_path = self.library.db / 'merges' / (self.merge_id + '.json')
+        session = read_json(session_path)
+        self.report_id = self.merge_id = slot
+        self.data.update(report_id=slot, merge_id=slot)
+        session.update(merge_id=slot, history_report_ids=[slot])
+        metadata = self.save()
+        atomic_json(session_path.with_name(slot + '.json'), session)
+        result.update(summary_slot=unchanged_slot(result.get('scope_source_id')), merge_id=slot, plan_id=slot)
+        session_path.unlink(missing_ok=True)
+        for suffix in ('.json', '.summary.json', '.html'):
+            (self.directory / (old_report + suffix)).unlink(missing_ok=True)
+        return metadata
 
 
 def list_reports(library):

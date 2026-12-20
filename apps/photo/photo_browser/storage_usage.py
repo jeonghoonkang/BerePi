@@ -11,6 +11,7 @@ import threading
 import time
 
 from library import atomic_json, read_json
+from photo_capacity import PhotoSizes, capacity_line, estimate, save_profile
 
 
 LABELS = {'db': '라이브러리 DB', 'sources': '원본 소스', 'managed': '관리 라이브러리 (휴지통 포함)'}
@@ -120,6 +121,12 @@ class StorageUsage:
                 errors.append({'label': root['label'], 'path': root['path'], 'error': str(exc)})
         return list(volumes.values()), errors
 
+    def capacity(self, profile=None):
+        try:
+            return estimate(self.db, self.boundary, profile)
+        except (OSError, ValueError):
+            return None
+
     def snapshot(self, force=False):
         roots = self.layout()
         with self.lock:
@@ -172,9 +179,11 @@ class StorageUsage:
         with self.lock:
             if self.value.get('roots') == roots:
                 self.value.update(volumes=volumes, errors=disk_errors)
+        samples = {kind: PhotoSizes() for kind in ('sources', 'managed')}
         active_paths = current_media(self.db)
         media_sizes = {'current': 0, 'unreferenced': 0, 'other': 0}
         exclusions = [Path(root['path']).resolve() for root in roots if root['kind'] in {'db', 'managed'}]
+        exclusions.append(self.db.parent / 'similar_find')
         discovered = []
         devices = {volume['device_id'] for volume in volumes}
         for kind, category in categories.items():
@@ -221,6 +230,8 @@ class StorageUsage:
                                         if identity in seen: continue
                                         seen.add(identity)
                                         logical += info.st_size
+                                        if kind in samples and '.trash' not in path.relative_to(target).parts:
+                                            samples[kind].add(path, info.st_size)
                                         if kind == 'db' and active_paths is not None:
                                             relative = path.relative_to(self.db).as_posix()
                                             bucket = 'other'
@@ -250,6 +261,8 @@ class StorageUsage:
         if roots != self.layout(): return self.current()
         if active_paths is not None and active_paths == current_media(self.db):
             value['db_breakdown'] = media_sizes
+        profile = next((samples[k].profile(k) for k in ('managed', 'sources')
+                        if samples[k].total and not categories[k]['errors']), None)
         cache = self.db / 'storage-usage' / 'cache.json'
         with self.lock:
             history = self.value.get('db_daily_bytes', {})
@@ -264,6 +277,7 @@ class StorageUsage:
                         saved = {}
                     if isinstance(saved, dict) and isinstance(saved.get('db_daily_bytes'), dict):
                         update_growth(value, {**history, **saved['db_daily_bytes']})
+                    save_profile(self.db, profile)
                     atomic_json(cache, value)
             except (OSError, ValueError):
                 pass  # Capacity remains available even if a backup owns the cache lock.
@@ -275,7 +289,7 @@ class StorageUsage:
                 print('폴더 용량 집계 완료: ' + ' · '.join('{} {}'.format(LABELS[kind], human_bytes(category['logical_bytes']))
                       for kind, category in categories.items()) + ' · ' + value['checked_at'], file=self.announce, flush=True)
             except (OSError, ValueError): pass
-        return value
+        return {**value, 'photo_capacity': self.capacity(None if self.persist else profile)}
 
     def startup(self, stream=None, background=False):
         stream = stream if stream is not None else sys.stderr
@@ -299,6 +313,9 @@ class StorageUsage:
         for error in errors:
             print('  {}: 용량 확인 불가 · {}'.format(error['label'], error['error']), file=stream, flush=True)
         print('  폴더 최근 집계: {} · 최초/새 집계: cli.py storage-usage --refresh'.format(cached.get('checked_at') or '미집계'), file=stream, flush=True)
+        capacity = self.capacity()
+        if capacity:
+            print('  ' + capacity_line(capacity), file=stream, flush=True)
         if background:
             self.announce = stream
             self.snapshot()

@@ -122,7 +122,7 @@ def register_library(app, boundary, db):
             if restart.pending or restart.stopping:
                 raise ValueError('서버 재시작 또는 종료 중입니다. 새 작업을 시작할 수 없습니다.')
             active = [j for j in jobs.values() if j['status'] in {'queued', 'running', 'stopping'}]
-            exclusive = {'source_path_repair', 'source_folder_sync', 'source_rename', 'source_update', 'source_cleanup', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'duplicate_db_preview', 'duplicate_db_cleanup', 'duplicate_db_undo'}
+            exclusive = {'source_path_repair', 'source_folder_sync', 'source_rename', 'source_update', 'source_cleanup', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'duplicate_db_preview', 'duplicate_db_cleanup', 'duplicate_db_undo', 'similar_scan'}
             if (kind in exclusive and active) or any(j.get('kind') in exclusive for j in active):
                 raise ValueError('실행 중인 작업이 있습니다. 작업이 완료되거나 중지된 뒤 다시 시도하세요.')
             if kind == 'merge' and any(j.get('kind') == 'merge' and j['status'] in {'queued', 'running', 'stopping'} for j in jobs.values()):
@@ -150,18 +150,27 @@ def register_library(app, boundary, db):
             from runtime_log import Activity
             activity = Activity(library.db, 'job', kind, job_id)
             try:
-                result = function(progress, stop.is_set) if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'download', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare'} else function()
-                update = {'status': result.get('status', 'completed') if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare'} else 'completed', 'result': result}
+                result = function(progress, stop.is_set) if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'download', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare', 'similar_scan'} else function()
+                if kind == 'merge' and result.get('unchanged_merge'):
+                    result = {**result, 'operations': []}
+                update = {'status': result.get('status', 'completed') if kind in {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare', 'similar_scan'} else 'completed', 'result': result}
             except Exception as exc:
                 update = {'status': 'failed', 'error': str(exc)}
             activity.code = 0 if update['status'] == 'completed' else 1
             activity.finish(update['status'])
             with guard:
                 jobs[job_id].update(update, finished_at=now())
-                atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
+                job_path = library.db / 'jobs' / (job_id + '.json')
+                atomic_json(job_path, jobs[job_id])
                 controls.pop(job_id, None)
+                if kind in {'scan', 'merge', 'merge_preview', 'source_folder_sync', 'similar_scan'}:
+                    from run_versions import trim_jobs
+                    trim_jobs(library.db, jobs, jobs[job_id])
         executor.submit(run)
         return jsonify(job_id=job_id), 202
+
+    from similar_photos import register_similar
+    register_similar(app, library, launch, body)
 
     @app.post('/api/nominatim/scan-missing')
     def scan_missing_location_tags():
@@ -229,7 +238,27 @@ def register_library(app, boundary, db):
 
     @app.get('/api/storage-usage')
     def storage_overview():
-        return jsonify(storage_usage.snapshot(force=request.args.get('refresh') == '1'))
+        return jsonify(**storage_usage.snapshot(force=request.args.get('refresh') == '1'),
+                       photo_capacity=storage_usage.capacity())
+
+    @app.get('/api/photo-profile')
+    def download_photo_profile():
+        from photo_capacity import load_profile
+        profile = load_profile(library.db)
+        if not profile:
+            abort(404, description='저장된 사진 크기 통계가 없습니다.')
+        response = jsonify(profile)
+        response.headers['Content-Disposition'] = 'attachment; filename="photo-profile.json"'
+        return response
+
+    @app.post('/api/photo-profile')
+    def upload_photo_profile():
+        from photo_capacity import normalize, profile_path
+        if request.content_length is None or request.content_length > 16384:
+            abort(413)
+        profile = normalize(body())
+        atomic_json(profile_path(library.db), profile)
+        return jsonify(photo_capacity=storage_usage.capacity())
 
     @app.get('/api/source-path-health/issues')
     def source_path_issues():
@@ -382,7 +411,7 @@ def register_library(app, boundary, db):
     def stop_scan(job_id):
         with guard:
             job = jobs.get(job_id)
-            if not job or job.get('kind') not in {'source_folder_sync', 'scan', 'merge', 'category_merge', 'location_scan'}:
+            if not job or job.get('kind') not in {'source_folder_sync', 'scan', 'merge', 'category_merge', 'location_scan', 'similar_scan'}:
                 raise ValueError('중지할 스캔 또는 병합 작업이 없습니다.')
             if job['status'] in {'queued', 'running', 'stopping'}:
                 controls[job_id].set()

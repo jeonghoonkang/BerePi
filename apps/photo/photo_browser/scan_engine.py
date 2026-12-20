@@ -24,21 +24,22 @@ def local_media_files(library, source, check=None):
     managed = library.local(library.config()['managed_root'])
     if not root.is_dir():
         raise ValueError('스캔 경로가 디렉토리가 아닙니다.')
-    if root.is_relative_to(managed) or root.is_relative_to(library.db):
-        raise ValueError('관리 디렉토리 또는 DB를 소스로 스캔할 수 없습니다.')
+    excluded = (managed, library.db, library.db.parent / 'similar_find')
+    if any(root.is_relative_to(folder) for folder in excluded):
+        raise ValueError('관리 디렉토리, DB 또는 similar_find를 소스로 스캔할 수 없습니다.')
     def failed(exc):
         raise exc
     for base, directories, files in os.walk(root, onerror=failed, followlinks=False):
         if check:
             check()
-        directories[:] = sorted(d for d in directories if not (Path(base) / d).is_symlink() and not (Path(base) / d).resolve().is_relative_to(managed) and not (Path(base) / d).resolve().is_relative_to(library.db))
+        directories[:] = sorted(d for d in directories if not (Path(base) / d).is_symlink() and (Path(base) / d) not in excluded)
         for name in sorted(files):
             if check:
                 check()
             path = Path(base) / name
             if not name.startswith('._') and path.suffix.lower() in EXTENSIONS and not path.is_symlink():
                 resolved = library.local(path)
-                if not resolved.is_relative_to(managed) and not resolved.is_relative_to(library.db):
+                if not any(resolved.is_relative_to(folder) for folder in excluded):
                     yield resolved.as_uri(), {'path': str(resolved)}
         if not source.get('recursive', True):
             directories.clear()
@@ -153,7 +154,9 @@ class ScanEngine:
             self.places.enrich(capture, old['capture'] if old else None)
             self.check()
             if 'path' not in info:
+                # A downloaded temporary file has a fresh local mtime on every scan.
                 capture['filesystem_created_at'] = None
+                capture['filesystem_modified_at'] = None
             if 'path' not in info and capture['date_basis'] in {'filesystem_modified_at', 'filesystem_created_at'}:
                 from datetime import datetime
                 from email.utils import parsedate_to_datetime
@@ -210,14 +213,38 @@ class ScanEngine:
         if shutil.disk_usage(self.library.db).free < self.reserve + estimated:
             self.state['published'] = False
             return False
+        missing_change = False
         if self.state['status'] == 'completed' and not self.state['errors']:
             seen = {entry['uri'] for entry in self.entries}
             for item in items:
                 for location in item['locations']:
                     if location.get('source_id') == self.source_id and location['role'] == 'source' and location['uri'] not in seen:
-                        location['status'] = 'missing'
-        self.library.commit(items, control=lambda: self.check(force=True, allow_stop=self.state['status'] != 'stopped'))
+                        if location.get('status') != 'missing':
+                            missing_change = True
+                            location['status'] = 'missing'
+        from library import capture_location_tags, gps_coordinates
+        def needs_normalization(item):
+            classification = item['classification']
+            return (classification.get('location_tags') != capture_location_tags(item['capture']) or
+                    ('no_gps' in classification.get('tags', []) and gps_coordinates(item['capture']) is not None))
+
+        changed = (missing_change or any(r.get('item') for r in records) or
+                   not (self.library.db / 'index.json').exists() or any(map(needs_normalization, items)))
+        if changed:
+            before = read_json(self.library.db / 'index.json', {})
+            self.library.commit(items, control=lambda: self.check(force=True, allow_stop=self.state['status'] != 'stopped'))
+            if self.state['status'] == 'completed' and not self.state['errors']:
+                from run_versions import rotate_catalog
+                try:
+                    rotate_catalog(self.library.db, before)
+                except (OSError, ValueError) as exc:
+                    self.state['warning'] = '이전 카탈로그 정리 보류 · ' + str(exc)
         self.state['published'] = True
+        if self.state['status'] == 'completed' and not self.state['errors'] and self.mode != 'resume':
+            from run_versions import scan_version
+            self.state['content_version'] = scan_version(items, self.state['source'])
+            if not changed:
+                self.state['unchanged_scan'] = True
         return True
 
     def run(self):
@@ -305,7 +332,7 @@ class ScanEngine:
                             self.check(force=True)
                             try:
                                 item, outcome = self.process(source, uri, info, known.get(uri))
-                                record = {'ordinal': ordinal, 'outcome': outcome, 'item': item}
+                                record = {'ordinal': ordinal, 'outcome': outcome, 'item': None if outcome == 'unchanged' else item}
                                 if item:
                                     match = duplicates.check(item)
                                     if match:
@@ -362,7 +389,48 @@ class ScanEngine:
             self.state['completed_at'] = now()
             self.save()
             atomic_json(library.db / 'scans' / (self.state['scan_id'] + '.json'), self.state)
+            if self.state['status'] == 'completed' and self.state['published']:
+                # Only in-progress journals are resume authorities. Retain the paged match details.
+                try:
+                    from photo_capacity import PhotoSizes, save_profile
+                    sizes = PhotoSizes()
+                    for entry in self.entries:
+                        sizes.add(Path(urlsplit(entry['uri']).path), entry.get('size_bytes'))
+                    save_profile(library.db, sizes.profile('sources'))
+                    compact = self.folder / 'matches.tmp'
+                    with compact.open('wb') as stream:
+                        for record in records:
+                            if record.get('duplicate_check'):
+                                line = json.dumps({'duplicate_check': record['duplicate_check']}, ensure_ascii=False)
+                                stream.write((line + '\n').encode('utf-8'))
+                    os.replace(compact, results_path)
+                    inventory_path.unlink(missing_ok=True)
+                    if self.state.get('unchanged_scan'):
+                        self.roll_summary(directory, pointer, results_path)
+                    if self.state.get('content_version'):
+                        from run_versions import remember
+                        remember(library.db, 'scan', self.source_id, self.state, scan_id=self.state['scan_id'])
+                except (OSError, ValueError) as exc:
+                    self.state['warning'] = ((self.state.get('warning') or '') + ' 스캔 기록 정리 보류 · ' + str(exc)).strip()
             return copy.deepcopy(self.state)
+
+
+    def roll_summary(self, directory, pointer, results_path):
+        from library import unchanged_slot
+        slot = unchanged_slot([self.source_id, self.state['content_version']])
+        folder = directory / slot
+        if folder.is_symlink():
+            raise ValueError('스캔 요약 디렉토리 링크는 허용되지 않습니다.')
+        folder.mkdir(exist_ok=True)
+        summary = {**self.state, 'scan_id': slot, 'summary_slot': unchanged_slot(self.source_id)}
+        os.replace(results_path, folder / 'results.jsonl')
+        atomic_json(folder / 'state.json', summary)
+        atomic_json(directory.parent / (slot + '.json'), summary)
+        atomic_json(pointer, {'scan_id': slot})
+        self.state = summary
+        (directory.parent / (self.folder.name + '.json')).unlink(missing_ok=True)
+        (self.folder / 'state.json').unlink(missing_ok=True)
+        self.folder.rmdir()
 
 
 def scan_sessions(library):

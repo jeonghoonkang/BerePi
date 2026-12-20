@@ -1,0 +1,32 @@
+<section id="similar-panel" class="panel" hidden>
+  <h2>유사 사진 찾기</h2>
+  <p>기존 관리 사진과 바이트 크기가 같은 소스 사진을 비교합니다. 관리 사진이 없으면 선택한 소스 안에서 비교합니다. 같은 소스 조합으로 다시 검색하면 추가·변경된 사진과 지난번에 남은 사진을 검사합니다.</p>
+  <p id="similar-baseline"></p>
+  <fieldset id="similar-sources"><legend>비교할 로컬 소스</legend><div></div></fieldset>
+  <div class="tools">
+    <label>한 번에 검사할 사진 <input id="similar-limit" type="number" value="50000" min="1" max="50000" required> 장</label>
+    <button id="similar-start" disabled>검색 시작 · 이어서 검사</button>
+    <button id="similar-stop" hidden>중지하고 저장</button>
+    <button id="similar-reload">다시 불러오기</button>
+  </div>
+  <div id="similar-state" role="status"></div>
+  <progress id="similar-progress" hidden></progress>
+  <small id="similar-current"></small>
+  <details><summary>복사본과 전용 DB 저장 위치</summary><p id="similar-paths"></p></details>
+  <p id="similar-error" role="alert"></p>
+  <div class="tools">
+    <h3 id="similar-count">저장된 비교 결과</h3>
+    <label><input id="similar-history" type="checkbox"> 원본 삭제 이력만 보기</label>
+    <button id="similar-prev" disabled>이전</button><button id="similar-next" disabled>다음</button>
+  </div>
+  <p>사진을 누르면 새 창에서 열립니다. 관리 파일은 유지하며 내용이 같은 파일은 검색할 때 추가 복사하지 않습니다. 유사 후보는 서로 다른 사진일 수 있으니 원본을 삭제하기 전에 직접 확인하세요.</p>
+  <div id="similar-results"></div>
+  <dialog id="similar-confirm">
+    <h3>선택한 소스 원본 1장을 삭제할까요?</h3>
+    <p>원본 경로에서 파일을 지웁니다. 관리 파일은 유지하며, 보관용 복사본이 없으면 삭제 전에 한 장 저장합니다.</p>
+    <strong>삭제할 원본</strong><p id="similar-victim"></p>
+    <label>남겨 둘 파일 <select id="similar-keep"></select></label>
+    <p id="similar-survivor"></p>
+    <div class="tools"><button id="similar-cancel" autofocus>취소</button><button id="similar-delete">원본 1장 삭제</button></div>
+  </dialog>
+</section>

@@ -1,0 +1,22 @@
+#similar-panel {overflow-wrap:anywhere; --panel-accent:#a4efc5}
+#similar-panel fieldset {border:1px solid #46566a; border-radius:10px; margin:20px 0; min-width:0}
+#similar-sources div {max-height:16rem; overflow:auto}
+#similar-sources label {display:flex; gap:10px; align-items:baseline; padding:10px; cursor:pointer}
+#similar-sources label:has(:checked) {background:#203a38; border-radius:6px}
+#similar-panel input {accent-color:var(--panel-accent)}
+#similar-start {background:var(--panel-accent); color:#10261b; font-weight:600}
+#similar-state {margin:20px 0 8px; color:var(--panel-accent)}
+#similar-progress {width:100%; accent-color:var(--panel-accent)}
+#similar-panel details {color:#b3c6da; margin:12px 0}
+#similar-paths,#similar-panel article p,#similar-confirm p {white-space:pre-wrap}
+#similar-results h4 {border-top:1px solid #46566a; margin:25px 0 14px; padding-top:20px}
+.similar-grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); gap:16px}
+.similar-grid article {background:#101820; border-radius:10px; border:1px solid #394555; padding:15px; display:flex; flex-direction:column; min-width:0}
+.similar-grid article p {margin:8px 0}
+.similar-grid img {width:100%; height:220px; object-fit:contain; background:#090f16; margin-bottom:14px; border-radius:5px}
+.similar-grid button {align-self:flex-start; margin-top:auto}
+#similar-confirm {width:min(92vw,640px); background:#17212d; color:#eef3fa; border:1px solid #66778b; border-radius:12px; padding:24px}
+#similar-confirm::backdrop {background:#000a}
+#similar-keep {width:100%; margin-top:8px}
+#similar-error,#similar-victim,#similar-delete,.similar-grid button {color:#ffb5aa}
+#similar-survivor {color:#a4efc5}

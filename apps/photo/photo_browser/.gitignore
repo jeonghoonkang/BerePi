@@ -5,3 +5,4 @@ db/
 library/
 *.runtime-logs/
 *.retention/
+similar_find/

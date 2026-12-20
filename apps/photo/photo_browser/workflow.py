@@ -67,8 +67,16 @@ class WorkflowStatus:
                         c, date = item['classification'], item['capture']['date_key']
                         year, month = (date[:4], date[5:7]) if date != 'unknown' else ('unknown', 'unknown')
                         parent = managed / c['category_id'] / c['owner_id'] / year / month
-                        copied += any(loc['role'] == 'managed' and loc.get('status') == 'available'
-                                      and Path(loc.get('path', '')).parent == parent for loc in item['locations'])
+                        for loc in item['locations']:
+                            if loc['role'] != 'managed' or loc.get('status') != 'available':
+                                continue
+                            path = Path(loc.get('path', ''))
+                            verified = loc.get('merge_verification') or {}
+                            if path.parent == parent or (verified.get('shared_managed') and path.is_relative_to(managed)
+                                    and verified.get('base_path') == str(parent / item['name'])
+                                    and verified.get('sha256') == item['sha256']):
+                                copied += 1
+                                break
                 self.catalog_cache = {'exists': key[1], 'active': active, 'copied': copied}
                 self.generation = key
             return dict(self.catalog_cache)

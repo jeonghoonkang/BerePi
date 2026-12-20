@@ -93,7 +93,7 @@ def merge_identity(item):
     return stable
 
 
-def patch_merge_items(library, changes, minimum_free_bytes=0):
+def patch_merge_items(library, changes, minimum_free_bytes=0, published=None):
     """Caller holds writing(); changes contains the actual changed merge items."""
     if not changes:
         return 0
@@ -135,6 +135,8 @@ def patch_merge_items(library, changes, minimum_free_bytes=0):
         # SHA-256/capture coordinates/lifecycle are unchanged, so retain the
         # existing duplicate index as well as every untouched media page.
         publish_pages(library, manifest, entries, replacements, writes, minimum_free_bytes)
+        if published is not None:
+            published.update(relative for relative, _ in writes)
     return changed
 
 
