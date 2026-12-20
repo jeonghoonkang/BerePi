@@ -346,7 +346,8 @@
       const counts = result.unchanged_merge && !operations.length ? {reused: result.fast_skipped_count} : {};
       operations.forEach(operation => { counts[operation.status] = (counts[operation.status] || 0) + 1; });
       return [
-        result.preview ? `미리보기: 복사 예정 ${count(counts.planned)}개 · 실제 복사하지 않음` : `병합 결과: 새 복사 ${count(counts.copied)}개 · 기존 파일 재사용 ${count(counts.reused)}개 (빠른 건너뛰기 ${count(result.fast_skipped_count)}개) · 건너뜀 ${count(counts.skipped)}개 · 오류 ${count(counts.error)}개`,
+        result.preview ? `미리보기: 병합 대상 ${count(counts.planned)}개 · 관리 경로 ${count(result.destination_count ?? new Set(operations.map(op => op.destination)).size)}개 · 실제 복사하지 않음` : `병합 결과: 새 복사 ${count(counts.copied)}개 · 기존 파일 재사용 ${count(counts.reused)}개 (빠른 건너뛰기 ${count(result.fast_skipped_count)}개) · 건너뜀 ${count(counts.skipped)}개 · 오류 ${count(counts.error)}개`,
+        ...(result.similar_db?.message ? [result.similar_db.message] : []),
         ...(summary ? [`이번에 복사한 파일 용량 ${count(summary.copied_bytes)} 바이트 · 기존 관리 파일 재사용 ${count(summary.reused_count)}개`] : []),
         `파일명 충돌로 이름을 구분한 항목: ${count(result.renamed_count)}개 (_중복, _중복_2 등)`,
         result.preview ? '병합 실행 시 관리 디렉토리에 복사본을 생성합니다.' : '성공한 복사본의 위치를 사진 JSON에 반영했습니다. 원본 파일은 유지합니다.',
@@ -378,6 +379,7 @@
     return [];
   }
   function mergeProgress(progress) {
+    if (progress?.phase === 'similar_lookup') return `유사 사진 검색 DB와 원본 대조 중 · ${(progress.examined ?? 0).toLocaleString()}건 확인`;
     if (progress?.phase === 'source_comparing') return `DB 비교: ${(progress.processed ?? 0).toLocaleString()}/${(progress.total ?? 0).toLocaleString()}개 확인`;
     const timing = window.photoBrowserJobRecords?.mergeEstimateText(progress);
     const withTiming = text => timing ? `${text}\n${timing}` : text;
@@ -508,7 +510,7 @@
       if (status.result?.settings) {
         el('merge-settings').textContent = '병합에 적용된 설정 · 경로 확인\n' + JSON.stringify({
           created_at: status.result.created_at, total: status.result.total,
-          settings: status.result.settings,
+          settings: status.result.settings, similar_db: status.result.similar_db,
           destination_conflicts: status.result.destination_conflicts,
           warning: status.result.warning,
         }, null, 2);

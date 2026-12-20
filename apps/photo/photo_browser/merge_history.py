@@ -110,6 +110,7 @@ def render_html(report):
         ('이번 실행 처리 / 실행 대상', f"{summary['processed_count']} / {summary['target_count']}"),
         ('새 복사 / 동일 내용 재사용', f"{summary['copied_count']} / {summary['reused_count']}"),
         ('크기·수정 시각 일치로 빠른 건너뛰기', summary.get('fast_skipped_count', 0)),
+        ('유사 사진 검색 결과', (report.get('similar_db') or {}).get('message', '기록 없음')),
         ('이번 대상 내 동일 SHA-256 중복 항목', summary['identical_content_duplicate_count']),
         ('이름 충돌로 새 이름에 복사', summary['renamed_copied_count']),
         ('이름 구분 경로 재사용', summary['renamed_reused_count']),
@@ -220,6 +221,8 @@ class MergeHistory:
         atomic_text(self.directory / (self.report_id + '.html'), render_html(self.data))
         metadata = {key: self.data[key] for key in ('report_id', 'merge_id', 'started_at', 'finished_at', 'duration_seconds', 'status', 'resumed', 'summary', 'managed_root')}
         metadata.update(scope=self.data.get('scope', 'all'), scope_source_id=self.data.get('scope_source_id'))
+        if 'similar_db' in self.data:
+            metadata['similar_db'] = self.data['similar_db']
         metadata['files'] = {format: str(self.directory / (self.report_id + '.' + format)) for format in ('json', 'html')}
         metadata['before'] = {k: self.data['before'][k] for k in ('file_count', 'directory_count', 'total_bytes', 'complete')}
         if self.data.get('after'):
@@ -248,6 +251,8 @@ class MergeHistory:
                 save_profile(self.library.db, sizes.profile('managed'))
             except OSError as exc:
                 result['warning'] = result.get('warning', '') + f' 사진 크기 통계 저장 실패 {exc}'
+        if 'similar_db' in result:
+            self.data['similar_db'] = result['similar_db']
         self.data.update(status=result['status'], finished_at=now(), duration_seconds=round(time.monotonic() - self.clock, 3),
                          warning=result.get('warning'), disk_space=result.get('disk_space'))
         if not self.data['compact']:

@@ -390,10 +390,11 @@ class SimilarPhotos:
                                 if m['deleted'] and m['copied'] else None) for m in members]))
         return result
 
-    def source_path(self, row):
-        source = self.sources().get(row['source'])
+    def source_path(self, row, *, sources=None, managed=None):
+        source = (self.sources() if sources is None else sources).get(row['source'])
         path = Path(row['path'])
-        managed = Path(self.library.config()['managed_root']).resolve()
+        if managed is None:
+            managed = Path(self.library.config()['managed_root']).resolve()
         if (not source or self.library.local(path) != path or
                 not path.is_relative_to(source['root']) or
                 (not source.get('recursive', True) and path.parent != Path(source['root'])) or
