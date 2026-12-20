@@ -120,13 +120,14 @@ function choose(path) {
   loadFolder(path);
   $('picker').close();
 }
-async function browse(path) {
+async function browse(path, warning='') {
   try {
     const data = await api('/browse?path='+encodeURIComponent(path));
     directory = data.path;
     $('directory').textContent = directory;
     const list = $('entries');
     list.replaceChildren();
+    if (warning) list.append(node('p',warning));
     if (data.parent) list.append(button('↑  상위 폴더',()=>browse(data.parent)));
     for (const item of data.entries) {
       if (item.folder) list.append(button('▸  '+item.name+'/',()=>browse(item.path)));
@@ -144,7 +145,7 @@ async function browse(path) {
     list.scrollTop = 0;
     if (!$('picker').open) $('picker').showModal();
   } catch (error) {
-    if (path !== root) return browse(root);
+    if (root && path !== root) return browse(root, path+' 열기 실패 · '+error.message);
     $('error').textContent = error.message;
   }
 }

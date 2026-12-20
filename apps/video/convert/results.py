@@ -21,7 +21,7 @@ class Results:
                        (uuid.uuid4().hex, original[0], converted[0],
                         json.dumps(original), json.dumps(converted)))
 
-    def read(self, root, key=None):
+    def read(self, roots, key=None):
         sql = 'SELECT id, original, converted FROM results'
         if key is not None:
             sql += ' WHERE id = ?'
@@ -29,5 +29,6 @@ class Results:
             rows = db.execute(sql + ' ORDER BY rowid DESC', () if key is None else (key,))
             for token, before, after in rows:
                 source, target = json.loads(before), json.loads(after)
-                if all(Path(item[0]).is_relative_to(root) for item in (source, target)):
+                if all(any(Path(item[0]).is_relative_to(root) for root in roots)
+                       for item in (source, target)):
                     yield token, source, target

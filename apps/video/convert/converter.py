@@ -14,6 +14,8 @@ from results import Results
 
 EXTENSIONS = {'.mkv', '.avi', '.flv', '.wmv', '.mov', '.mts', '.m2ts', '.rvmb',
               '.rmvb', '.skm', '.webm', '.mpg', '.mpeg', '.ts', '.3gp', '.m4v'}
+WEBDAV_LINK = Path('/home/tinyos/webdav')
+WEBDAV_TARGET = Path('/var/www/html/webdav')
 SEGMENT = 30
 VIDEO = ['-c:v', 'libx264', '-threads', '2', '-preset', 'fast', '-crf', '18',
          '-vf', f'trim=end={SEGMENT},pad=ceil(iw/2)*2:ceil(ih/2)*2', '-pix_fmt', 'yuv420p',
@@ -29,6 +31,14 @@ def fingerprint(path):
 class Converter:
     def __init__(self, root, state):
         self.root = root.resolve()
+        self.roots = (self.root,)
+        # Only the known home-directory alias may extend the configured scope.
+        if self.root == WEBDAV_LINK.parent and WEBDAV_LINK.is_symlink():
+            try:
+                if WEBDAV_LINK.resolve(strict=True) == WEBDAV_TARGET and WEBDAV_TARGET.is_dir():
+                    self.roots += (WEBDAV_TARGET,)
+            except (OSError, RuntimeError):
+                pass  # A broken or inaccessible link must not prevent startup.
         self.state = state
         self.results = Results(state.with_name("results.sqlite3"))
         self.lock = threading.RLock()
@@ -48,10 +58,21 @@ class Converter:
     def path(self, value):
         if not isinstance(value, str) or not value.strip():
             raise ValueError('경로를 입력하세요.')
-        path = (self.root / value).resolve()
-        if not path.is_relative_to(self.root):
+        try:
+            path = (self.root / value).resolve()
+        except RuntimeError as error:
+            raise ValueError('심볼릭 링크 순환을 확인하세요.') from error
+        if not any(path.is_relative_to(root) for root in self.roots):
             raise ValueError('시작 폴더 범위를 벗어났습니다.')
         return path
+
+    def browse_link(self, child):
+        if child != WEBDAV_LINK or WEBDAV_TARGET not in self.roots:
+            return False
+        try:
+            return self.path(str(child)) == WEBDAV_TARGET and child.is_dir()
+        except (OSError, ValueError):
+            return False
 
     def start(self, source, output):
         with self.lock:

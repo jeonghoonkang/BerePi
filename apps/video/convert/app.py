@@ -66,12 +66,13 @@ def create_app(engine, password=None):
             path = path.parent
         entries = []
         for child in path.iterdir():
-            if child.name.startswith('.') or child.is_symlink():
+            if child.name.startswith('.') or (child.is_symlink() and not engine.browse_link(child)):
                 continue
             folder = child.is_dir()
             if folder or (child.is_file() and child.suffix.lower() in EXTENSIONS):
                 entries.append(dict(name=child.name, folder=folder, path=str(child)))
-        return jsonify(path=str(path), parent=str(path.parent) if path != engine.root else None,
+        parent = engine.root if path in engine.roots else path.parent
+        return jsonify(path=str(path), parent=str(parent) if path != engine.root else None,
                        entries=sorted(entries, key=lambda item: (not item['folder'], item['name'].lower())))
 
     @app.get('/videos')

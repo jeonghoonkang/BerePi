@@ -108,20 +108,21 @@ class Recycle:
 
     def comparisons(self):
         rows = []
-        for token, original, converted in self.engine.results.read(self.engine.root):
+        for token, original, converted in self.engine.results.read(self.engine.roots):
             rows.append(dict(id=token, source=original[0], target=converted[0],
                              before=original[1], after=converted[1],
                              source_ok=self.unchanged(original), target_ok=self.unchanged(converted)))
         deleted = [dict(id=key, path=item['path'], size=item['size'])
                    for key, item in self.records.items()
-                   if item.get('original') and Path(item['path']).is_relative_to(self.engine.root)]
+                   if item.get('original') and any(Path(item['path']).is_relative_to(root)
+                                                   for root in self.engine.roots)]
         return dict(rows=rows, deleted=deleted[::-1])
 
     def move_original(self, key):
         self.require_idle()
         if not isinstance(key, str) or not key:
             raise ValueError('변환 기록을 선택하세요.')
-        result = next(self.engine.results.read(self.engine.root, key), None)
+        result = next(self.engine.results.read(self.engine.roots, key), None)
         if not result:
             raise ValueError('변환 완료 기록이 없습니다.')
         _, original, converted = result

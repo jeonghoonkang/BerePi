@@ -24,6 +24,53 @@ class ConversionTests(unittest.TestCase):
         self.assertFalse(self.engine.worker.is_alive())
         return self.engine.data['history'][0]
 
+    def webdav_layout(self):
+        home = self.root / 'home/tinyos'
+        target = self.root / 'var/www/html/webdav'
+        home.mkdir(parents=True)
+        target.mkdir(parents=True)
+        alias = home / 'webdav'
+        alias.symlink_to(target, target_is_directory=True)
+        constants = patch.multiple('converter', WEBDAV_LINK=alias, WEBDAV_TARGET=target)
+        constants.start()
+        self.addCleanup(constants.stop)
+        self.engine = Converter(home, self.state)
+        self.client = create_app(self.engine).test_client()
+        return home, alias, target
+
+    def test_webdav_navigation_and_scope(self):
+        home, alias, target = self.webdav_layout()
+        (home / 'other').symlink_to(target.parent)
+        (target / 'escape').symlink_to(target.parent)
+        (target / 'clip.MP4').write_bytes(b'mp4')
+        entries = self.client.get('/browse').json['entries']
+        self.assertEqual([item['name'] for item in entries], ['webdav'])
+        listing = self.client.get('/browse', query_string={'path':str(alias)}).json
+        self.assertEqual(listing['parent'], str(home))
+        self.assertEqual(listing['entries'], [])
+        self.assertEqual(self.client.get('/videos?path=webdav').json['files'][0]['size'], 3)
+        for path in ['webdav/..', 'webdav/escape', 'other', str(target.parent)]:
+            self.assertEqual(self.client.get('/browse', query_string={'path':path}).status_code, 400)
+        alias.unlink()
+        alias.symlink_to(target.parent)
+        self.assertFalse(self.client.get('/browse').json['entries'])
+        self.assertEqual(self.client.get('/browse?path=webdav').status_code, 400)
+        self.assertEqual(Converter(home, self.state).roots, (home,))
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+    def test_webdav_conversion(self):
+        home, alias, target = self.webdav_layout()
+        src = target / '영상.mkv'
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=size=96x64',
+                        '-t','1','-c:v','libx264',str(src)], check=True)
+        job = self.run_job(str(alias))
+        self.assertEqual(job['done'], 1, job)
+        self.assertTrue((target / 'mp4/영상.mp4').is_file())
+        row, = self.client.get('/results').json['rows']
+        self.assertTrue(row['source_ok'] and row['target_ok'])
+        self.assertEqual(self.run_job(str(alias / src.name), 'webdav/out')['done'], 1)
+        self.assertTrue((target / 'out/영상.mp4').is_file())
+
     def test_external_auth(self):
         password = network_password(self.root)
         self.assertEqual(password, network_password(self.root))
