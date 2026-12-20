@@ -1,5 +1,7 @@
 # BerePi 영상 변환
 
+[Ubuntu 22.04에 Caddy 2 설치 및 외부 브라우저 인증서 등록](#도메인-없이-외부-ip로-ssh-터미널-사용하기)
+
 macOS·Linux에서 Python 3.10 이상으로 실행하는 로컬 웹 앱입니다. 저장소 루트에서 다음 명령을 실행합니다.
 
 ```bash
@@ -139,19 +141,146 @@ SSH 연결은 변환 서버에서 시작되므로 해당 서버에서 접근 가
 
 ## 도메인 없이 외부 IP로 SSH 터미널 사용하기
 
-원격 브라우저 → HTTPS 프록시 → 같은 서버의 변환 앱 → 내부 SSH 대상으로 연결합니다. 브라우저는 SSH 대상과 같은 네트워크에 있을 필요가 없습니다. 이 구성은 Caddy 2, Python 3, OpenSSL, curl, OpenSSH 클라이언트가 있는 서버용입니다. [Caddy 설치 안내](https://caddyserver.com/docs/install)를 참고하세요.
+외부 브라우저는 HTTPS로 Caddy에 접속하고, 변환 앱은 서버 내부에서 SSH 대상에 연결합니다. 브라우저가 SSH 대상과 같은 네트워크에 있을 필요는 없습니다.
 
-1. 기존 HTTP 앱을 중지하고 변환 서버의 일반 사용자 계정으로 아래 명령을 실행합니다. 묻는 주소에는 **브라우저에서 접속할 웹 서버의 외부 IP**만 입력합니다. 내부 SSH 대상의 IP는 터미널 화면에 입력합니다.
+```text
+외부 브라우저 → https://외부IP:7077 → Caddy → 127.0.0.1:17078 → 변환 앱 → 내부 SSH 대상:22
+```
 
-   ```bash
-   cd ~/BerePi/apps/video/convert
-   bash run_proxy.sh
-   ```
+아래의 `203.0.113.10`은 예시입니다. **웹 서버에 접속할 때는 실제 외부 IP를 사용하고, 내부 SSH 대상 주소는 로그인 후 터미널에 입력하세요.**
 
-   예시 실행 명령은 `bash run_proxy.sh 203.0.113.10 --root /home/tinyos`입니다. 예시 주소는 실제 외부 IP로 바꾸세요. 프록시가 TCP 7077을 사용하며 앱은 127.0.0.1:17078에서만 수신합니다. 포트 변경은 `BEREPI_PORT=8443 BEREPI_BACKEND_PORT=17079 bash run_proxy.sh`처럼 지정합니다. 공유기 사용 시 외부와 내부의 프록시 포트를 동일하게 설정합니다. SSH 22번과 앱 내부 포트는 외부에 공개할 필요가 없습니다. 가능하면 방화벽 또는 VPN으로 허용할 접속 기기를 제한하세요.
+### 1. Ubuntu 22.04 서버에 Caddy 2 설치
 
-2. 서버에 표시된 공개 인증서 `~/.berepi-video/proxy/data/caddy/pki/authorities/local/root.crt`만 신뢰할 수 있는 경로로 원격 기기에 복사합니다. 서버에 표시된 SHA-256 지문과 원격 기기에서 `openssl x509 -in root.crt -noout -fingerprint -sha256`으로 확인한 지문을 대조합니다. 일치하면 사용할 브라우저의 인증 기관 저장소에 등록합니다. 브라우저가 이 CA가 서명한 인증서를 신뢰하게 되므로 개인 키와 CA 디렉터리는 외부로 복사하지 마세요. 인증서 경고가 계속되면 로그인하지 마세요.
-3. `https://외부IP:7077/#ssh`에서 계정 `berepi`로 로그인합니다. 프록시 전용 비밀번호는 서버에서 `cat ~/.berepi-video/proxy/network-password`로 확인합니다. 기존 HTTP용 비밀번호와 분리합니다.
-4. 터미널에 내부 대상의 주소, SSH 포트와 사용자명을 입력합니다. 최초 연결 시 SSH 호스트 키 지문도 별도로 대조합니다. Ctrl+C로 프록시와 앱을 함께 종료합니다.
+이미 `caddy version`에서 최신 안정판 2.x가 표시되면 2단계로 넘어갑니다. 처음 설치하는 경우 [Caddy 공식 설치 안내](https://caddyserver.com/docs/install#debian-ubuntu-raspbian)에 따라 안정판 APT 저장소를 등록합니다.
 
-이 구성은 전용 Caddy 프로세스를 실행합니다. 기존 Caddy 서비스의 설정이나 운영체제의 인증서 저장소를 수정하지 않습니다. 외부 IP가 바뀌면 새 주소로 다시 실행하세요. Caddy 데이터 디렉터리를 유지하면 같은 CA를 재사용합니다.
+```bash
+sudo apt update
+sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https \
+  ca-certificates curl gnupg openssl openssh-client python3-venv
+
+curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+  | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+  | sudo tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+sudo chmod 0644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg \
+  /etc/apt/sources.list.d/caddy-stable.list
+
+sudo apt update
+sudo apt install -y caddy
+caddy version
+```
+
+패키지 설치 시 기본 `caddy.service`가 자동으로 시작됩니다. BerePi는 프로젝트의 [Caddyfile](Caddyfile)로 전용 프로세스를 실행합니다. **다른 웹사이트가 기본 Caddy 서비스를 사용하지 않는 경우에만** 다음 명령으로 기본 서비스를 중지할 수 있습니다. 기존 Apache나 WebDAV는 그대로 두세요.
+
+```bash
+sudo systemctl disable --now caddy
+```
+
+### 2. Ubuntu 서버에서 HTTPS 프록시 시작
+
+기존 `run.sh` 프로세스를 Ctrl+C로 종료합니다. 영상 파일에 접근할 수 있는 일반 사용자 계정으로 실행하세요. `sudo`로 실행하면 인증서와 설정이 다른 사용자 홈에 생성될 수 있습니다.
+
+```bash
+cd ~/BerePi/apps/video/convert
+bash run_proxy.sh
+```
+
+입력 요청에는 `https://`와 포트를 뺀 외부 IP만 입력합니다. 명령에 직접 지정할 수도 있습니다.
+
+```bash
+bash run_proxy.sh 203.0.113.10 --root /home/tinyos
+```
+
+- 실행 창은 열어 두세요. Ctrl+C를 누르면 프록시와 앱이 함께 종료됩니다.
+- 공유기를 사용한다면 외부 TCP 7077을 Ubuntu 서버의 내부 IP와 TCP 7077로 전달합니다. 가능하면 방화벽이나 VPN으로 접속 기기를 제한하세요. 내부 앱 포트 17078과 SSH 포트 22는 이 기능을 위해 외부에 개방할 필요가 없습니다.
+- 포트를 바꾸려면 `BEREPI_PORT=8443 BEREPI_BACKEND_PORT=17079 bash run_proxy.sh`처럼 실행합니다. 외부와 내부의 프록시 포트를 동일하게 설정하세요.
+
+서버의 다른 터미널에서 수신 상태를 확인합니다. 기본 설정에서는 Caddy가 7077에서, 앱이 `127.0.0.1:17078`에서 수신합니다.
+
+```bash
+sudo ss -lntp | grep -E ':(7077|17078)\b'
+```
+
+### 3. 공개 인증서 복사 및 SHA-256 지문 확인
+
+Caddy는 자체 인증기관(CA)을 만듭니다. [Caddy의 내부 인증서 안내](https://caddyserver.com/docs/automatic-https#local-https)에 따라 외부 브라우저가 실행되는 기기마다 최초 한 번 이 CA를 신뢰하도록 등록합니다.
+
+**Ubuntu 서버에서** 프록시를 실행한 사용자로 아래 명령을 실행합니다. Windows와 macOS에서 같은 파일을 사용할 수 있도록 공개 인증서를 DER 형식으로 내보냅니다.
+
+```bash
+CA="$HOME/.berepi-video/proxy/data/caddy/pki/authorities/local/root.crt"
+openssl x509 -in "$CA" -noout -fingerprint -sha256
+openssl x509 -in "$CA" -outform DER -out "$HOME/BerePi-Caddy-Root.cer"
+sha256sum "$HOME/BerePi-Caddy-Root.cer"
+```
+
+**외부 기기에는 `BerePi-Caddy-Root.cer`만 전달하세요.** 기존에 신뢰하는 SFTP·HTTPS WebDAV 또는 USB를 사용합니다. 개인 키인 `root.key`, `intermediate.key`와 CA 디렉터리 전체를 복사하지 마세요.
+
+기존 SSH 접속 경로가 있다면 외부 컴퓨터의 다운로드 폴더에서 다음 명령으로 가져올 수도 있습니다. `tinyos@server.example`은 실제 서버 계정과 주소로 바꾸세요.
+
+```bash
+scp tinyos@server.example:BerePi-Caddy-Root.cer .
+```
+
+외부 기기에서 아래 명령으로 파일 해시를 확인하고, **서버 터미널의 `sha256sum` 값과 64자리 전체가 일치할 때만** 등록합니다. 대소문자는 무관합니다. 루트 CA를 등록하면 해당 CA가 서명한 다른 사이트 인증서도 신뢰할 수 있으므로 서버의 개인 키를 보호하세요.
+
+**macOS 터미널**
+
+```bash
+shasum -a 256 ~/Downloads/BerePi-Caddy-Root.cer
+```
+
+**Windows PowerShell**
+
+```powershell
+Get-FileHash -Algorithm SHA256 -Path "$HOME\Downloads\BerePi-Caddy-Root.cer"
+```
+
+### 4. 외부 기기에 인증서 등록
+
+사용 중인 운영체제에 해당하는 절차만 진행합니다. 등록 후 브라우저를 완전히 종료했다가 다시 실행하세요.
+
+#### macOS에서 Safari 또는 Chrome 사용
+
+1. Spotlight에서 **키체인 접근**을 열고 **로그인** 키체인을 선택합니다.
+2. **파일 → 항목 가져오기**에서 `BerePi-Caddy-Root.cer`를 선택합니다.
+3. 가져온 Caddy 루트 인증서를 더블클릭하고 **신뢰**를 펼칩니다.
+4. **SSL(Secure Sockets Layer)** 항목을 **항상 신뢰**로 설정합니다. 창을 닫고 Mac 사용자 인증을 완료합니다.
+
+[Apple 키체인 신뢰 설정 안내](https://support.apple.com/ko-kr/guide/keychain-access/kyca11871/mac)
+
+#### Windows에서 Edge 또는 Chrome 사용
+
+1. `BerePi-Caddy-Root.cer`를 더블클릭한 뒤 **인증서 설치 → 현재 사용자**를 선택합니다.
+2. **모든 인증서를 다음 저장소에 저장 → 찾아보기 → 신뢰할 수 있는 루트 인증 기관**을 선택합니다.
+3. **다음 → 마침**을 누르고 확인한 인증서인지 대조한 뒤 승인합니다.
+
+대신 [Microsoft의 Import-Certificate](https://learn.microsoft.com/en-us/powershell/module/pki/import-certificate) 명령으로 현재 사용자 저장소에 등록할 수 있습니다.
+
+```powershell
+Import-Certificate -FilePath "$HOME\Downloads\BerePi-Caddy-Root.cer" -CertStoreLocation "Cert:\CurrentUser\Root"
+```
+
+#### Firefox 사용
+
+Windows와 macOS에서는 먼저 운영체제에 등록한 인증서로 접속해 봅니다. Firefox가 신뢰하지 않으면 **설정 → 개인 정보 및 보안 → 인증서 → 인증서 보기 → 인증 기관 → 가져오기**에서 확인한 파일을 선택하고 웹사이트 식별을 위한 신뢰를 허용합니다. [Mozilla 인증기관 설정 안내](https://support.mozilla.org/en-US/kb/setting-certificate-authorities-firefox)
+
+### 5. HTTPS 로그인과 SSH 접속 확인
+
+1. 브라우저에서 실행 로그의 `https://외부IP:7077/#ssh`를 엽니다. **인증서 경고가 남아 있으면 로그인하지 마세요.**
+2. 웹 계정은 `berepi`입니다. Ubuntu 서버에서 아래 명령으로 프록시 전용 비밀번호를 확인합니다. 기존 HTTP 접속용 비밀번호와 별개입니다.
+3. **SSH 터미널**에 내부 SSH 대상의 IP(예: `192.168.0.19`), 포트(기본 `22`), 사용자명(예: `tinyos`)을 입력하고 **SSH 연결**을 누릅니다. 처음 접속할 때는 대상 서버의 SSH 호스트 키 지문도 별도로 대조한 뒤 SSH 계정으로 로그인합니다.
+
+```bash
+cat ~/.berepi-video/proxy/network-password
+```
+
+| 증상 | 확인할 사항 |
+|---|---|
+| 인증기관을 신뢰할 수 없음 | 현재 프록시가 사용하는 CA의 지문과 외부 기기에 등록한 인증서가 일치하는지 확인합니다. |
+| 인증서 주소 불일치 | 브라우저의 외부 IP와 프록시 시작 시 지정한 IP를 비교합니다. IP가 변경됐다면 새 IP로 다시 실행합니다. |
+| HTTPS 연결 실패 | 기존 HTTP 앱이 종료됐는지, Caddy가 7077을 수신하는지, 포트 전달과 방화벽 설정이 맞는지 확인합니다. |
+| HTTP 403 또는 502 | 시작 로그의 HTTPS 주소로 접속했는지, 내부 앱이 지정된 루프백 포트에서 실행 중인지 확인합니다. |
+| 웹 로그인 후 SSH 시간 초과 | Ubuntu 웹 서버에서 내부 SSH 대상까지의 연결과 SSH 서비스 상태를 확인합니다. |
+
+Caddy 데이터 디렉터리를 유지하면 서버를 재시작하거나 사이트 인증서가 갱신돼도 동일한 CA를 재사용합니다. CA가 교체되면 기존 신뢰 항목을 제거하고 새 지문부터 다시 확인하세요.
