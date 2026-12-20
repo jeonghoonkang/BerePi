@@ -1,0 +1,13 @@
+{
+	admin off
+	default_sni {$BEREPI_IP}
+	auto_https disable_redirects
+	skip_install_trust
+}
+
+{$BEREPI_ORIGIN} {
+	tls internal
+	reverse_proxy 127.0.0.1:{$BEREPI_BACKEND_PORT} {
+		header_up X-Forwarded-Proto https
+	}
+}

@@ -82,3 +82,5 @@ nav button[aria-pressed=true]{background:white;color:#5141cc;box-shadow:0 1px 4p
 #terminal .xterm{height:100%}
 @media(max-width:800px){#sshForm{grid-template-columns:1fr 110px}#sshForm label:nth-child(3){grid-column:1/-1}.consoleHead b{width:100%}#terminal{padding:6px}}
 #ffmpegInfo{margin:-12px 0 16px;overflow-wrap:anywhere}
+#sshHelp{margin:12px 0 18px;padding:14px 18px;border-radius:10px;background:#ececfc}
+#sshHelp a{color:#4532bd;font-weight:600}

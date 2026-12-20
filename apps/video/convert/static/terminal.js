@@ -2,6 +2,13 @@
   let term, fit, token, timer, tick, elapsedStart, sending = false, input = '';
   const allowed = location.protocol === 'https:' || ['localhost','127.0.0.1'].includes(location.hostname);
   const fields = ['sshIP','sshPort','sshUser'];
+  function updateLinks() {
+    const params = new URLSearchParams({
+      ip:$('sshIP').value.trim(), port:$('sshPort').value, user:$('sshUser').value.trim()
+    });
+    $('secureSSH').href = 'https://'+location.host+location.pathname+'#ssh?'+params;
+    $('localSSH').href = 'http://127.0.0.1:'+(location.port || '80')+'/#ssh?'+params;
+  }
   function showSSH(enabled) {
     $('sshPanel').hidden = !enabled;
     $('videoPanel').hidden = enabled;
@@ -35,7 +42,10 @@
   $('videoTab').onclick = () => showSSH(false);
   $('sshTab').onclick = () => showSSH(true);
   if (!allowed) {
-    $('sshMessage').textContent = '외부 HTTP에서는 SSH 입력을 전송할 수 없습니다. HTTPS로 접속하거나 SSH 터널을 통해 localhost에서 열어 주세요.';
+    $('sshMessage').textContent = location.origin+'은 외부 HTTP 주소입니다. SSH 비밀번호를 보호하기 위해 연결을 차단했습니다.';
+    $('sshHelp').hidden = false;
+    updateLinks();
+    $('sshForm').addEventListener('input',updateLinks);
     $('sshOpen').disabled = true;
   }
   function state(active) {
@@ -53,7 +63,7 @@
     clearTimeout(timer);
     clearInterval(tick);
     updateClock();
-    $('sshStatus').textContent = '세션 종료';
+    $('sshStatus').textContent = message ? '연결 오류' : '세션 종료';
     $('sshMessage').textContent = message;
     state(false);
     if (notify && old) api('/ssh/close',{token:old}).catch(()=>{});
@@ -71,7 +81,7 @@
       const result = await api('/ssh/exchange',{token, input:chunk, rows:term.rows, cols:term.cols});
       if (current !== token) return;
       if (result.output) term.write(Uint8Array.from(atob(result.output),c=>c.charCodeAt(0)));
-      if (result.closed) finish('',false);
+      if (result.closed) finish(result.error || '',false);
       else timer = setTimeout(exchange, input ? 0 : result.output || chunk ? 40 : 180);
     } catch (error) {
       if (current === token) finish(error.message);
@@ -107,6 +117,15 @@
     }
   };
   $('sshClose').onclick = () => finish('');
+  // Only prefill the form. An explicit click is required to open a session.
+  if (location.hash === '#ssh' || location.hash.startsWith('#ssh?')) {
+    const params = new URLSearchParams(location.hash.slice(5));
+    $('sshIP').value = params.get('ip') || '';
+    $('sshPort').value = params.get('port') || '22';
+    $('sshUser').value = params.get('user') || '';
+    if (!allowed) updateLinks();
+    showSSH(true);
+  }
   window.addEventListener('pagehide', () => {
     if (token) {
       navigator.sendBeacon('/ssh/close',new Blob([JSON.stringify({token})],{type:'application/json'}));

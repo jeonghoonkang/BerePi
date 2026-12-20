@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from app import create_app
 from converter import Converter
-from ssh_terminal import command
+from ssh_terminal import command, connection_error
 
 
 class TerminalTests(unittest.TestCase):
@@ -19,6 +19,33 @@ class TerminalTests(unittest.TestCase):
         self.client = app.test_client()
         self.headers = {'Origin':'http://localhost'}
         self.body = dict(ip='127.0.0.1', port=22, user='tester')
+
+    def test_https_proxy_requires_expected_origin_and_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = 'https://192.0.2.10:7077'
+            engine = Converter(Path(tmp), Path(tmp) / 'state.json')
+            client = create_app(engine, 'test-password', origin).test_client()
+            login = ('berepi', 'test-password')
+            self.assertEqual(client.get('/state').status_code, 403)
+            self.assertEqual(client.get('/state', base_url=origin).status_code, 401)
+            self.assertEqual(client.get('/state', base_url=origin, auth=login).status_code, 200)
+            self.assertEqual(client.get('/state', base_url='https://other', auth=login).status_code, 403)
+            self.assertEqual(client.get('/state', base_url=origin, auth=login,
+                                        environ_overrides={'REMOTE_ADDR':'192.0.2.1'}).status_code, 403)
+            with patch('ssh_terminal.Session') as session:
+                session.return_value.started = 123
+                response = client.post('/ssh/open', base_url=origin, auth=login,
+                                       headers={'Origin':origin}, json=self.body)
+                self.assertEqual(response.status_code, 200)
+                client.application.extensions['terminals'].shutdown()
+
+    def test_network_errors(self):
+        prefix = b'ssh: connect to host 192.0.2.1 port 22: '
+        for reason in (b'Network is unreachable', b'Operation timed out', b'Connection timed out',
+                       b'No route to host'):
+            self.assertIn('네트워크', connection_error(prefix + reason))
+        self.assertIn('거부', connection_error(prefix + b'Connection refused'))
+        self.assertIsNone(connection_error(b'normal shell output'))
 
     def test_validation(self):
         for invalid in [dict(ip='-o'), dict(ip='host.example'), dict(user='a b'),

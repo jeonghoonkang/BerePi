@@ -22,6 +22,10 @@
 <button id="sshClose" type="button" disabled>연결 종료</button>
 </form>
 <p id="sshMessage" role="alert"></p>
+<div id="sshHelp" hidden>
+<p>웹 서버에서 HTTPS를 설정한 뒤 <a id="secureSSH" rel="noreferrer">HTTPS 터미널 열기</a>를 선택하세요. SSH 대상은 그대로 유지됩니다.</p>
+<p>이 컴퓨터에서 변환 서버를 실행하는 경우에만 <a id="localSSH" rel="noreferrer">로컬 SSH 터미널 열기</a>를 사용하세요.</p>
+</div>
 <div class="console">
 <div class="consoleHead"><b id="sshStatus" role="status">연결 대기</b><span>시작 <time id="sshStart">—</time></span><span>경과 <time id="sshElapsed">—</time></span></div>
 <div id="terminal"></div>

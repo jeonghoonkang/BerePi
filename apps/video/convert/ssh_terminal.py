@@ -57,6 +57,18 @@ os.execv(sys.argv[1], sys.argv[1:])
 """
 
 
+def connection_error(output):
+    # Only classify connection diagnostics, never store terminal text.
+    if b'ssh: connect to host ' not in output:
+        return None
+    if b'Connection refused' in output:
+        return '대상에서 연결을 거부했습니다. SSH 서비스와 포트 번호를 확인하세요.'
+    if any(reason in output for reason in (b'Network is unreachable', b'No route to host',
+                                           b'Operation timed out', b'Connection timed out')):
+        return '변환 서버에서 SSH 대상에 도달하지 못했습니다. 대상 IP, 네트워크·VPN 연결과 방화벽을 확인하세요.'
+    return None
+
+
 class Session:
     def __init__(self, body, known_hosts):
         args = command(body, known_hosts)
@@ -64,6 +76,7 @@ class Session:
         self.started = time.time()
         self.last_poll = self.last_input = time.monotonic()
         self.pending = bytearray()
+        self.error = None
         self.fd, slave = os.openpty()
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, self.size)
@@ -108,7 +121,9 @@ class Session:
             if error.errno != errno.EIO:
                 raise
             closed = True
-        return dict(output=base64.b64encode(output).decode(), closed=closed)
+        self.error = connection_error(output) or self.error
+        return dict(output=base64.b64encode(output).decode(), closed=closed,
+                    error=self.error if closed else None)
 
     def close(self):
         os.close(self.fd)

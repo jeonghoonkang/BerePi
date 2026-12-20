@@ -27,7 +27,7 @@ def network_password(directory):
     return password
 
 
-def create_app(engine, password=None):
+def create_app(engine, password=None, proxy_origin=None):
     recycle = Recycle(engine)
     app = Flask(__name__)
     app.config['MAX_CONTENT_LENGTH'] = 65536
@@ -35,7 +35,10 @@ def create_app(engine, password=None):
 
     @app.before_request
     def authorize():
-        local = (request.remote_addr == '127.0.0.1' and
+        if proxy_origin and (request.remote_addr != '127.0.0.1' or not request.is_secure
+                             or request.host_url.rstrip('/') != proxy_origin):
+            abort(403)
+        local = (not proxy_origin and request.remote_addr == '127.0.0.1' and
                  urlsplit('//' + request.host).hostname in ('localhost', '127.0.0.1'))
         if not local:
             if not password:
@@ -143,9 +146,15 @@ if __name__ == '__main__':
     parser.add_argument('--config', type=Path, help='허용할 디렉터리 링크 설정 파일 (기본 symlinks.json)')
     parser.add_argument('--host', choices=['127.0.0.1', '0.0.0.0'], default='127.0.0.1')
     parser.add_argument('--port', type=int, default=5070)
+    parser.add_argument('--proxy-origin', help='같은 서버의 HTTPS 프록시에서 사용하는 외부 주소')
     parser.add_argument('--cert', help='HTTPS PEM 인증서 체인')
     parser.add_argument('--key', help='HTTPS PEM 개인 키')
     args = parser.parse_args()
+    if args.proxy_origin:
+        origin = urlsplit(args.proxy_origin)
+        if (args.host != '127.0.0.1' or args.cert or args.key or origin.scheme != 'https'
+                or not origin.hostname or origin.username or origin.path or origin.query or origin.fragment):
+            parser.error('프록시 모드는 127.0.0.1 및 https://호스트:포트 형식의 외부 주소가 필요합니다.')
     if bool(args.cert) != bool(args.key):
         parser.error('--cert와 --key를 함께 지정하세요.')
     if not args.root.is_dir():
@@ -172,13 +181,18 @@ if __name__ == '__main__':
             parser.error(str(error))
         for link, target in engine.links.items():
             print(f'허용 링크 {link} → {target}')
-        password = network_password(state_dir) if args.host == '0.0.0.0' else None
+        # Isolate proxy credentials from any previously used over plain HTTP.
+        auth_dir = state_dir
+        if args.proxy_origin:
+            auth_dir = state_dir / 'proxy'
+            auth_dir.mkdir(mode=0o700, exist_ok=True)
+        password = network_password(auth_dir) if args.host == '0.0.0.0' or args.proxy_origin else None
         if password:
-            print('외부 로그인 계정 berepi · 비밀번호 파일', state_dir / 'network-password')
-        app = create_app(engine, password)
+            print('외부 로그인 계정 berepi · 비밀번호 파일', auth_dir / 'network-password')
+        app = create_app(engine, password, args.proxy_origin)
         app.config['FFMPEG'] = profile.summary
         scheme = 'https' if args.cert else 'http'
-        print(f'{scheme}://{args.host}:{args.port}', flush=True)
+        print(args.proxy_origin or f'{scheme}://{args.host}:{args.port}', flush=True)
         try:
             if args.cert:
                 from cheroot.wsgi import Server
@@ -192,7 +206,10 @@ if __name__ == '__main__':
                 finally:
                     server.stop()
             else:
-                serve(app, host=args.host, port=args.port, max_request_body_size=65536)
+                proxy = {}
+                if args.proxy_origin:
+                    proxy = dict(trusted_proxy='127.0.0.1', trusted_proxy_headers={'x-forwarded-proto'})
+                serve(app, host=args.host, port=args.port, max_request_body_size=65536, **proxy)
         finally:
             app.extensions['terminals'].shutdown()
             engine.pause()
