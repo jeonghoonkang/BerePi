@@ -28,6 +28,7 @@
     if (status.kind === 'source_folder_sync') return '하위 폴더 새 파일 스캔·병합';
     if (status.kind?.startsWith('duplicate_db_')) return '중복 DB 항목 정리';
     if (status.kind === 'similar_remove') return '유사 사진 원본 삭제';
+    if (status.kind === 'similar_cleanup') return '기존 복사본 정리';
     if (status.kind === 'similar_restore') return '유사 사진 원본 복원';
     if (status.kind === 'duplicate_trash') return '중복 파일 삭제';
     if (status.kind === 'duplicate_restore') return '중복 파일 복원';

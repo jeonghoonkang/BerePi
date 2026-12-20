@@ -1,4 +1,5 @@
 """Incremental, size-first visual comparisons, independent of the media JSON."""
+import errno
 import hashlib
 import io
 import json
@@ -6,7 +7,7 @@ import os
 import shutil
 import sqlite3
 import stat
-import tempfile
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -19,6 +20,10 @@ from scan_engine import local_media_files
 
 # Keep legacy deletion records and photo features, but never resume a managed comparison.
 SOURCE_SCOPE = 'sources-v1:'
+
+# Preserve old copied=1 records. A photo may have both a legacy copy and a trash entry.
+LEGACY = 1
+TRASH = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS photos(
@@ -33,6 +38,7 @@ CREATE TABLE IF NOT EXISTS members(
 CREATE INDEX IF NOT EXISTS candidates ON members(scope,size,group_id);
 CREATE INDEX IF NOT EXISTS groups_by_scope ON members(scope,group_id);
 CREATE INDEX IF NOT EXISTS photo_memberships ON members(id);
+CREATE TABLE IF NOT EXISTS legacy_cleanup(name TEXT PRIMARY KEY, signature TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -79,6 +85,7 @@ class SimilarPhotos:
         key = hashlib.sha256(str(library.db).encode()).hexdigest()[:16]
         self.db = self.root / 'similar_db' / (key + '.sqlite')
         self.copies = self.root / 'photos'
+        self.trash = self.root / 'trash'
 
     def sources(self):
         return {s['source_id']: s for s in self.library.config()['sources']
@@ -99,7 +106,7 @@ class SimilarPhotos:
         if any(self.root.is_relative_to(p) or p.is_relative_to(self.root)
                for p in (managed, self.library.db)):
             raise ValueError('similar_find와 관리 폴더·DB 경로가 겹칩니다.')
-        for folder in (self.root, self.db.parent, self.copies):
+        for folder in (self.root, self.db.parent):
             if folder.is_symlink():
                 raise ValueError('similar_find에 심볼릭 링크를 사용할 수 없습니다.')
             folder.mkdir(exist_ok=True, mode=0o700)
@@ -116,35 +123,67 @@ class SimilarPhotos:
         finally:
             db.close()
 
-    def copy_path(self, photo):
+    def copy_path(self, photo, *, trash=False):
         suffix = Path(photo['path']).suffix.lower()
         if len(photo['id']) != 32 or not photo['id'].isalnum() or suffix not in IMAGE_EXTENSIONS:
             raise ValueError('잘못된 사진 정보입니다.')
-        path = self.copies / (photo['id'] + suffix)
+        folder = self.trash if trash else self.copies
+        if folder.is_symlink() or folder.resolve() != folder:
+            raise ValueError('보관 폴더 링크는 사용할 수 없습니다.')
+        path = folder / (photo['id'] + suffix)
         if path.is_symlink():
             raise ValueError('복사본 링크는 사용할 수 없습니다.')
         return path
 
-    def archive(self, db, photo):
-        target = self.copy_path(photo)
-        if photo['copied'] and target.is_file():
-            return
-        path = Path(photo['path'])
-        if path.resolve() != path or signature(path)[0] != photo['signature']:
-            raise ValueError(f'검사 중 원본 변경. {path}')
-        reserve = self.library.config().get('scan_min_free_mb', 512) * 1024 ** 2
-        if shutil.disk_usage(self.copies).free < photo['size'] + reserve:
-            raise ValueError('복사본을 저장할 공간이 부족합니다. 공간을 확보하고 이어서 검사하세요.')
-        with tempfile.NamedTemporaryFile(dir=self.copies, delete=False) as temp:
-            staging = Path(temp.name)
+    def stored_path(self, photo):
+        if not photo['deleted'] or not photo['copied']:
+            raise ValueError('삭제한 원본의 보관 기록이 없습니다.')
+        return self.copy_path(photo, trash=bool(photo['copied'] & TRASH))
+
+    def stage_move(self, source, target, row, *, legacy=False):
+        """Publish without overwriting. The caller removes the source only after verification."""
+        before, size = signature(source)
+        if (size != row['size'] or source.resolve() != source or target.parent.resolve() != target.parent
+                or (not row['deleted'] and before != row['signature'])):
+            raise ValueError('이동 경로 또는 파일 크기가 변경되었습니다.')
+        linked = False
+        if not legacy and source.stat().st_nlink == 1:
+            try:
+                os.link(source, target, follow_symlinks=False)
+                linked = True
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.EPERM):
+                    raise
+        if not linked:
+            reserve = self.library.config().get('scan_min_free_mb', 512) * 1024 ** 2
+            if shutil.disk_usage(target.parent).free < size + reserve:
+                raise ValueError('이동할 공간이 부족합니다.')
+            with source.open('rb') as src:
+                dst = target.open('xb')
+                try:
+                    with dst:
+                        shutil.copyfileobj(src, dst)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    shutil.copystat(source, target)
+                    if legacy:
+                        mtime = int(row['signature'].split(':')[3])
+                        os.utime(target, ns=(mtime, mtime))
+                except BaseException:
+                    target.unlink(missing_ok=True)
+                    raise
         try:
-            shutil.copyfile(path, staging)
-            if digest(staging) != photo['sha']:
-                raise ValueError(f'복사본 검증 실패. {path}')
-            os.replace(staging, target)
-            db.execute('UPDATE photos SET copied=1 WHERE id=?', (photo['id'],))
-        finally:
-            staging.unlink(missing_ok=True)
+            after, published = signature(source)[0], signature(target)[0]
+            # Creating a hard link changes ctime, but must preserve inode, size and mtime.
+            if ((linked and (not source.samefile(target) or before.rsplit(':', 1)[0] != after.rsplit(':', 1)[0]))
+                    or (not linked and before != after) or digest(target) != row['sha']
+                    or signature(source)[0] != after or signature(target)[0] != published):
+                raise ValueError('이동 중 원본이 변경되었거나 해시가 다릅니다.')
+            return after, published
+        except BaseException:
+            if source.is_file() and target.resolve() == target and source.resolve() == source:
+                target.unlink(missing_ok=True)
+            raise
 
     def feature(self, db, photo):
         if photo['sha'] or photo['error']:
@@ -167,7 +206,6 @@ class SimilarPhotos:
         # Only decode a singleton when a second file of the same byte size arrives.
         photo = db.execute('SELECT * FROM photos WHERE path=? AND deleted IS NULL', (entry['path'],)).fetchone()
         if not photo:
-            # A retry after a crash can reuse the same destination instead of accumulating copies.
             identity = json.dumps([str(self.library.db), entry['path'], entry['signature']])
             photo_id = hashlib.sha256(identity.encode()).hexdigest()[:32]
             db.execute('INSERT INTO photos(id,path,signature,size) VALUES(?,?,?,?)',
@@ -197,23 +235,17 @@ class SimilarPhotos:
                 continue
             if not cross_source:
                 if photo['sha'] == other['sha']:
-                    matches = {group_id: other['id']}
+                    matches = {group_id: None}
                     break
                 if matches:
                     continue
-            matches[group_id] = other['id']
+            matches[group_id] = None
 
         group = next(iter(matches), photo['id'])
-        if matches:
-            self.archive(db, photo)
-            for other_id in matches.values():
-                check()
-                other = db.execute('SELECT * FROM photos WHERE id=?', (other_id,)).fetchone()
-                self.archive(db, other)
-            for old_group in matches:
-                if old_group != group:
-                    db.execute('UPDATE members SET group_id=? WHERE scope=? AND group_id=?',
-                               (group, scope, old_group))
+        for old_group in matches:
+            if old_group != group:
+                db.execute('UPDATE members SET group_id=? WHERE scope=? AND group_id=?',
+                           (group, scope, old_group))
         db.execute('INSERT INTO members VALUES(?,?,?,?,?)',
                    (scope, photo['id'], entry['source'], entry['size'], group))
         return bool(matches)
@@ -300,7 +332,7 @@ class SimilarPhotos:
         sources = self.sources()
         result = dict(sources=[dict(source_id=key, root=s['root']) for key, s in sources.items()],
                       managed_root=self.library.config()['managed_root'], root=str(self.root),
-                      copies=str(self.copies), database=str(self.db), groups=[], total=0, offset=offset, limit=10)
+                      copies=str(self.copies), trash=str(self.trash), database=str(self.db), groups=[], total=0, offset=offset, limit=10)
         with self.connect() as db:
             if not ids:
                 last = db.execute("SELECT value FROM settings WHERE key='selection'").fetchone()
@@ -333,7 +365,8 @@ class SimilarPhotos:
                 result['groups'].append(dict(size=members[0]['size'],
                     exact=len({m['sha'] for m in members}) == 1,
                     items=[dict(id=m['id'], path=m['path'], source=m['source'], deleted=m['deleted'],
-                                managed=False, copy=str(self.copy_path(m)) if m['copied'] else None) for m in members]))
+                                managed=False, copy=str(self.stored_path(m))
+                                if m['deleted'] and m['copied'] else None) for m in members]))
         return result
 
     def source_path(self, row):
@@ -374,32 +407,37 @@ class SimilarPhotos:
             raise ValueError('일괄 삭제는 내용이 동일한 원본만 가능합니다.')
         survivor = self.verify(keep)
         original = self.verify(victim)
-        if not victim['copied']:
-            self.archive(db, victim)
-        backup = self.copy_path(victim)
-        backup_signature = signature(backup)[0]
-        if digest(backup) != victim['sha']:
-            raise ValueError('보관용 복사본 검증에 실패했습니다. 삭제하지 않습니다.')
-        if (signature(survivor)[0] != keep['signature'] or
-                signature(original)[0] != victim['signature'] or original.resolve() != original):
-            raise ValueError('확인 중 파일이 변경되었습니다.')
-        if survivor.resolve() != survivor or signature(backup)[0] != backup_signature:
-            raise ValueError('확인 중 보존 경로가 변경되었습니다.')
-        db.execute('UPDATE photos SET deleted=? WHERE id=?', (now(), victim['id']))
-        # A crash after unlink must still leave a durable restore record.
-        db.commit()
+        backup = self.copy_path(victim, trash=True)
+        self.trash.mkdir(exist_ok=True, mode=0o700)
+        if backup.exists():
+            raise ValueError('휴지통에 같은 이름의 파일이 있어 이동하지 않습니다.')
+        src_sig, dst_sig = self.stage_move(original, backup, victim)
         try:
-            original.unlink()
-        except OSError:
-            db.execute('UPDATE photos SET deleted=NULL WHERE id=?', (victim['id'],))
+            # A crash after unlink must still leave a durable restore record.
+            db.execute('UPDATE photos SET deleted=?, copied=copied|? WHERE id=?',
+                       (now(), TRASH, victim['id']))
             db.commit()
+            if (survivor.resolve() != survivor or signature(survivor)[0] != keep['signature']
+                    or original.resolve() != original or signature(original)[0] != src_sig
+                    or backup.resolve() != backup or signature(backup)[0] != dst_sig):
+                raise ValueError('확인 중 파일이 변경되었습니다.')
+            original.unlink()
+        except Exception:
+            db.rollback()
+            # Keep the recovery file if the original vanished or changed.
+            if original.is_file() and original.resolve() == original and signature(original)[0] == src_sig:
+                if backup.resolve() == backup and signature(backup)[0] == dst_sig:
+                    os.unlink(backup)
+                db.execute('UPDATE photos SET deleted=NULL,copied=?,signature=? WHERE id=?',
+                           (victim['copied'], signature(original)[0], victim['id']))
+                db.commit()
             raise
         return dict(deleted=str(original), copy=str(backup))
 
     def restore_one(self, db, scope, data):
         row = db.execute("""SELECT p.*,m.source FROM photos p JOIN members m USING(id)
             WHERE m.scope IN (?,?) AND p.id=? AND p.deleted IS NOT NULL
-              AND m.source<>'@managed' AND p.copied=1""",
+              AND m.source<>'@managed' AND p.copied<>0""",
             (scope, scope.removeprefix(SOURCE_SCOPE), data['id'])).fetchone()
         if not row or data['confirm_path'] != row['path']:
             raise ValueError('이 소스 조합에서 복원할 원본을 찾을 수 없습니다.')
@@ -407,29 +445,36 @@ class SimilarPhotos:
         if target.exists() or target.is_symlink() or db.execute(
                 'SELECT 1 FROM photos WHERE path=? AND deleted IS NULL', (str(target),)).fetchone():
             raise ValueError('복원 경로에 이미 파일 또는 활성 기록이 있습니다.')
-        source = self.copy_path(row)
-        if not source.is_file() or source.resolve() != source:
-            raise ValueError('보관용 복사본을 찾을 수 없습니다.')
+        source = self.stored_path(row)
         if not target.parent.is_dir():
             raise ValueError('원본 폴더 연결과 경로를 확인하세요.')
-        # Stage on the destination filesystem. Linking is atomic and never replaces
-        # a file created by someone else while the backup was being checked.
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
-            staging = Path(out.name)
-        try:
-            shutil.copyfile(source, staging)
-            if digest(staging) != row['sha']:
-                raise ValueError('보관용 복사본의 해시가 다릅니다.')
-            mtime = int(row['signature'].split(':')[3])
-            os.utime(staging, ns=(mtime, mtime))
-            if self.source_path(row) != target:
-                raise ValueError('복원 중 원본 경로가 변경되었습니다.')
-            os.link(staging, target)
-        finally:
-            staging.unlink(missing_ok=True)
-        db.execute('UPDATE photos SET deleted=NULL,signature=? WHERE id=?',
-                   (signature(target)[0], row['id']))
+        legacy = not row['copied'] & TRASH
+        src_sig, dst_sig = self.stage_move(source, target, row, legacy=legacy)
+        if (self.source_path(row) != target or signature(target)[0] != dst_sig
+                or source.resolve() != source or signature(source)[0] != src_sig):
+            raise ValueError('복원 중 파일이 변경되었습니다. 두 경로를 확인하세요.')
+        # Publish the restored path in SQLite before dropping the recovery file.
+        db.execute('UPDATE photos SET deleted=NULL,signature=?,copied=copied&? WHERE id=?',
+                   (dst_sig, LEGACY, row['id']))
         db.commit()
+        if not legacy:
+            if (source.resolve() != source or signature(source)[0] != src_sig
+                    or target.resolve() != target or signature(target)[0] != dst_sig):
+                raise ValueError('복원 파일이 변경되어 휴지통에도 보관합니다.')
+            try:
+                source.unlink()
+            except OSError:
+                # Both paths still exist. Return to a retryable deleted state.
+                if (target.resolve() == target and signature(target)[0] == dst_sig
+                        and source.resolve() == source and signature(source)[0] == src_sig):
+                    os.unlink(target)
+                    db.execute('UPDATE photos SET deleted=?,signature=?,copied=? WHERE id=?',
+                               (row['deleted'], row['signature'], row['copied'], row['id']))
+                    db.commit()
+                raise
+            # Unlinking a hard link changes ctime on the remaining path.
+            db.execute('UPDATE photos SET signature=? WHERE id=?', (signature(target)[0], row['id']))
+            db.commit()
 
     def suggestions(self, ids, restore):
         sources, scope = self.selection(ids)
@@ -437,7 +482,7 @@ class SimilarPhotos:
             if restore:
                 rows = db.execute("""SELECT DISTINCT p.id,p.path,p.deleted FROM members m JOIN photos p USING(id)
                     WHERE m.scope IN (?,?) AND m.source<>'@managed' AND p.deleted IS NOT NULL
-                    AND p.copied=1 ORDER BY p.deleted DESC,p.id LIMIT 3000""",
+                    AND p.copied<>0 ORDER BY p.deleted DESC,p.id LIMIT 3000""",
                     (scope, scope.removeprefix(SOURCE_SCOPE)))
                 return [dict(id=row['id'], confirm_path=row['path']) for row in rows]
             # Stream exact groups from all pages. Retain the first source/path,
@@ -505,13 +550,94 @@ class SimilarPhotos:
             return state
         return run, 'similar_' + action
 
+    def check_legacy(self, db, path, expected=None):
+        row = db.execute("""SELECT p.*,m.source FROM photos p JOIN members m USING(id)
+            WHERE p.id=? AND p.deleted IS NULL AND p.copied=? AND p.sha IS NOT NULL
+            ORDER BY m.source='@managed' LIMIT 1""", (path.stem, LEGACY)).fetchone()
+        if not row or self.copy_path(row) != path or path.lstat().st_nlink != 1:
+            raise ValueError('미등록 파일 또는 복원에 필요한 파일입니다.')
+        sig, size = signature(path)
+        if size != row['size'] or (expected is not None and expected != sig):
+            raise ValueError('기존 복사본이 변경되었습니다.')
+        if row['source'] == '@managed':
+            original = Path(row['path'])
+            managed = Path(self.library.config()['managed_root']).resolve()
+            if not original.is_relative_to(managed) or original.resolve() != original:
+                raise ValueError('관리 경로가 변경되었습니다.')
+        else:
+            original = self.source_path(row)
+        if (original.samefile(path) or signature(original)[0] != row['signature']
+                or digest(original) != row['sha'] or digest(path) != row['sha']
+                or original.resolve() != original or signature(original)[0] != row['signature']
+                or path.resolve() != path or signature(path)[0] != sig):
+            raise ValueError('원본 또는 복사본 검증 실패')
+        return sig, size
+
+    def cleanup(self, plan_id, progress, stopped):
+        preview = plan_id is None
+        state = dict(phase='cleanup', preview=preview, processed=0, total=0,
+                     verified=0, skipped=0, bytes=0, examples=[])
+        with self.library.writing(), self.connect() as db:
+            if self.copies.is_symlink() or self.copies.resolve() != self.copies:
+                raise ValueError('기존 복사본 폴더 링크는 사용할 수 없습니다.')
+            if preview:
+                db.execute('DELETE FROM legacy_cleanup')
+            else:
+                token = db.execute("SELECT value FROM settings WHERE key='cleanup_plan'").fetchone()
+                if not token or token[0] != plan_id:
+                    raise ValueError('기존 복사본 정리 미리보기를 다시 실행하세요.')
+            db.execute("DELETE FROM settings WHERE key='cleanup_plan'")
+            db.commit()
+            progress(dict(state))
+            if preview:
+                if not self.copies.exists():
+                    return state
+                with os.scandir(self.copies) as entries:
+                    for _ in entries:
+                        if stopped():
+                            return dict(state, status='stopped')
+                        state['total'] += 1
+                paths = ((path, None) for path in self.copies.iterdir())
+            else:
+                state['total'] = db.execute('SELECT count(*) FROM legacy_cleanup').fetchone()[0]
+                paths = ((self.copies / row['name'], row['signature'])
+                         for row in db.execute('SELECT name,signature FROM legacy_cleanup'))
+            for path, expected in paths:
+                if stopped():
+                    state['status'] = 'stopped'
+                    break
+                progress(dict(state, current=str(path)))
+                try:
+                    sig, size = self.check_legacy(db, path, expected)
+                    if preview:
+                        db.execute('INSERT INTO legacy_cleanup VALUES(?,?)', (path.name, sig))
+                    else:
+                        path.unlink()
+                        db.execute('UPDATE photos SET copied=0 WHERE id=?', (path.stem,))
+                except (OSError, ValueError) as exc:
+                    state['skipped'] += 1
+                    if len(state['examples']) < 5:
+                        state['examples'].append(f'{path.name} · {exc}')
+                else:
+                    state['verified'] += 1
+                    state['bytes'] += size
+                state['processed'] += 1
+                if state['processed'] % 100 == 0:
+                    db.commit()
+            if preview and state['verified'] and not state.get('status'):
+                state['plan_id'] = uuid.uuid4().hex
+                db.execute("INSERT INTO settings VALUES('cleanup_plan',?)", (state['plan_id'],))
+            else:
+                db.execute('DELETE FROM legacy_cleanup')
+            return state
+
     def preview(self, photo_id, small):
         with self.connect() as db:
             photo = db.execute('''SELECT p.*,m.source FROM photos p JOIN members m USING(id)
-                WHERE id=? AND m.source<>'@managed' AND (p.copied=1 OR p.sha IS NOT NULL) LIMIT 1''', (photo_id,)).fetchone()
+                WHERE id=? AND m.source<>'@managed' AND (p.copied<>0 OR p.sha IS NOT NULL) LIMIT 1''', (photo_id,)).fetchone()
             if not photo:
                 abort(404)
-            path = self.copy_path(photo) if photo['copied'] else self.verify(photo, check_hash=False)
+            path = self.stored_path(photo) if photo['deleted'] else self.verify(photo, check_hash=False)
         if not path.is_file():
             abort(404)
         if not small:
@@ -557,6 +683,16 @@ def register_similar(app, library, launch, body):
     @app.get('/api/similar/selection')
     def similar_selection():
         return jsonify(items=store.suggestions(request.args.getlist('source'), request.args.get('history') == '1'))
+
+    @app.post('/api/similar/cleanup')
+    def similar_cleanup():
+        data = body()
+        action, plan_id = data.get('action'), data.get('plan_id')
+        if action == 'preview':
+            plan_id = None
+        elif action != 'apply' or not isinstance(plan_id, str) or not plan_id:
+            raise ValueError('기존 복사본 정리 미리보기를 먼저 실행하세요.')
+        return launch(lambda progress, stopped: store.cleanup(plan_id, progress, stopped), 'similar_cleanup')
 
     @app.post('/api/similar/batch')
     def similar_batch():

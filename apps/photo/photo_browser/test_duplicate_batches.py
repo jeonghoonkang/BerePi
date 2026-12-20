@@ -74,7 +74,7 @@ class DuplicateBatchTests(unittest.TestCase):
             response = self.post('similar/batch', dict(source_ids=['src'], items=invalid, action='remove'))
             self.assertEqual(response.status_code, 400)
         self.batch('remove', items[:1])
-        backup = self.store.copies / (items[0]['id'] + '.png')
+        backup = self.store.trash / (items[0]['id'] + '.png')
         backup.write_bytes(b'corrupted')
         self.assertEqual(self.batch('restore', items[:1], 'failed')['failed'], 1)
         self.assertFalse(Path(items[0]['confirm_path']).exists())
@@ -87,7 +87,12 @@ class DuplicateBatchTests(unittest.TestCase):
         self.assertEqual((result['status'], result['succeeded']), ('stopped', 1))
         self.assertEqual(self.post('similar/remove', dict(items[1], source_ids=['src'])).status_code, 200)
         restore = self.store.suggestions(['src'], True)
+        run, _ = self.store.prepare_batch(dict(source_ids=['src'], action='restore', items=restore))
+        with patch.object(Path, 'unlink', side_effect=PermissionError('blocked')):
+            self.assertEqual(run(lambda _: None, lambda: False)['failed'], 2)
+        self.assertEqual(self.store.suggestions(['src'], True), restore)
         self.assertEqual(self.batch('restore', restore)['succeeded'], 2)
+        self.assertFalse(list(self.store.trash.iterdir()))
         with patch.object(Path, 'unlink', side_effect=PermissionError('blocked')):
             self.assertRaises(PermissionError, self.store.remove, dict(items[0], source_ids=['src']))
         self.assertEqual(self.store.suggestions(['src'], True), [])

@@ -1,3 +1,4 @@
+import errno
 import tempfile
 import time
 import unittest
@@ -100,7 +101,7 @@ class SimilarTests(unittest.TestCase):
         group, = self.page()['groups']
         self.assertEqual(len(group['items']), 3)
         for item in group['items']:
-            self.assertEqual(Path(item['path']).read_bytes(), Path(item['copy']).read_bytes())
+            self.assertIsNone(item['copy'])
         self.assertEqual(self.scan(ids=['a', 'b'])['processed'], 0)
         self.assertTrue(self.store.db.is_relative_to(self.root / 'similar_find' / 'similar_db'))
         self.image('a/4.png', 'green')
@@ -116,7 +117,7 @@ class SimilarTests(unittest.TestCase):
         with patch('similar_photos.describe', side_effect=AssertionError('same source')):
             self.assertEqual(self.scan(ids=ids)['matched'], 0)
         self.assertEqual(self.page()['total'], 0)
-        self.assertFalse(list(self.store.copies.iterdir()))
+        self.assertFalse(self.store.copies.exists())
         third = self.image('b/3.png')
         self.assertEqual(self.scan(ids=ids)['processed'], 1)
         first, second, other = self.page()['groups'][0]['items']
@@ -149,7 +150,7 @@ class SimilarTests(unittest.TestCase):
         result = self.scan()
         self.assertEqual((result['found'], result['processed'], result['matched']), (1, 1, 0))
         self.assertEqual(self.page()['total'], 0)
-        self.assertFalse(list(self.store.copies.iterdir()))
+        self.assertFalse(self.store.copies.exists())
         with self.store.connect() as db:
             db.execute("UPDATE photos SET deleted='2026-01-01' WHERE path=?", (str(source),))
         self.assertEqual(self.page(history=True)['total'], 1)
@@ -167,8 +168,15 @@ class SimilarTests(unittest.TestCase):
         payload = dict(source_ids=['a'], id=first['id'], keep=second['id'], confirm_path=first['path'])
         self.assertEqual(self.post('remove', dict(payload, keep=first['id'])).status_code, 400)
         self.assertEqual(self.post('remove', dict(payload, confirm_path=last['path'])).status_code, 400)
-        self.assertEqual(self.post('remove', payload).status_code, 200)
-        self.assertTrue(Path(first['copy']).is_file())
+        before = Path(first['path']).stat()
+        result = self.post('remove', payload)
+        self.assertEqual(result.status_code, 200)
+        trash_file = Path(result.json['copy'])
+        self.assertEqual(trash_file.parent, self.store.trash)
+        self.assertEqual(trash_file.stat().st_ino, before.st_ino)
+        self.assertFalse(self.store.copies.exists())
+        with self.client.get('/api/similar/' + first['id'] + '/file') as response:
+            self.assertEqual(response.data, trash_file.read_bytes())
         self.assertFalse(Path(first['path']).exists())
         self.assertTrue(Path(second['path']).exists())
         self.assertEqual(self.post('remove', payload).status_code, 400)
@@ -186,9 +194,12 @@ class SimilarTests(unittest.TestCase):
         self.scan()
         first, second = self.page()['groups'][0]['items']
         payload = dict(source_ids=['a'], id=first['id'], keep=second['id'], confirm_path=str(a))
-        Path(first['copy']).write_bytes(b'bad')
+        self.store.trash.mkdir()
+        target = self.store.trash / (first['id'] + '.png')
+        target.write_bytes(b'bad')
         self.assertEqual(self.post('remove', payload).status_code, 400)
-        Path(first['copy']).write_bytes(a.read_bytes())
+        self.assertEqual(target.read_bytes(), b'bad')
+        target.unlink()
         self.image('a/2.png', 'blue')
         self.assertEqual(self.post('remove', payload).status_code, 400)
         b.unlink()
@@ -210,16 +221,104 @@ class SimilarTests(unittest.TestCase):
         self.scan()
         self.assertEqual(self.page()['total'], 0)
 
-    def test_disk_reserve_and_resume_preserve_originals(self):
+    def test_cross_device_move_and_disk_reserve(self):
         files = [self.image(f'a/{i}.png') for i in range(2)]
-        with patch('similar_photos.shutil.disk_usage') as usage:
-            usage.return_value.free = 10
-            with self.assertRaisesRegex(ValueError, '공간이 부족'):
+        with patch('similar_photos.os.link', side_effect=OSError(errno.EXDEV, 'cross-device')):
+            with patch('similar_photos.shutil.disk_usage') as usage:
+                usage.return_value.free = 10
                 self.scan()
-        self.assertTrue(all(path.is_file() for path in files))
-        self.assertFalse(list(self.store.copies.iterdir()))
+                usage.assert_not_called()
+                item, = self.store.suggestions(['a'], False)
+                data = dict(item, source_ids=['a'])
+                with self.assertRaisesRegex(ValueError, '공간이 부족'):
+                    self.store.remove(data)
+            self.assertTrue(all(path.is_file() for path in files))
+            self.assertFalse(self.store.copies.exists())
+            with patch('similar_photos.shutil.copyfileobj', return_value=None):
+                with self.assertRaisesRegex(ValueError, '해시'):
+                    self.store.remove(data)
+            self.assertTrue(all(path.is_file() for path in files))
+            self.assertFalse(list(self.store.trash.iterdir()))
+            trash = Path(self.store.remove(data)['copy'])
+            self.assertTrue(trash.is_file())
+            run, _ = self.store.prepare_batch(dict(source_ids=['a'], action='restore', items=[item]))
+            self.assertEqual(run(lambda _: None, lambda: False)['succeeded'], 1)
+            self.assertFalse(trash.exists())
+            self.assertEqual(files[0].read_bytes(), files[1].read_bytes())
+            self.assertEqual(self.scan()['processed'], 0)
+
+    def legacy_copies(self, count):
+        originals = [self.image(f'a/{i}.png') for i in range(count)]
         self.scan()
-        self.assertEqual(self.page()['total'], 1)
+        items = self.page()['groups'][0]['items']
+        self.store.copies.mkdir()
+        copies = [self.store.copy_path(item) for item in items]
+        for orig, path in zip(originals, copies):
+            path.write_bytes(orig.read_bytes())
+        with self.store.connect() as db:
+            db.execute('UPDATE photos SET copied=1')
+        return items, originals, copies
+
+    def cleanup_job(self, **data):
+        response = self.post('cleanup', data)
+        self.assertEqual(response.status_code, 202)
+        for _ in range(200):
+            job = self.client.get('/api/jobs/' + response.json['job_id']).json
+            if job['status'] not in ('queued', 'running'):
+                break
+            time.sleep(.01)
+        self.assertEqual(job['status'], 'completed', job)
+        return job['result']
+
+    def test_legacy_cleanup_protects_deleted_unknown_links_and_changes(self):
+        items, originals, copies = self.legacy_copies(8)
+        originals[0].unlink()
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET deleted='old' WHERE id=?", (items[0]['id'],))
+        originals[1].unlink()
+        copies[2].write_bytes(b'corrupt')
+        copies[3].unlink()
+        copies[3].symlink_to(originals[3])
+        unknown = self.store.copies / 'unknown.png'
+        unknown.write_bytes(b'keep')
+        self.assertEqual(self.post('cleanup', {'action': 'apply'}).status_code, 400)
+        preview = self.cleanup_job(action='preview')
+        self.assertEqual((preview['verified'], preview['skipped']), (4, 5))
+        self.assertTrue(all(path.exists() for path in copies))
+        originals[4].write_bytes(b'changed')
+        copies[5].write_bytes(originals[5].read_bytes())
+        self.store.remove(dict(source_ids=['a'], id=items[6]['id'], keep=items[7]['id'],
+                               confirm_path=str(originals[6])))
+        result = self.cleanup_job(action='apply', plan_id=preview['plan_id'])
+        self.assertEqual((result['verified'], result['skipped']), (1, 3))
+        self.assertTrue(all(path.exists() for path in copies[:-1]))
+        self.assertFalse(copies[-1].exists())
+        self.assertTrue(originals[-1].is_file())
+        self.assertEqual(unknown.read_bytes(), b'keep')
+        with self.assertRaises(ValueError):
+            self.store.cleanup(preview['plan_id'], lambda _: None, lambda: False)
+        restore = self.store.suggestions(['a'], True)
+        self.assertEqual(len(restore), 2)
+        run, _ = self.store.prepare_batch(dict(source_ids=['a'], action='restore', items=restore))
+        self.assertEqual(run(lambda _: None, lambda: False)['succeeded'], 2)
+        self.assertEqual(originals[0].read_bytes(), copies[0].read_bytes())
+        self.assertFalse(list(self.store.trash.iterdir()))
+
+    def test_cleanup_rejects_links_and_stale_or_stopped_plans(self):
+        items, originals, copies = self.legacy_copies(2)
+        copies[0].write_bytes(b'bad')
+        with self.client.get('/api/similar/' + items[0]['id'] + '/file') as response:
+            self.assertEqual(response.data, originals[0].read_bytes())
+        plan = self.store.cleanup(None, lambda _: None, lambda: False)
+        result = self.store.cleanup(None, lambda _: None, lambda: True)
+        self.assertEqual(result['status'], 'stopped')
+        with self.assertRaises(ValueError):
+            self.store.cleanup(plan['plan_id'], lambda _: None, lambda: False)
+        self.store.copies.rename(self.root / 'outside')
+        self.store.copies.symlink_to(self.root / 'outside')
+        with self.assertRaises(ValueError):
+            self.store.cleanup(None, lambda _: None, lambda: False)
+        self.assertTrue(all(path.exists() for path in copies))
 
     def test_bad_file_and_unselected_sources_are_excluded(self):
         first = self.image('a/1.png')

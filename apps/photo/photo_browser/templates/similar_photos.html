@@ -5,10 +5,22 @@
     <dl>
       <dt>관리 폴더 (비교 제외)</dt><dd id="similar-baseline"></dd>
       <dt>결과 저장 폴더 (similar_find)</dt><dd id="similar-root"></dd>
-      <dt>사진 복사본 폴더</dt><dd id="similar-copies"></dd>
+      <dt>삭제한 원본 휴지통</dt><dd id="similar-trash"></dd>
       <dt>전용 DB 파일</dt><dd id="similar-database"></dd>
     </dl>
   </div>
+  <p>검색 결과는 전용 DB에만 기록하며 사진은 소스에서 직접 엽니다. 삭제한 원본만 휴지통으로 옮깁니다. 자동 비우기 없이 보관하며 한 번에 최대 3,000장씩 반복 복원할 수 있습니다.</p>
+  <details>
+    <summary>기존 복사본 정리</summary>
+    <p id="similar-copies"></p>
+    <p>현재 DB의 모든 소스를 대상으로 이전 버전에서 만든 복사본을 확인합니다. 원본이 그대로 있고 내용이 같은 복사본만 정리합니다. 삭제 이력의 복원용 파일, 확인할 수 없는 파일과 휴지통은 유지합니다.</p>
+    <div class="tools">
+      <button id="similar-inspect">정리 미리보기</button>
+      <button id="similar-clean" disabled>확인한 복사본 정리…</button>
+    </div>
+    <p id="similar-clean-summary" role="status"></p>
+    <ul id="similar-skipped"></ul>
+  </details>
   <fieldset id="similar-sources"><legend>비교할 로컬 소스</legend><div></div></fieldset>
   <div class="tools">
     <label>한 번에 검사할 사진 <input id="similar-limit" type="number" value="50000" min="1" max="50000" required> 장</label>
@@ -46,11 +58,11 @@
     <ol id="similar-review"></ol>
     <div class="tools"><button id="similar-back" autofocus>취소</button><button id="similar-proceed"></button></div>
   </dialog>
-  <p>사진을 누르면 새 창에서 열립니다. 일치한 소스 사진은 보관용으로 복사하며 이후 검색에서 같은 복사본을 재사용합니다. 유사 후보는 서로 다른 사진일 수 있으니 원본을 삭제하기 전에 직접 확인하세요.</p>
+  <p>사진을 누르면 새 창에서 열립니다. 유사 후보는 서로 다른 사진일 수 있으니 원본을 삭제하기 전에 직접 확인하세요.</p>
   <div id="similar-results"></div>
   <dialog id="similar-confirm">
     <h3>선택한 소스 원본 1장을 삭제할까요?</h3>
-    <p>원본 경로에서 파일을 지웁니다. 관리 파일은 유지하며, 보관용 복사본이 없으면 삭제 전에 한 장 저장합니다.</p>
+    <p>원본을 휴지통으로 옮깁니다. 관리 파일은 유지하며 원본 삭제 이력에서 복원할 수 있습니다.</p>
     <strong>삭제할 원본</strong><p id="similar-victim"></p>
     <label>남겨 둘 파일 <select id="similar-keep"></select></label>
     <p id="similar-survivor"></p>
