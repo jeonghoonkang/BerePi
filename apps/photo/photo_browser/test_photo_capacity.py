@@ -40,6 +40,70 @@ class CapacityTests(unittest.TestCase):
         self.library.scan('A')
         return Path(self.library.merge(source_id='A')['operations'][0]['destination'])
 
+    def scan_both(self):
+        duplicate = self.b / 'different-name.png'
+        shutil.copy2(self.image, duplicate)
+        for source_id in ('A', 'B'):
+            self.library.scan(source_id)
+        return duplicate
+
+    def test_first_joint_merge_reuses_exact_photo_across_sources(self):
+        duplicate = self.scan_both()
+        store = SimilarPhotos(self.library)
+        store.scan(['A', 'B'], 50000, lambda _: None, lambda: False)
+        self.assertTrue(store.page([], 0, False)['groups'][0]['exact'])
+        preview = self.library.merge(preview=True)
+        paths = [op['destination'] for op in preview['operations']]
+        self.assertEqual(len(set(paths)), 1)
+        self.assertEqual(preview['renamed_count'], 0)
+        self.assertFalse(Path(paths[0]).exists())
+        result = self.library.merge()
+        self.assertEqual([op['status'] for op in result['operations']], ['copied', 'reused'])
+        self.assertEqual([op['destination'] for op in result['operations']], paths)
+        self.assertEqual(result['disk_space']['copy_files'], 1)
+        self.assertEqual(result['disk_space']['copy_bytes'], self.image.stat().st_size)
+        self.assertEqual(list(self.managed.rglob('*.png')), [Path(paths[0])])
+        self.assertEqual(self.image.read_bytes(), duplicate.read_bytes())
+        items = self.library.items()
+        self.assertEqual({i['classification']['category_id'] for i in items}, {'first', 'second'})
+        self.assertEqual({self.library.managed_location(i)['path'] for i in items}, set(paths))
+        self.assertEqual(self.library.merge()['fast_skipped_count'], 2)
+        self.library.trash([items[0]['media_id']])
+        self.assertTrue(Path(paths[0]).is_file())
+
+    def test_joint_merge_resume_reuses_verified_copy(self):
+        self.scan_both()
+        def progress(value):
+            if value.get('processed') == 1:
+                stop[0] = True
+        stop = [False]
+        first = self.library.merge(progress=progress, stopped=lambda: stop[0])
+        self.assertEqual(first['status'], 'stopped')
+        result = self.library.merge(resume=first['merge_id'])
+        self.assertEqual([op['status'] for op in result['operations']], ['copied', 'reused'])
+        self.assertEqual(result['disk_space']['copy_files'], 0)
+        self.assertEqual(len(list(self.managed.rglob('*.png'))), 1)
+
+    def test_joint_merge_does_not_share_failed_copy(self):
+        self.scan_both()
+        first = self.library.items()[0]
+        Path(first['locations'][0]['path']).write_bytes(b'changed since scan')
+        result = self.library.merge()
+        self.assertEqual([op['status'] for op in result['operations']], ['error', 'copied'])
+        self.assertNotEqual(result['operations'][0]['destination'], result['operations'][1]['destination'])
+        self.assertTrue(Path(result['operations'][1]['destination']).is_file())
+
+    def test_similar_only_joint_merge_keeps_two_photos(self):
+        Image.new('RGB', (40, 30), (251, 1, 1)).save(self.b / 'similar.png', compress_level=0)
+        for source_id in ('A', 'B'):
+            self.library.scan(source_id)
+        store = SimilarPhotos(self.library)
+        store.scan(['A', 'B'], 50000, lambda _: None, lambda: False)
+        self.assertFalse(store.page([], 0, False)['groups'][0]['exact'])
+        result = self.library.merge()
+        self.assertEqual(result['disk_space']['copy_files'], 2)
+        self.assertEqual(len(list(self.managed.rglob('*.png'))), 2)
+
     def test_reuse_renamed_source_across_categories_and_repeat(self):
         target = self.baseline()
         shutil.copy2(self.image, self.b / 'different.png')
