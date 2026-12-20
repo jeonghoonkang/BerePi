@@ -2,10 +2,23 @@
 
 [Ubuntu 22.04에 Caddy 2 설치 및 외부 브라우저 인증서 등록](#도메인-없이-외부-ip로-ssh-터미널-사용하기)
 
-macOS·Linux에서 Python 3.10 이상으로 실행하는 로컬 웹 앱입니다. 저장소 루트에서 다음 명령을 실행합니다.
+macOS·Linux에서 Python 3.10 이상으로 실행합니다. 저장소 루트에서 `cd apps/video/convert`로 이동한 뒤 두 실행 방식 중 하나를 선택하세요.
+
+### HTTPS 프록시와 변환 서비스 함께 실행
+
+Caddy 2를 설치한 뒤 `bash run_proxy.sh`를 실행하면 기본 HTTPS 포트 7077을 사용합니다. 외부 포트를 8443으로 바꾸려면 다음 명령을 실행하세요.
 
 ```bash
-cd apps/video/convert
+BEREPI_PORT=8443 bash run_proxy.sh
+```
+
+`run_proxy.sh`는 IP 주소를 묻기 전에 위 예시와 이번 실행에 적용할 포트를 표시합니다. 내부에서 `run.sh`를 자동으로 호출하므로 따로 실행할 필요가 없습니다. Ctrl+C를 누르면 두 프로세스가 함께 종료됩니다.
+
+### 변환 서비스만 실행
+
+`run.sh`를 직접 실행하면 먼저 HTTPS 프록시 실행 방법을 안내한 뒤 변환 서비스만 시작합니다.
+
+```bash
 ./run.sh
 ```
 
@@ -193,7 +206,13 @@ bash run_proxy.sh 203.0.113.10 --root /home/tinyos
 
 - 실행 창은 열어 두세요. Ctrl+C를 누르면 프록시와 앱이 함께 종료됩니다.
 - 공유기를 사용한다면 외부 TCP 7077을 Ubuntu 서버의 내부 IP와 TCP 7077로 전달합니다. 가능하면 방화벽이나 VPN으로 접속 기기를 제한하세요. 내부 앱 포트 17078과 SSH 포트 22는 이 기능을 위해 외부에 개방할 필요가 없습니다.
-- 포트를 바꾸려면 `BEREPI_PORT=8443 BEREPI_BACKEND_PORT=17079 bash run_proxy.sh`처럼 실행합니다. 외부와 내부의 프록시 포트를 동일하게 설정하세요.
+- 외부 HTTPS 포트만 바꾸려면 아래 예시를 사용합니다. 공유기의 포트 전달 규칙도 TCP 8443으로 맞추고 브라우저에서 `https://외부IP:8443/#ssh`를 엽니다.
+
+```bash
+BEREPI_PORT=8443 bash run_proxy.sh
+```
+
+내부 앱 포트도 바꿔야 한다면 `BEREPI_PORT=8443 BEREPI_BACKEND_PORT=17079 bash run_proxy.sh`처럼 지정합니다.
 
 서버의 다른 터미널에서 수신 상태를 확인합니다. 기본 설정에서는 Caddy가 7077에서, 앱이 `127.0.0.1:17078`에서 수신합니다.
 

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Run the HTTPS gateway on the same host as the converter.
 set -euo pipefail
+echo 'HTTPS 프록시 실행 예시 (외부 포트 8443)'
+echo 'BEREPI_PORT=8443 bash run_proxy.sh'
+echo "이번 실행의 HTTPS 포트는 ${BEREPI_PORT:-7077}입니다."
 cd "$(dirname "$0")"
 umask 077
 if [[ $# -lt 1 && -t 0 ]]; then
