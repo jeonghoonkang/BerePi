@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 const labels = {running:'변환 중', paused:'중단됨', complete:'완료', failed:'오류'};
-let latest, previous, field, directory, root, busy = false;
+let latest, previous, resultsKey, field, directory, root, busy = false;
 const node = (tag, text) => {
   const el = document.createElement(tag);
   el.textContent = text;
@@ -55,6 +55,11 @@ function estimate(seconds) {
 function render(data) {
   root = data.root;
   latest = data.history[0];
+  const version = [latest?.started,latest?.done,latest?.status].join('/');
+  if (version !== resultsKey) {
+    resultsKey = version;
+    loadResults();
+  }
   const key = JSON.stringify([latest?.started,latest?.status,latest?.command]);
   if (key !== previous) {
     if (!previous && latest) fill(latest);
@@ -90,7 +95,7 @@ async function refresh() {
   try {
     render(await api('/state'));
     $('connection').className = 'online';
-    $('connection').textContent = '로컬 서버 연결됨';
+    $('connection').textContent = '서버 연결됨';
   } catch {
     $('connection').className = '';
     $('connection').textContent = '서버 연결 끊김';
@@ -223,6 +228,7 @@ async function changeFiles(url, folder, files) {
   operating = false;
   const result = url === '/trash' ? '개를 OS 휴지통으로 이동했습니다.' : '개를 복원했습니다.';
   await loadFolder(folder, [(files.length-errors.length)+result,...errors].join('\n'));
+  loadResults();
   if (url === '/trash') $('recovery').open = true;
 }
 $('pickFolder').onclick = () => {
@@ -239,5 +245,83 @@ $('outputDir').onclick = () => {
 };
 $('source').onchange = () => $('inputDir').click();
 $('output').onchange = () => $('outputDir').click();
+
+let resultRequest = 0;
+function compression(before, after) {
+  if (!before) return '—';
+  const percent = 100 * Math.abs(before-after) / before;
+  return percent.toFixed(1)+'% '+(after > before ? '증가' : '절감');
+}
+async function loadResults(message='') {
+  const request = ++resultRequest;
+  $('resultMessage').textContent = message;
+  $('moveOriginal').disabled = true;
+  $('originalSize').textContent = '';
+  try {
+    const data = await api('/results');
+    if (request !== resultRequest) return;
+    const list = $('results'), selected = new Map();
+    list.replaceChildren();
+    if (!data.rows.length) list.append(node('p','변환이 완료되면 원본과 MP4 용량이 표시됩니다.'));
+    for (const item of data.rows) {
+      const row = node('label',''), box = document.createElement('input');
+      const info = node('div','');
+      info.append(node('b',item.source), node('p','→ '+item.target));
+      box.type = 'checkbox';
+      box.disabled = !item.source_ok || !item.target_ok || latest?.status === 'running';
+      if (!item.source_ok || !item.target_ok) {
+        const missing = [!item.source_ok && '원본', !item.target_ok && 'MP4'].filter(Boolean);
+        info.append(node('p',missing.join(' · ')+' 변경 또는 없음'));
+      }
+      box.onchange = () => {
+        if (box.checked) selected.set(item.id,item);
+        else selected.delete(item.id);
+        $('moveOriginal').disabled = !selected.size;
+        const total = [...selected.values()].reduce((sum,f)=>sum+f.before,0);
+        $('originalSize').textContent = selected.size+'개 · '+size(total);
+      };
+      const sizes = node('div','원본 '+size(item.before)+' → MP4 '+size(item.after));
+      const ratio = node('b',compression(item.before,item.after));
+      ratio.className = item.after > item.before ? 'larger' : 'smaller';
+      sizes.append(ratio);
+      row.append(box,info,sizes);
+      list.append(row);
+    }
+    $('moveOriginal').onclick = () => {
+      const files = [...selected.values()];
+      if (files.length && confirm(files.map(f=>f.source).join('\n')+
+          '\n\n선택한 원본 '+files.length+'개를 OS 휴지통으로 이동할까요? MP4는 유지됩니다.')) {
+        originalAction(files, false);
+      }
+    };
+    $('originalRecovery').hidden = !data.deleted.length;
+    $('originalTitle').textContent = '원본 휴지통 · 복원 기록 '+data.deleted.length+'개';
+    $('originals').replaceChildren();
+    for (const file of data.deleted) {
+      const row = node('div','');
+      row.className = 'row';
+      row.append(node('span',file.path),node('small',size(file.size)),
+        button('원본 복원',()=>originalAction([file],true)));
+      $('originals').append(row);
+    }
+  } catch (e) { $('resultMessage').textContent = e.message; }
+}
+async function originalAction(files, restoring) {
+  if (operating) return;
+  operating = true;
+  const errors = [];
+  $('resultMessage').textContent = '처리 중…';
+  for (const file of files) {
+    try {
+      if (restoring) await api('/restore',{id:file.id,folder:file.path.slice(0,file.path.lastIndexOf('/')) || '/'});
+      else await api('/trash-original',{id:file.id});
+    } catch (e) { errors.push((file.path || file.source)+' · '+e.message); }
+  }
+  operating = false;
+  const status = restoring ? '개 복원' : '개 휴지통으로 이동';
+  await loadResults(['원본 '+(files.length-errors.length)+status,...errors].join('\n'));
+  if (!restoring) $('originalRecovery').open = true;
+}
+$('refreshResults').onclick = () => loadResults();
 refresh();
 setInterval(refresh,1000);

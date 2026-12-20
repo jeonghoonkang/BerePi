@@ -10,6 +10,8 @@ import tempfile
 import threading
 import time
 
+from results import Results
+
 EXTENSIONS = {'.mkv', '.avi', '.flv', '.wmv', '.mov', '.mts', '.m2ts', '.rvmb',
               '.rmvb', '.skm', '.webm', '.mpg', '.mpeg', '.ts', '.3gp', '.m4v'}
 SEGMENT = 30
@@ -28,6 +30,7 @@ class Converter:
     def __init__(self, root, state):
         self.root = root.resolve()
         self.state = state
+        self.results = Results(state.with_name("results.sqlite3"))
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.process = self.worker = None
@@ -217,7 +220,9 @@ class Converter:
                 raise ValueError('MP4에 영상 프레임이 없습니다.')
             if fingerprint(path) != identity:
                 raise ValueError('변환 중 원본이 변경되었습니다.')
+            converted = [str(target), *fingerprint(temp)[1:]]
             os.link(temp, target)  # Atomic publication without replacing an existing file.
+            self.results.record(identity, converted)
         for part in parts:
             part.unlink()
         work.rmdir()

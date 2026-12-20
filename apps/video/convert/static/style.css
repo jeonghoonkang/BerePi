@@ -54,3 +54,17 @@ dialog{width:min(560px,94vw)}dialog::backdrop{background:#151a3666}
 #move{color:#ac3342;border-color:#eac6ce}
 #recovery{border-top:1px solid #ebecf3;padding-top:14px;font-size:14px}
 #recovery p{margin:10px 0}
+.comparisons{margin-bottom:20px}
+.comparisons button{padding:7px 12px;font-size:14px}
+#refreshResults{margin-left:auto}
+#results,#originals{margin-top:14px;max-height:340px;overflow:auto}
+#results label,#originals .row{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:12px;margin:0;padding:14px 5px;border-top:1px solid #ebecf3;font-size:14px;font-weight:400}
+#results label:has(:checked){background:#f4f3ff}
+#results input{width:17px;height:17px;accent-color:#5445dc}
+#results label>div:last-child{text-align:right}
+#results label>div:last-child b{display:block}
+.larger,#moveOriginal{color:#ac3342}
+.smaller{color:#087758}
+#originals .row{grid-template-columns:1fr auto auto}
+#resultMessage{white-space:pre-wrap}
+@media(max-width:760px){#results label{grid-template-columns:auto 1fr}#results label>div:last-child{grid-column:2;text-align:left}}

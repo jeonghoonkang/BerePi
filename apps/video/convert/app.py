@@ -1,23 +1,46 @@
 import argparse
 import fcntl
+import os
+import secrets
 from pathlib import Path
 import shutil
 from urllib.parse import urlsplit
 
 from flask import Flask, abort, jsonify, request
+from waitress import serve
 
 from converter import Converter, EXTENSIONS
 from recycle import Recycle
 
 
-def create_app(engine):
+def network_password(directory):
+    path = directory / 'network-password'
+    if not path.exists():
+        with open(path, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+            f.write(secrets.token_urlsafe(24) + '\n')
+    password = path.read_text().strip()
+    if len(password) < 16 or not password.isascii():
+        raise ValueError('network-password에는 ASCII 문자 16개 이상이 필요합니다.')
+    return password
+
+
+def create_app(engine, password=None):
     recycle = Recycle(engine)
     app = Flask(__name__)
 
     @app.before_request
-    def local_only():
-        if urlsplit('//' + request.host).hostname not in ('localhost', '127.0.0.1'):
-            abort(403)
+    def authorize():
+        local = (request.remote_addr == '127.0.0.1' and
+                 urlsplit('//' + request.host).hostname in ('localhost', '127.0.0.1'))
+        if not local:
+            if not password:
+                abort(403)
+            auth = request.authorization
+            if (not auth or auth.type != 'basic' or auth.username != 'berepi'
+                    or not secrets.compare_digest((auth.password or '').encode(), password.encode())):
+                return jsonify(error='로그인이 필요합니다.'), 401, {
+                    'WWW-Authenticate': 'Basic realm="BerePi Video"'}
+
         if request.method == 'POST' and (not request.is_json or
                 request.headers.get('Origin', request.host_url.rstrip('/')) != request.host_url.rstrip('/')):
             abort(403)
@@ -60,6 +83,17 @@ def create_app(engine):
                 path = str((source.parent if source.is_file() else source) / 'mp4')
             return jsonify(recycle.listing(path))
 
+    @app.get('/results')
+    def results():
+        with engine.lock:
+            return jsonify(recycle.comparisons())
+
+    @app.post('/trash-original')
+    def trash_original():
+        with engine.lock:
+            recycle.move_original(request.get_json().get('id'))
+            return jsonify(ok=True)
+
     @app.post('/trash')
     @app.post('/restore')
     def recycle_video():
@@ -84,6 +118,7 @@ def create_app(engine):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, default=Path.home())
+    parser.add_argument('--host', choices=['127.0.0.1', '0.0.0.0'], default='127.0.0.1')
     parser.add_argument('--port', type=int, default=5070)
     args = parser.parse_args()
     if not args.root.is_dir():
@@ -102,8 +137,13 @@ if __name__ == '__main__':
         except BlockingIOError:
             parser.error('이미 변환 서버가 실행 중입니다.')
         engine = Converter(args.root, state_dir / 'state.json')
+        password = network_password(state_dir) if args.host == '0.0.0.0' else None
+        if password:
+            print('외부 로그인 계정 berepi · 비밀번호 파일', state_dir / 'network-password')
+        print(f'http://{args.host}:{args.port}', flush=True)
         try:
-            create_app(engine).run(host='127.0.0.1', port=args.port, threaded=True, use_reloader=False)
+            serve(create_app(engine, password), host=args.host, port=args.port,
+                  max_request_body_size=65536)
         finally:
             engine.pause()
             if engine.worker:

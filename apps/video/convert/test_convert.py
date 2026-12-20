@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app import create_app
+from app import create_app, network_password
 from converter import Converter
 
 
@@ -24,6 +24,20 @@ class ConversionTests(unittest.TestCase):
         self.assertFalse(self.engine.worker.is_alive())
         return self.engine.data['history'][0]
 
+    def test_external_auth(self):
+        password = network_password(self.root)
+        self.assertEqual(password, network_password(self.root))
+        self.assertEqual((self.root / 'network-password').stat().st_mode & 0o077, 0)
+        client = create_app(self.engine, password).test_client()
+        peer = {'REMOTE_ADDR':'192.0.2.4'}
+        for url in ['/', '/state', '/results', '/videos', '/browse']:
+            self.assertEqual(client.get(url, environ_overrides=peer).status_code, 401)
+            with client.get(url, environ_overrides=peer, auth=('berepi', password)) as response:
+                self.assertEqual(response.status_code, 200)
+        self.assertEqual(client.post('/trash-original', json={}, environ_overrides=peer,
+                                     auth=('berepi', 'wrong')).status_code, 401)
+        self.assertEqual(client.get('/', base_url='http://other').status_code, 401)
+
     def test_paths_and_history(self):
         self.assertEqual(self.client.get('/browse?path=..').status_code, 400)
         self.assertEqual(self.client.post('/start', json={}, headers={'Origin':'http://other'}).status_code, 403)
@@ -33,6 +47,7 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(self.run_job(f'{i}.AVI', '.')['skipped'], 1)
             self.assertEqual((self.root / f'{i}.mp4').read_bytes(), b'preserve')
         saved = Converter(self.root, self.state).data
+        self.assertEqual(self.client.get('/results').json['rows'], [])
         self.assertEqual(len(saved['history']), 10)
         self.assertEqual(len(saved['inputs']), 10)
         self.assertEqual(saved['inputs'][-1], str(self.root / '2.AVI'))
@@ -64,6 +79,16 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(int(frames), 62*24)
         self.assertTrue(src.exists())
         self.assertEqual(self.run_job('input')['skipped'], 1)
+        client = create_app(Converter(self.root, self.state)).test_client()
+        row, = client.get('/results').json['rows']
+        self.assertEqual((row['before'], row['after']), (src.stat().st_size, target.stat().st_size))
+        self.assertTrue(row['source_ok'] and row['target_ok'])
+        with patch('recycle.trash') as send:
+            self.assertEqual(client.post('/trash-original', json={'id':'fake'}).status_code, 400)
+            target.write_bytes(b'changed')
+            self.assertEqual(client.post('/trash-original', json={'id':row['id']}).status_code, 400)
+            self.assertFalse(client.get('/results').json['rows'][0]['target_ok'])
+            send.assert_not_called()
 
     def test_mp4_selection(self):
         file = self.root / 'example.MP4'

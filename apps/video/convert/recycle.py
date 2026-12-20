@@ -8,7 +8,7 @@ import sys
 import tempfile
 import uuid
 
-from converter import fingerprint
+from converter import EXTENSIONS, fingerprint
 
 
 def stamp(path):
@@ -93,14 +93,57 @@ class Recycle:
                 if p.suffix.lower() == '.mp4' and not p.is_symlink() and p.is_file():
                     files.append(dict(name=p.name, size=p.stat().st_size, stamp=stamp(p)))
         deleted = [dict(id=key, name=Path(item['path']).name, size=item['size'])
-                   for key, item in self.records.items() if Path(item['path']).parent == folder]
+                   for key, item in self.records.items()
+                   if not item.get('original') and Path(item['path']).parent == folder]
         return dict(folder=str(folder), files=sorted(files, key=lambda x:x['name'].casefold()),
                     deleted=deleted[::-1])
 
-    def change(self, body, restoring):
-        folder = self.directory(body['folder'])
+    def unchanged(self, identity):
+        path = Path(identity[0])
+        try:
+            return (self.directory(str(path)) == path and path.is_file()
+                    and fingerprint(path) == identity)
+        except (OSError, ValueError):
+            return False
+
+    def comparisons(self):
+        rows = []
+        for token, original, converted in self.engine.results.read(self.engine.root):
+            rows.append(dict(id=token, source=original[0], target=converted[0],
+                             before=original[1], after=converted[1],
+                             source_ok=self.unchanged(original), target_ok=self.unchanged(converted)))
+        deleted = [dict(id=key, path=item['path'], size=item['size'])
+                   for key, item in self.records.items()
+                   if item.get('original') and Path(item['path']).is_relative_to(self.engine.root)]
+        return dict(rows=rows, deleted=deleted[::-1])
+
+    def move_original(self, key):
+        self.require_idle()
+        if not isinstance(key, str) or not key:
+            raise ValueError('변환 기록을 선택하세요.')
+        result = next(self.engine.results.read(self.engine.root, key), None)
+        if not result:
+            raise ValueError('변환 완료 기록이 없습니다.')
+        _, original, converted = result
+        path = Path(original[0])
+        if (path.suffix.lower() not in EXTENSIONS or not self.unchanged(original)
+                or not self.unchanged(converted)):
+            raise ValueError('원본 또는 MP4가 변경되었거나 없습니다. 이동하지 않았습니다.')
+        self.move(path, original=True)
+        self.save()
+
+    def move(self, path, original=False):
+        item = dict(path=str(path), size=path.stat().st_size, stamp=stamp(path), original=original)
+        item['dest'] = trash(path)
+        self.records[uuid.uuid4().hex] = item
+
+    def require_idle(self):
         if self.engine.worker and self.engine.worker.is_alive():
             raise ValueError('변환을 중지하거나 완료한 뒤 다시 시도하세요.')
+
+    def change(self, body, restoring):
+        folder = self.directory(body.get('folder'))
+        self.require_idle()
         if restoring:
             key = body.get('id')
             item = self.records.get(key)
@@ -114,7 +157,5 @@ class Recycle:
             if (Path(name).name != name or path.suffix.lower() != '.mp4' or path.is_symlink()
                     or not path.is_file() or stamp(path) != body.get('stamp')):
                 raise ValueError('파일이 변경되었거나 유효하지 않습니다. 새로고침하세요.')
-            item = dict(path=str(path), size=path.stat().st_size, stamp=body['stamp'])
-            item['dest'] = trash(path)
-            self.records[uuid.uuid4().hex] = item
+            self.move(path)
         self.save()

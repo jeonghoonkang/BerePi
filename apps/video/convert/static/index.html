@@ -31,6 +31,14 @@
 </section>
 </div>
 <p id="failures" role="alert"></p><p id="error" role="alert"></p>
+<section class="comparisons">
+<h2>변환 결과 비교 <button id="refreshResults">새로고침</button></h2>
+<p class="hint">변환 당시 용량을 비교합니다. 압축률은 원본 대비 줄어든 용량의 비율입니다.</p>
+<div id="results"></div>
+<div class="row tools"><button id="moveOriginal" disabled>선택한 원본 휴지통으로 이동</button><small id="originalSize"></small></div>
+<p id="resultMessage" role="status"></p>
+<details id="originalRecovery" hidden><summary id="originalTitle"></summary><div id="originals"></div></details>
+</section>
 <section class="videos">
 <h2>MP4 파일 관리 <small id="summary"></small></h2>
 <div class="row tools"><button id="inputDir">입력 위치</button><button id="outputDir">출력 위치</button><button id="pickFolder">폴더 선택</button><button id="reload">새로고침</button></div>
