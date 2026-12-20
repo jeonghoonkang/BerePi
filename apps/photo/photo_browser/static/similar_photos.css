@@ -35,3 +35,7 @@
 #duplicates-list label span {flex:1; min-width:min(100%,180px)}
 #similar-results label {padding:10px 0; cursor:pointer}
 #similar-warning,#similar-apply:not(:disabled),#duplicate-remove:not(:disabled) {color:#ffd38a}
+#tab-progress {display:flex; align-items:center; gap:8px 16px; flex-wrap:wrap; margin:6px 0; color:#a4efc5; font-variant-numeric:tabular-nums}
+#tab-progress progress {flex:1 1 14rem; min-width:0; height:16px; accent-color:#a4efc5}
+#similar-timing {margin:14px 0 6px; color:#c6d6e8; font-variant-numeric:tabular-nums}
+#similar-timing:not([hidden]) + #similar-state {margin-top:6px}

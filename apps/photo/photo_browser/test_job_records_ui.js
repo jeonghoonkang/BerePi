@@ -4,7 +4,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 async function main() {
-  const scope = {window: {}, document: {createElement(tag) {
+  let monotonic = 200;
+  const scope = {window: {}, performance: {now: () => monotonic}, document: {createElement(tag) {
     return {tag, children: [], style: {}, textContent: '', append(...nodes) { this.children.push(...nodes); }, setAttribute() {}};
   }}};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'static/job_records.js'), 'utf8'), scope);
@@ -23,7 +24,14 @@ async function main() {
   const text = timingText(job, Date.now());
   assert.ok(text.includes(`시작 시각: ${formatTime(job.started_at)}`));
   assert.ok(text.includes(`완료 시각: ${formatTime(job.finished_at)}`));
-  assert.match(text, /01시간 02분 03초/);
+  assert.match(text, /소요 시간: 01시간 02분 03초/);
+  const clock = scope.window.photoBrowserJobRecords.serverClock('2026-11-02T00:01:00Z');
+  const running = {...job, status:'running', finished_at:undefined};
+  assert.match(timingText(running, clock()), /경과 시간: 00시간 01분 00초/);
+  monotonic += 2000;
+  assert.match(timingText(running, clock()), /경과 시간: 00시간 01분 02초/);
+  assert.equal(timingText(job, clock()), text);
+  assert.match(timingText({...job, status:'stopped'}, clock()), /소요 시간: 01시간 02분 03초/);
   assert.match(formatTime(job.finished_at), /KST/);
   assert.equal(formatTime(undefined), '기록 없음');
   assert.match(timingText({...job, status: 'running'}, Date.parse('2026-11-02T00:10:00Z')), /00시간 10분 00초/);

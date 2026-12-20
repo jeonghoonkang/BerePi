@@ -48,7 +48,44 @@ def panel_for(panel):
     return panel
 
 
-def register_tab_runs(app, db, jobs):
+def job_progress(job):
+    """Keep only counters. In particular, never serialize the full result or paths here."""
+    result = job.get('result') or {}
+    progress = job.get('progress') or {}
+    if not isinstance(result, dict) or not isinstance(progress, dict):
+        return None
+    p = result if 'processed' in result and 'total' in result else progress
+    kind = job.get('kind')
+    done, total = p.get('processed'), p.get('total')
+    label = '처리'
+    if kind == 'similar_scan':
+        if p.get('phase') == 'inventory':
+            return dict(found=p.get('found', 0))
+        if p.get('phase') == 'compare':
+            # A manual batch may finish while more source files remain.
+            label = '전체 소스'
+            if type(done) is not int or type(p.get('unchanged', 0)) is not int:
+                return None
+            done += p.get('unchanged', 0)
+            total = p.get('found')
+    elif kind == 'source_folder_sync':
+        label = '폴더'
+        done, total = p.get('folder_processed'), p.get('folder_total')
+        if job['status'] == 'completed':
+            done = total = len(result.get('items', []))
+    elif kind == 'scan' and p.get('inventory_complete') is False:
+        return dict(found=total or 0)
+    elif kind in ('duplicate_trash', 'duplicate_restore'):
+        label = '관리 파일 이동'
+        if job['status'] == 'completed':
+            label = '처리'
+            done = total = result.get('count')
+    if type(done) is int and type(total) is int and 0 <= done <= total:
+        return dict(label=label, processed=done, total=total)
+    return None
+
+
+def register_tab_runs(app, db, jobs, guard):
     path = db / 'tab-runs.json'
     lock = Lock()
     try:
@@ -74,6 +111,9 @@ def register_tab_runs(app, db, jobs):
             item = dict(id=run['job_id'], label=label, status=run['status'],
                         started_at=run.get('started_at') or run['created_at'],
                         finished_at=run.get('finished_at'))
+            counters = job_progress(run)
+            if counters:
+                item['progress'] = counters
             rows = [r for r in history.get(panel, []) if r['id'] != item['id']]
             rows.append(item)
             history[panel] = sorted(rows, key=lambda r: r['started_at'], reverse=True)[:5]
@@ -120,7 +160,18 @@ def register_tab_runs(app, db, jobs):
 
     @app.get('/api/tab-runs')
     def tab_runs():
-        with lock:
-            return jsonify(history)
+        # Read live counters only on request, without writing tab-runs.json per file.
+        with guard, lock:
+            snapshot = {}
+            for panel, rows in history.items():
+                snapshot[panel] = []
+                for row in rows:
+                    job = jobs.get(row['id'])
+                    if job and job['status'] in ('queued', 'running', 'stopping'):
+                        row = dict(row, status=job['status'], progress=job_progress(job))
+                    snapshot[panel].append(row)
+            response = jsonify(snapshot)
+            response.headers['X-Photo-Server-Time'] = now()
+            return response
 
     return job_record

@@ -7,6 +7,12 @@
       timeZone: 'Asia/Seoul', dateStyle: 'medium', timeStyle: 'medium',
     }).format(new Date(date)) + ' (KST)' : '기록 없음';
   }
+  // Advance the server clock between polls even if the client clock is skewed.
+  function serverClock(value) {
+    const parsed = Date.parse(value);
+    const offset = (Number.isFinite(parsed) ? parsed : Date.now()) - performance.now();
+    return () => offset + performance.now();
+  }
   function timingText(status, currentTime) {
     const p = status.result || status.progress || {};
     const started = status.started_at || p.started_at;
@@ -21,7 +27,8 @@
       let seconds = Math.max(0, Math.floor((end - start) / 1000));
       const days = Math.floor(seconds / 86400); seconds %= 86400;
       const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);
-      parts.push(`경과 시간: ${days ? days + '일 ' : ''}${String(hours).padStart(2, '0')}시간 ${String(minutes).padStart(2, '0')}분 ${String(seconds % 60).padStart(2, '0')}초`);
+      const durationLabel = active(status.status) ? '경과 시간' : '소요 시간';
+      parts.push(`${durationLabel}: ${days ? days + '일 ' : ''}${String(hours).padStart(2, '0')}시간 ${String(minutes).padStart(2, '0')}분 ${String(seconds % 60).padStart(2, '0')}초`);
     }
     return parts.join(' · ');
   }
@@ -78,5 +85,5 @@
     }
     return parts.join(' · ');
   }
-  window.photoBrowserJobRecords = {formatTime, timingText, createArchiveControls, mergeEstimateText};
+  window.photoBrowserJobRecords = {formatTime, timingText, serverClock, createArchiveControls, mergeEstimateText};
 })();

@@ -91,6 +91,7 @@ class SourceComparison:
             if index % 1000 == 0:
                 progress({'phase': 'source_comparing', 'processed': index, 'total': len(items),
                           'percent': round(index * 100 / len(items), 1) if items else 100})
+        progress({'phase': 'source_comparing', 'processed': len(items), 'total': len(items), 'percent': 100})
         shared_paths = {kind: paths['left'][kind].keys() & paths['right'][kind].keys() for kind in ('source', 'managed')}
         conflicts = set()
         for file in shared_paths['source']:

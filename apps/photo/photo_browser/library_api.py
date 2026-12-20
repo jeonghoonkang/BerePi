@@ -96,7 +96,7 @@ def register_library(app, boundary, db):
             atomic_json(path, previous)
         jobs[previous['job_id']] = previous
     from tab_runs import JOBS, panel_for, register_tab_runs
-    record_tab_job = register_tab_runs(app, library.db, jobs)
+    record_tab_job = register_tab_runs(app, library.db, jobs, guard)
     tickets = {}
 
     @app.after_request

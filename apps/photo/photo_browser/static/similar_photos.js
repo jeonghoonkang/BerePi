@@ -273,10 +273,26 @@
     const prefix = comparing ? '비교 중 · 이번 검사 ' + number(p.processed + 1) + '번째 파일 · ' : '';
     el('current').textContent = active && p.current ? prefix + p.current : '';
   }
+  let tickTiming;
+  function showTiming(job, active = false) {
+    tickTiming = null;
+    const node = el('timing');
+    node.hidden = !job;
+    if (!job) return;
+    const {timingText, serverClock} = window.photoBrowserJobRecords;
+    const clock = serverClock(job.server_time);
+    const draw = () => { node.textContent = timingText(job, clock()); };
+    draw();
+    if (active) tickTiming = draw;
+  }
+  setInterval(() => {
+    if (tickTiming && !document.hidden && !el('panel').hidden) tickTiming();
+  }, 1000);
   function display(job) {
     const p = job.result || job.progress || {};
     const active = ['queued', 'running', 'stopping'].includes(job.status);
     busy(active ? job.job_id : null);
+    showTiming(job, active);
     const labels = {queued: '대기 중', running: '검사 중', stopping: '중지 요청 중', stopped: '중지됨',
       completed: '완료', failed: '실패', interrupted: '서버 재시작으로 중단됨'};
     if (job.status === 'completed' && p.phase === 'compare') {
@@ -300,7 +316,7 @@
     showProgress(p, active);
     if (job.error) el('error').textContent = job.error;
     clearTimeout(timer);
-    if (active && !el('panel').hidden) timer = setTimeout(poll, 1500);
+    if (active && !el('panel').hidden) timer = setTimeout(poll, job.status === 'queued' ? 300 : 1500);
   }
   const poll = safe(async () => {
     const job = await api('jobs/' + jobId);
@@ -322,6 +338,7 @@
     else {
       busy(null);
       el('state').textContent = '';
+      showTiming(null);
       showProgress({}, false);
     }
   });
@@ -333,6 +350,7 @@
     marked.clear();
     busy(jobId);
     el('state').textContent = '';
+    showTiming(null);
     showRemaining(null);
     showProgress({}, false);
     el('results').replaceChildren();
@@ -363,6 +381,8 @@
     const result = await api('similar/remove', {...pending, keep: el('keep').value});
     marked.clear();
     selectionTools();
+    showTiming(null);
+    showProgress({}, false);
     el('state').textContent = '원본 삭제 완료 · 보관용 복사본 ' + result.copy;
     await load(page.offset);
   });
