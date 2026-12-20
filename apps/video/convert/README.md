@@ -7,13 +7,22 @@ cd apps/video/convert
 ./run.sh
 ```
 
-[http://127.0.0.1:5070](http://127.0.0.1:5070)에서 엽니다. 첫 실행 시 프로젝트의 `.venv`에 Flask를 설치합니다. PATH에 FFmpeg와 ffprobe가 없으면 static-ffmpeg로 실행 파일을 다운로드합니다. 시스템 FFmpeg를 사용할 때는 libx264와 AAC가 포함된 최신 버전을 권장합니다.
+[http://127.0.0.1:5070](http://127.0.0.1:5070)에서 엽니다. 첫 실행 시 프로젝트의 `.venv`에 Flask를 설치합니다. PATH에 FFmpeg와 ffprobe가 없으면 static-ffmpeg로 실행 파일을 다운로드합니다. 시스템 FFmpeg를 사용할 때는 libx264와 AAC가 포함된 빌드가 필요합니다.
 
 기본 탐색 범위는 홈 폴더입니다. 외장 디스크 등을 사용하려면 입력과 출력을 모두 포함하는 시작 폴더를 지정합니다.
 
 ```bash
 ./run.sh --root "/Volumes/Media" --port 5071
 ```
+
+## FFmpeg 자동 호환성 검사
+
+서버 시작 시 임시 폴더에서 4프레임 영상과 무음을 만들어 H.264 인코딩, 구간 병합, AAC 저장을 시험합니다. ffprobe로 최종 MP4의 프레임 수와 코덱, 재생 시간을 확인합니다. 원본 미디어를 읽거나 명령 기록에 시험 작업을 남기지 않습니다.
+
+- 프레임 시각을 유지하기 위해 먼저 `-fps_mode passthrough`를 시험하고 실패하면 `-vsync 0`을 시도합니다. 두 방식 모두 실패하면 `-enc_time_base 1:90000`을 빼고 다시 검사합니다.
+- AAC 인코더가 실험적 기능으로 분류된 환경에서는 `-strict -2`를 시도합니다. 필요하면 `-movflags +faststart`도 제외합니다.
+- 시작 로그와 웹의 **변환 설정**에서 선택된 버전 및 옵션을 확인할 수 있습니다. 실행 중에는 검사 결과를 재사용합니다. FFmpeg를 교체했다면 서버를 재시작하세요.
+- 영상 인코딩 옵션이 달라진 경우 이전 옵션으로 저장한 구간은 재사용하지 않습니다. 필수 인코더나 필터가 없어 모든 조합이 실패하면 원인과 함께 시작을 중단합니다.
 
 ## 변환과 재시작
 
@@ -41,7 +50,7 @@ cd apps/video/convert
 실제 구간 변환 테스트에는 PATH에 ffmpeg와 ffprobe가 필요합니다. 실행 스크립트로 설치한 static-ffmpeg를 쓰는 경우 아래 명령을 사용합니다.
 
 ```bash
-.venv/bin/python -c 'import static_ffmpeg, unittest; static_ffmpeg.add_paths(); unittest.main(module="test_convert", verbosity=2)'
+.venv/bin/python -c 'import static_ffmpeg, unittest; static_ffmpeg.add_paths(); unittest.main(module=None, argv=["unittest", "-v"])'
 ```
 
 ## MP4 파일 관리
@@ -68,12 +77,62 @@ cd apps/video/convert
 
 기본 연결은 HTTP이며 로그인 정보와 파일 경로가 암호화되지 않습니다. 신뢰할 수 있는 내부망이나 VPN에서 사용하고 인터넷에 포트를 직접 공개하지 마세요. 외부 접속을 끄려면 서버를 중단하고 `./run.sh`로 재시작합니다.
 
-## WebDAV 심볼릭 링크
+## 허용할 디렉터리 심볼릭 링크 설정
 
-시작 폴더가 `/home/tinyos`이고 서버 시작 시 `/home/tinyos/webdav` 링크가 실제 디렉터리 `/var/www/html/webdav`를 가리키면 이 경로도 허용합니다. **찾아보기**에서 `webdav`를 선택하거나 링크 경로를 직접 입력하세요. 폴더를 열면 실제 경로가 표시되고 WebDAV 최상위의 **상위 폴더**는 홈으로 돌아갑니다. 홈 전체를 일괄 변환할 때는 링크를 따라가지 않으므로 WebDAV 폴더를 직접 선택하세요.
+기본 설정은 `symlinks.example.json`에 있는 기존 WebDAV 링크입니다. 다른 링크를 추가하려면 `apps/video/convert`에서 다음 명령으로 개인 설정을 만듭니다. `symlinks.json`은 Git에서 제외됩니다.
+
+```bash
+cp -n symlinks.example.json symlinks.json
+nano symlinks.json
+```
+
+예를 들어 `/home/tinyos/movies`가 `/mnt/media/movies`를 가리키는 경우 다음과 같이 두 항목을 함께 작성합니다.
+
+```json
+{
+  "symlinks": [
+    {"link": "/home/tinyos/webdav", "target": "/var/www/html/webdav"},
+    {"link": "/home/tinyos/movies", "target": "/mnt/media/movies"}
+  ]
+}
+```
+
+- `link`는 시작 폴더 아래 실제로 존재하는 디렉터리 링크의 절대 경로입니다. 하위 폴더의 링크도 등록할 수 있습니다.
+- `target`은 실제 대상 디렉터리의 절대 경로입니다. Linux에서 `readlink -f /home/tinyos/movies`로 확인할 수 있습니다. 설정 파일은 링크를 생성하지 않습니다.
+- 개인 설정은 기본 목록을 대체합니다. WebDAV도 사용할 경우 위와 같이 해당 항목을 유지하세요. `{"symlinks":[]}`로 모든 추가 링크를 끌 수 있습니다.
+- 허용한 대상 폴더 전체가 탐색·변환·휴지통 작업 범위에 포함됩니다. 서버 계정에는 상위 폴더 탐색, 입력 읽기, 출력 쓰기 권한이 필요합니다.
+
+설정을 변경한 뒤 서버를 중지하고 다시 시작합니다.
 
 ```bash
 bash run.sh --root /home/tinyos --port 7077 --host 0.0.0.0
 ```
 
-서버 실행 계정에 상위 경로 탐색 권한, 입력 폴더와 파일 읽기 권한, 출력 위치 쓰기 권한이 필요합니다. 링크를 변경했다면 서버를 다시 시작하세요.
+다른 설정 파일을 사용하려면 위 명령에 `--config /home/tinyos/video-links.json`을 추가합니다. 시작 로그에서 허용된 링크를 확인하세요. 링크가 없거나 실제 대상이 다르면 해당 항목을 제외합니다. JSON 형식이 잘못되거나 직접 지정한 설정 파일이 없으면 시작하지 않습니다.
+
+**찾아보기**에서 링크를 선택하거나 입력 경로를 직접 지정하세요. 링크를 열면 실제 경로가 표시되고 **상위 폴더**는 링크가 있는 폴더로 돌아갑니다. 상위 폴더 일괄 변환은 링크를 따라가지 않으므로 변환할 링크를 직접 선택하세요.
+
+## SSH 터미널과 실행 시간
+
+상단 **SSH 터미널**에서 IPv4 또는 IPv6 주소, 포트(기본 22), SSH 사용자명을 입력하고 **SSH 연결**을 누릅니다. 변환 서버에 설치된 OpenSSH 클라이언트가 대상에 연결합니다. 서버 자신의 SSH 서비스에 접속하려면 `127.0.0.1`을 사용합니다. 웹 서버 로그인과 대상 SSH 계정은 별개입니다.
+
+첫 접속 시 호스트 키 지문을 확인한 후 터미널에 `yes`를 입력합니다. 확인한 키는 서버의 `~/.berepi-video/ssh_known_hosts`에 기록합니다. 비밀번호나 키보드 대화식 인증을 사용하며 서버의 개인 키와 SSH 에이전트는 사용하지 않습니다. 공개 키만 허용하는 대상에는 이 터미널로 로그인할 수 없습니다. 터미널 입력과 출력은 앱의 명령 히스토리에 기록하지 않습니다.
+
+- 로컬에서는 `http://127.0.0.1:7077`로 접속할 수 있습니다. 다른 컴퓨터에서 HTTP로 직접 접속하면 터미널이 비활성화됩니다.
+- 기존 HTTP 서버를 사용할 때는 접속하는 컴퓨터에서 아래 터널을 열고 브라우저로 `http://127.0.0.1:17077`을 방문합니다. `server.example`은 변환 서버의 실제 주소로 바꿉니다.
+
+```bash
+ssh -N -L 127.0.0.1:17077:127.0.0.1:7077 tinyos@server.example
+```
+
+- 외부에서 HTTPS로 직접 접속할 때는 서버 주소에 유효한 인증서 체인과 개인 키를 서버에 준비하고 다음과 같이 실행합니다.
+
+```bash
+bash run.sh --host 0.0.0.0 --port 7077 --cert /path/to/fullchain.pem --key /path/to/privkey.pem
+```
+
+SSH 연결은 변환 서버에서 시작되므로 해당 서버에서 접근 가능한 네트워크에 연결할 수 있습니다. 신뢰하는 사용자에게만 앱 접근을 허용하세요. 대상 SSH 계정의 권한은 영상 변환기의 시작 폴더 설정과 별개입니다.
+
+**MP4 변환**과 **SSH 터미널**은 탭을 전환해도 동작합니다. 각각 시작 시각과 경과 시간(시:분:초)을 표시합니다. 변환은 실행 또는 재시작마다 시간을 측정하고 완료·중단된 작업은 명령 히스토리에 경과 시간을 남깁니다. SSH는 연결 요청부터 로그인 시간을 포함해 측정하고 종료 후 마지막 시간을 화면에 유지합니다. `exit` 또는 **연결 종료**로 종료합니다. 페이지를 닫거나 새로고침하면 SSH 연결도 종료됩니다. 서버는 최대 4개의 세션을 허용하고 브라우저와 90초 이상 통신이 끊기거나 15분간 입력이 없는 세션을 정리합니다.
+
+터미널 화면은 로컬에 포함된 @xterm/xterm 5.5.0과 @xterm/addon-fit 0.10.0으로 표시합니다. 라이선스는 `static/vendor/xterm/`에 있습니다.

@@ -68,3 +68,17 @@ dialog{width:min(560px,94vw)}dialog::backdrop{background:#151a3666}
 #originals .row{grid-template-columns:1fr auto auto}
 #resultMessage{white-space:pre-wrap}
 @media(max-width:760px){#results label{grid-template-columns:auto 1fr}#results label>div:last-child{grid-column:2;text-align:left}}
+nav{display:flex;gap:6px;margin-bottom:22px;background:#e9eaf4;width:fit-content;border-radius:12px;padding:4px}
+nav button{background:transparent;border:0;color:#646b81;padding:8px 20px}
+nav button[aria-pressed=true]{background:white;color:#5141cc;box-shadow:0 1px 4px #14192919}
+#sshForm{display:grid;grid-template-columns:2fr 100px 1.2fr auto auto;align-items:end;gap:12px;margin:24px 0 14px;padding:20px}
+#sshForm label{margin:0;min-width:0}
+#sshForm input{width:100%;margin-top:6px;font-weight:400;padding:11px}
+#sshMessage{color:#aa3041;margin-bottom:12px}
+.console{border-radius:15px;background:#141929;color:#dce4ff;overflow:hidden}
+.consoleHead{display:flex;flex-wrap:wrap;align-items:center;gap:10px 20px;background:#222941;padding:14px 20px;font-size:13px;font-variant-numeric:tabular-nums}
+.consoleHead b{color:#c1baff;margin-right:auto}
+#terminal{height:clamp(320px,54vh,700px);padding:12px}
+#terminal .xterm{height:100%}
+@media(max-width:800px){#sshForm{grid-template-columns:1fr 110px}#sshForm label:nth-child(3){grid-column:1/-1}.consoleHead b{width:100%}#terminal{padding:6px}}
+#ffmpegInfo{margin:-12px 0 16px;overflow-wrap:anywhere}

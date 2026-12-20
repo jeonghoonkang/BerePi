@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -31,10 +32,9 @@ class ConversionTests(unittest.TestCase):
         target.mkdir(parents=True)
         alias = home / 'webdav'
         alias.symlink_to(target, target_is_directory=True)
-        constants = patch.multiple('converter', WEBDAV_LINK=alias, WEBDAV_TARGET=target)
-        constants.start()
-        self.addCleanup(constants.stop)
-        self.engine = Converter(home, self.state)
+        self.config = self.root / 'symlinks.json'
+        self.config.write_text(json.dumps({'symlinks': [{'link':str(alias), 'target':str(target)}]}))
+        self.engine = Converter(home, self.state, self.config)
         self.client = create_app(self.engine).test_client()
         return home, alias, target
 
@@ -55,7 +55,43 @@ class ConversionTests(unittest.TestCase):
         alias.symlink_to(target.parent)
         self.assertFalse(self.client.get('/browse').json['entries'])
         self.assertEqual(self.client.get('/browse?path=webdav').status_code, 400)
-        self.assertEqual(Converter(home, self.state).roots, (home,))
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(Converter(home, self.state, self.config).roots, (home,))
+
+    def test_multiple_configured_links(self):
+        home, alias, target = self.webdav_layout()
+        folder = home / '미디어'
+        folder.mkdir()
+        movies = self.root / 'mnt/movies'
+        movies.mkdir(parents=True)
+        link = folder / 'films'
+        link.symlink_to(movies)
+        (home / 'unlisted').symlink_to(movies)
+        data = json.loads(self.config.read_text())
+        data['symlinks'].append(dict(link=str(link), target=str(movies)))
+        self.config.write_text(json.dumps(data))
+        engine = Converter(home, self.state, self.config)
+        client = create_app(engine).test_client()
+        self.assertEqual(engine.path('webdav'), target)
+        self.assertEqual(engine.path('미디어/films/new'), movies / 'new')
+        listing = client.get('/browse', query_string={'path':str(link)}).json
+        self.assertEqual(listing['parent'], str(folder))
+        self.assertEqual(client.get('/browse?path=unlisted').status_code, 400)
+        self.assertEqual(client.get('/browse', query_string={'path':str(movies.parent)}).status_code, 400)
+        link.unlink()
+        link.symlink_to(target)
+        self.assertEqual(client.get('/browse', query_string={'path':str(link)}).status_code, 400)
+        self.config.write_text('{"symlinks":[]}')
+        self.assertEqual(Converter(home, self.state, self.config).roots, (home,))
+
+    def test_invalid_link_config(self):
+        for content in ['{', '{}', '{"symlinks":[{"link":"relative","target":"/media"}]}']:
+            config = self.root / 'invalid.json'
+            config.write_text(content)
+            with self.assertRaises(ValueError):
+                Converter(self.root, self.state, config)
+        with self.assertRaises(ValueError):
+            Converter(self.root, self.state, self.root / 'missing.json')
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
     def test_webdav_conversion(self):

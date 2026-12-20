@@ -1,0 +1,8 @@
+{
+  "symlinks": [
+    {
+      "link": "/home/tinyos/webdav",
+      "target": "/var/www/html/webdav"
+    }
+  ]
+}

@@ -23,6 +23,14 @@ function fill(job) {
   $('source').value = job.source;
   $('output').value = job.output;
 }
+function startTime(seconds) {
+  return new Date(seconds*1000).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+}
+function duration(seconds) {
+  const total = Math.max(0,Math.floor(seconds));
+  return [Math.floor(total/3600), Math.floor(total/60)%60, total%60]
+    .map(n=>String(n).padStart(2,'0')).join(':');
+}
 function historyList(data) {
   $('inputs').replaceChildren(...data.inputs.map(path => new Option(path, path)));
   const list = $('history');
@@ -32,7 +40,8 @@ function historyList(data) {
     const row = node('div',''), info = node('div','');
     row.className = 'item';
     info.append(node('b',job.source), node('p','→ ' + job.output),
-      node('p',new Date(job.started*1000).toLocaleString('ko-KR') + ' · ' + labels[job.status]));
+      node('p',new Date(job.started*1000).toLocaleString('ko-KR') + ' · ' + labels[job.status] +
+        (job.ended ? ' · 경과 '+duration(job.ended-job.started) : '')));
     if (job.command || job.errors.length) {
       const details = node('details','');
       details.append(node('summary','마지막 FFmpeg 명령 및 오류'),
@@ -49,11 +58,11 @@ function historyList(data) {
 }
 function estimate(seconds) {
   if (!seconds) return latest.status === 'running' ? '계산 중' : '—';
-  const date = new Date(seconds * 1000);
-  return date.toLocaleString('ko-KR', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  return startTime(seconds);
 }
 function render(data) {
   root = data.root;
+  $('ffmpegInfo').textContent = data.ffmpeg || '';
   latest = data.history[0];
   const version = [latest?.started,latest?.done,latest?.status].join('/');
   if (version !== resultsKey) {
@@ -74,6 +83,8 @@ function render(data) {
   }
   if (!latest) return;
   const j = latest, running = j.status === 'running';
+  $('jobStart').textContent = startTime(j.started);
+  $('jobElapsed').textContent = (j.ended || running) ? duration((j.ended || data.now)-j.started) : '—';
   $('start').disabled = running;
   $('pause').hidden = !running;
   $('resume').hidden = !['paused','failed'].includes(j.status);

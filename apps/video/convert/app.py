@@ -4,13 +4,16 @@ import os
 import secrets
 from pathlib import Path
 import shutil
+import time
 from urllib.parse import urlsplit
 
 from flask import Flask, abort, jsonify, request
 from waitress import serve
 
 from converter import Converter, EXTENSIONS
+from ffmpeg_compat import detect
 from recycle import Recycle
+from ssh_terminal import Terminals
 
 
 def network_password(directory):
@@ -27,6 +30,8 @@ def network_password(directory):
 def create_app(engine, password=None):
     recycle = Recycle(engine)
     app = Flask(__name__)
+    app.config['MAX_CONTENT_LENGTH'] = 65536
+    terminals = app.extensions['terminals'] = Terminals(engine.state.with_name('ssh_known_hosts'))
 
     @app.before_request
     def authorize():
@@ -41,6 +46,11 @@ def create_app(engine, password=None):
                 return jsonify(error='로그인이 필요합니다.'), 401, {
                     'WWW-Authenticate': 'Basic realm="BerePi Video"'}
 
+        if request.path.startswith('/ssh/'):
+            if not local and not request.is_secure:
+                return jsonify(error='외부 SSH 터미널은 HTTPS 또는 SSH 터널에서만 사용할 수 있습니다.'), 403
+            if request.headers.get('Origin') != request.host_url.rstrip('/'):
+                abort(403)
         if request.method == 'POST' and (not request.is_json or
                 request.headers.get('Origin', request.host_url.rstrip('/')) != request.host_url.rstrip('/')):
             abort(403)
@@ -50,6 +60,17 @@ def create_app(engine, password=None):
     def invalid(error):
         return jsonify(error=str(error)), 400
 
+    @app.after_request
+    def protect(response):
+        response.headers['X-Frame-Options'] = 'DENY'
+        if request.path.startswith('/ssh/'):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.post('/ssh/<action>')
+    def terminal(action):
+        return jsonify(terminals.handle(action, request.get_json()))
+
     @app.get('/')
     def index():
         return app.send_static_file('index.html')
@@ -57,7 +78,7 @@ def create_app(engine, password=None):
     @app.get('/state')
     def state():
         with engine.lock:
-            return jsonify(root=str(engine.root), **engine.data)
+            return jsonify(root=str(engine.root), now=time.time(), ffmpeg=app.config.get('FFMPEG'), **engine.data)
 
     @app.get('/browse')
     def browse():
@@ -71,8 +92,8 @@ def create_app(engine, password=None):
             folder = child.is_dir()
             if folder or (child.is_file() and child.suffix.lower() in EXTENSIONS):
                 entries.append(dict(name=child.name, folder=folder, path=str(child)))
-        parent = engine.root if path in engine.roots else path.parent
-        return jsonify(path=str(path), parent=str(parent) if path != engine.root else None,
+        parent = engine.browse_parent(path)
+        return jsonify(path=str(path), parent=str(parent) if parent else None,
                        entries=sorted(entries, key=lambda item: (not item['folder'], item['name'].lower())))
 
     @app.get('/videos')
@@ -119,9 +140,14 @@ def create_app(engine, password=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, default=Path.home())
+    parser.add_argument('--config', type=Path, help='허용할 디렉터리 링크 설정 파일 (기본 symlinks.json)')
     parser.add_argument('--host', choices=['127.0.0.1', '0.0.0.0'], default='127.0.0.1')
     parser.add_argument('--port', type=int, default=5070)
+    parser.add_argument('--cert', help='HTTPS PEM 인증서 체인')
+    parser.add_argument('--key', help='HTTPS PEM 개인 키')
     args = parser.parse_args()
+    if bool(args.cert) != bool(args.key):
+        parser.error('--cert와 --key를 함께 지정하세요.')
     if not args.root.is_dir():
         parser.error('시작 폴더를 찾을 수 없습니다.')
     if not all(shutil.which(name) for name in ('ffmpeg', 'ffprobe')):
@@ -137,15 +163,38 @@ if __name__ == '__main__':
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error('이미 변환 서버가 실행 중입니다.')
-        engine = Converter(args.root, state_dir / 'state.json')
+        try:
+            print('FFmpeg 호환성 검사 중…', flush=True)
+            profile = detect()
+            print(profile.summary, flush=True)
+            engine = Converter(args.root, state_dir / 'state.json', args.config)
+        except ValueError as error:
+            parser.error(str(error))
+        for link, target in engine.links.items():
+            print(f'허용 링크 {link} → {target}')
         password = network_password(state_dir) if args.host == '0.0.0.0' else None
         if password:
             print('외부 로그인 계정 berepi · 비밀번호 파일', state_dir / 'network-password')
-        print(f'http://{args.host}:{args.port}', flush=True)
+        app = create_app(engine, password)
+        app.config['FFMPEG'] = profile.summary
+        scheme = 'https' if args.cert else 'http'
+        print(f'{scheme}://{args.host}:{args.port}', flush=True)
         try:
-            serve(create_app(engine, password), host=args.host, port=args.port,
-                  max_request_body_size=65536)
+            if args.cert:
+                from cheroot.wsgi import Server
+                from cheroot.ssl.builtin import BuiltinSSLAdapter
+                server = Server((args.host, args.port), app)
+                server.ssl_adapter = BuiltinSSLAdapter(args.cert, args.key)
+                try:
+                    server.start()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    server.stop()
+            else:
+                serve(app, host=args.host, port=args.port, max_request_body_size=65536)
         finally:
+            app.extensions['terminals'].shutdown()
             engine.pause()
             if engine.worker:
                 engine.worker.join()

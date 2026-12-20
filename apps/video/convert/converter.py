@@ -10,17 +10,12 @@ import tempfile
 import threading
 import time
 
+from ffmpeg_compat import SEGMENT, detect
+from link_config import load_links
 from results import Results
 
 EXTENSIONS = {'.mkv', '.avi', '.flv', '.wmv', '.mov', '.mts', '.m2ts', '.rvmb',
               '.rmvb', '.skm', '.webm', '.mpg', '.mpeg', '.ts', '.3gp', '.m4v'}
-WEBDAV_LINK = Path('/home/tinyos/webdav')
-WEBDAV_TARGET = Path('/var/www/html/webdav')
-SEGMENT = 30
-VIDEO = ['-c:v', 'libx264', '-threads', '2', '-preset', 'fast', '-crf', '18',
-         '-vf', f'trim=end={SEGMENT},pad=ceil(iw/2)*2:ceil(ih/2)*2', '-pix_fmt', 'yuv420p',
-         '-fps_mode', 'passthrough', '-enc_time_base', '1:90000']
-FFMPEG = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1']
 
 
 def fingerprint(path):
@@ -29,16 +24,10 @@ def fingerprint(path):
 
 
 class Converter:
-    def __init__(self, root, state):
+    def __init__(self, root, state, config=None):
         self.root = root.resolve()
-        self.roots = (self.root,)
-        # Only the known home-directory alias may extend the configured scope.
-        if self.root == WEBDAV_LINK.parent and WEBDAV_LINK.is_symlink():
-            try:
-                if WEBDAV_LINK.resolve(strict=True) == WEBDAV_TARGET and WEBDAV_TARGET.is_dir():
-                    self.roots += (WEBDAV_TARGET,)
-            except (OSError, RuntimeError):
-                pass  # A broken or inaccessible link must not prevent startup.
+        self.links = load_links(self.root, config)
+        self.roots = (self.root, *self.links.values())
         self.state = state
         self.results = Results(state.with_name("results.sqlite3"))
         self.lock = threading.RLock()
@@ -59,7 +48,14 @@ class Converter:
         if not isinstance(value, str) or not value.strip():
             raise ValueError('경로를 입력하세요.')
         try:
-            path = (self.root / value).resolve()
+            requested = self.root / value
+            # Resolving first would also accept unlisted aliases to an allowed target.
+            for part in (requested, *requested.parents):
+                if part == self.root:
+                    break
+                if part.is_symlink() and not self.browse_link(part):
+                    raise ValueError(f'허용되지 않았거나 대상이 변경된 링크입니다. {part}')
+            path = requested.resolve()
         except RuntimeError as error:
             raise ValueError('심볼릭 링크 순환을 확인하세요.') from error
         if not any(path.is_relative_to(root) for root in self.roots):
@@ -67,12 +63,21 @@ class Converter:
         return path
 
     def browse_link(self, child):
-        if child != WEBDAV_LINK or WEBDAV_TARGET not in self.roots:
+        target = self.links.get(child)
+        if target is None:
             return False
         try:
-            return self.path(str(child)) == WEBDAV_TARGET and child.is_dir()
-        except (OSError, ValueError):
+            return child.resolve(strict=True) == target and child.is_dir()
+        except (OSError, RuntimeError):
             return False
+
+    def browse_parent(self, path):
+        if path == self.root:
+            return None
+        for link, target in self.links.items():
+            if target == path and self.browse_link(link):
+                return link.parent
+        return self.root if path in self.roots else path.parent
 
     def start(self, source, output):
         with self.lock:
@@ -116,10 +121,14 @@ class Converter:
                 with p:
                     if progress:
                         frames = 0
+                        has_us = False
                         for line in p.stdout:
                             if line.startswith('frame='):
                                 frames = int(line.split('=')[1])
                             if line.startswith('out_time_us='):
+                                has_us = True
+                            # Older builds use out_time_ms for the same microsecond count.
+                            if line.startswith('out_time_us=') or (not has_us and line.startswith('out_time_ms=')):
                                 value = line.strip().split('=')[1]
                                 if value.isdigit():
                                     progress(int(value) / 1e6)
@@ -181,7 +190,8 @@ class Converter:
                                        '-of', 'csv=p=0', str(path)]))
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError('재생 시간을 확인할 수 없습니다.')
-        key = hashlib.sha256(json.dumps([identity, VIDEO, SEGMENT]).encode()).hexdigest()[:24]
+        profile = detect()
+        key = hashlib.sha256(json.dumps([identity, profile.video, SEGMENT]).encode()).hexdigest()[:24]
         work = target.parent / ('.convert-' + key)
         work.mkdir(mode=0o700, parents=True, exist_ok=True)
         if work.is_symlink():
@@ -218,8 +228,7 @@ class Converter:
                     job['resumed'] += min(SEGMENT, duration - offset)
                 else:
                     job['phase'] = '영상 변환 중'
-                    frames = encode(FFMPEG + ['-ss', str(offset), '-i', str(path),
-                                              '-map', '0:V:0', *VIDEO, str(temp)])
+                    frames = encode(profile.encode(path, offset, temp))
                     if not frames:
                         # A container may end with an audio-only tail.
                         temp.unlink()
@@ -233,9 +242,7 @@ class Converter:
             manifest.write_text(''.join(f"file '../{p.name}'\nduration {SEGMENT}\n" for p in parts[:-1])
                                 + f"file '../{parts[-1].name}'\n")
             job['phase'] = '오디오 처리 및 MP4 저장 중'
-            frames = encode(FFMPEG + ['-f', 'concat', '-safe', '0', '-i', str(manifest), '-i', str(path),
-                             '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac',
-                             '-b:a', '192k', '-movflags', '+faststart', str(temp)], True)
+            frames = encode(profile.join(manifest, path, temp), final=True)
             self.check()
             if not frames:
                 raise ValueError('MP4에 영상 프레임이 없습니다.')
