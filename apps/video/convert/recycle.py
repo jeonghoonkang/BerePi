@@ -1,0 +1,120 @@
+"""Track only videos moved to the system trash by this app."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from converter import fingerprint
+
+
+def stamp(path):
+    return hashlib.sha256(json.dumps(fingerprint(path)[1:]).encode()).hexdigest()
+
+
+def gio(*args):
+    result = subprocess.run(['gio', 'trash', *args], capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or 'GIO 휴지통에 접근할 수 없습니다.')
+    return result.stdout
+
+
+def gio_entries(path):
+    entries = set()
+    for line in gio('--list').splitlines():
+        pair = line.split(maxsplit=1)
+        if len(pair) == 2 and pair[1] == str(path):
+            entries.add(pair[0])
+    return entries
+
+
+def trash(path):
+    if sys.platform == 'darwin':
+        from Foundation import NSFileManager, NSURL
+        url = NSURL.fileURLWithPath_(str(path))
+        ok, dest, error = NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(
+            url, None, None)
+        if not ok:
+            raise ValueError(str(error.localizedDescription()))
+        return str(dest.path())
+    before = gio_entries(path)
+    gio('--', str(path))
+    added = gio_entries(path) - before
+    if len(added) != 1:
+        raise ValueError('OS 휴지통으로 이동했습니다. 파일 관리자에서 복원하세요.')
+    return added.pop()
+
+
+def restore(path, record):
+    if os.path.lexists(path):
+        raise ValueError('원래 위치에 같은 이름의 파일이 있습니다.')
+    dest = record['dest']
+    if sys.platform == 'darwin':
+        from Foundation import NSFileManager
+        if Path(dest).is_symlink() or stamp(Path(dest)) != record['stamp']:
+            raise ValueError('휴지통의 파일이 변경되었습니다.')
+        ok, error = NSFileManager.defaultManager().moveItemAtPath_toPath_error_(dest, str(path), None)
+        if not ok:
+            raise ValueError(str(error.localizedDescription()))
+    else:
+        if dest not in gio_entries(path):
+            raise ValueError('휴지통에서 해당 항목을 찾을 수 없습니다.')
+        gio('--restore', dest)
+
+
+class Recycle:
+    def __init__(self, engine):
+        self.engine = engine
+        self.file = engine.state.with_name('trash.json')
+        self.records = json.loads(self.file.read_text()) if self.file.exists() else {}
+
+    def save(self):
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile('w', dir=self.file.parent, delete=False) as stream:
+            json.dump(self.records, stream, ensure_ascii=False)
+        os.replace(stream.name, self.file)
+
+    def directory(self, value):
+        path = self.engine.path(value)
+        if any(part.startswith(('.convert-', '.Trash')) for part in path.parts):
+            raise ValueError('임시 폴더와 휴지통은 선택할 수 없습니다.')
+        return path
+
+    def listing(self, value):
+        folder = self.directory(value)
+        if folder.is_file():
+            folder = folder.parent
+        files = []
+        if folder.exists():
+            for p in folder.iterdir():
+                if p.suffix.lower() == '.mp4' and not p.is_symlink() and p.is_file():
+                    files.append(dict(name=p.name, size=p.stat().st_size, stamp=stamp(p)))
+        deleted = [dict(id=key, name=Path(item['path']).name, size=item['size'])
+                   for key, item in self.records.items() if Path(item['path']).parent == folder]
+        return dict(folder=str(folder), files=sorted(files, key=lambda x:x['name'].casefold()),
+                    deleted=deleted[::-1])
+
+    def change(self, body, restoring):
+        folder = self.directory(body['folder'])
+        if self.engine.worker and self.engine.worker.is_alive():
+            raise ValueError('변환을 중지하거나 완료한 뒤 다시 시도하세요.')
+        if restoring:
+            key = body.get('id')
+            item = self.records.get(key)
+            if not item or Path(item['path']).parent != folder:
+                raise ValueError('복원 기록을 찾을 수 없습니다.')
+            restore(Path(item['path']), item)
+            del self.records[key]
+        else:
+            name = body.get('name', '')
+            path = folder / name
+            if (Path(name).name != name or path.suffix.lower() != '.mp4' or path.is_symlink()
+                    or not path.is_file() or stamp(path) != body.get('stamp')):
+                raise ValueError('파일이 변경되었거나 유효하지 않습니다. 새로고침하세요.')
+            item = dict(path=str(path), size=path.stat().st_size, stamp=body['stamp'])
+            item['dest'] = trash(path)
+            self.records[uuid.uuid4().hex] = item
+        self.save()

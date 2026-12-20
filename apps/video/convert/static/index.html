@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>영상 변환 · BerePi</title>
+<link rel="stylesheet" href="/static/style.css">
+<header><div><b><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#5344db"/><path fill="white" d="M10 8v16l13-8z"/><path d="M22 9l4 3m-4 11l4-3" stroke="white" stroke-width="2"/></svg>BerePi</b><span>영상 도구</span><small id="connection">연결 중</small></div></header>
+<main>
+<h1>MP4 변환</h1>
+<p>영상 파일이나 폴더를 선택하세요. 원본은 그대로 유지됩니다.</p>
+<div class="grid">
+<form id="form">
+<h2>변환 설정</h2>
+<label for="source">입력 파일 또는 폴더</label>
+<div class="row"><input id="source" required list="inputs" placeholder="MKV, AVI, MOV, WebM 등"><datalist id="inputs"></datalist><button type="button" id="pickSource">찾아보기</button></div>
+<label for="output">출력 폴더 또는 MP4 파일 경로</label>
+<div class="row"><input id="output" placeholder="기본값 · 원본 위치의 mp4 폴더"><button type="button" id="pickOutput">찾아보기</button></div>
+<p class="hint">단일 영상은 파일명까지 입력할 수 있습니다. 기존 파일은 건너뜁니다.</p>
+<div class="codec"><b>MP4</b> H.264 <i></i> AAC 192 kbps <i></i> CRF 18</div>
+<button class="primary" id="start">변환 시작</button>
+</form>
+<section class="status">
+<h2>진행 상황 <span id="badge">대기 중</span></h2>
+<div class="meter"><strong id="percent">0%</strong><span id="count">0 / 0개</span></div>
+<progress id="bar" max="100" value="0"></progress>
+<div id="file">선택된 영상이 없습니다.</div>
+<p id="phase">변환을 시작하면 진행 상황이 표시됩니다.</p>
+<dl><dt>현재 파일 종료 예상</dt><dd id="eta">—</dd><dt>전체 종료 예상</dt><dd id="totalEta">—</dd></dl>
+<button hidden id="pause">일시 중지</button>
+<button hidden id="resume">이어서 변환</button>
+</section>
+</div>
+<p id="failures" role="alert"></p><p id="error" role="alert"></p>
+<section class="videos">
+<h2>MP4 파일 관리 <small id="summary"></small></h2>
+<div class="row tools"><button id="inputDir">입력 위치</button><button id="outputDir">출력 위치</button><button id="pickFolder">폴더 선택</button><button id="reload">새로고침</button></div>
+<p id="folder"></p>
+<div id="videos"></div>
+<div class="row tools"><button id="move" disabled>선택한 파일 휴지통으로 이동</button><small id="selected"></small></div>
+<p id="message" role="status"></p>
+<details id="recovery"><summary id="trashTitle">휴지통</summary>
+<p>이 폴더에서 앱으로 이동한 파일만 표시합니다. OS 휴지통을 비우면 복원할 수 없습니다.</p>
+<div id="deleted"></div></details>
+</section>
+<section class="history"><h2>명령 히스토리 <small>최근 10개</small></h2>
+<div id="history"></div></section>
+</main>
+<dialog id="picker"><h2 id="title"></h2><p id="directory"></p><div id="entries"></div>
+<div class="actions"><button id="cancel">취소</button><button class="primary" id="select">이 폴더 선택</button></div></dialog>
+<script src="/static/app.js"></script>
+</html>
