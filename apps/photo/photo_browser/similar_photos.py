@@ -17,6 +17,9 @@ from library import IMAGE_EXTENSIONS, digest, now
 from scan_engine import local_media_files
 
 
+# Keep legacy deletion records and photo features, but never resume a managed comparison.
+SOURCE_SCOPE = 'sources-v1:'
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS photos(
     id TEXT PRIMARY KEY, path TEXT NOT NULL, signature TEXT NOT NULL, size INTEGER NOT NULL,
@@ -88,7 +91,7 @@ class SimilarPhotos:
             raise ValueError('등록된 로컬 소스를 선택하세요.')
         selected = [sources[s] for s in sorted(set(ids))]
         key = [self.library.config()['managed_root'], [(s['source_id'], s['root'], s.get('recursive', True)) for s in selected]]
-        return selected, hashlib.sha256(json.dumps(key).encode()).hexdigest()
+        return selected, SOURCE_SCOPE + hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
     @contextmanager
     def connect(self):
@@ -172,93 +175,58 @@ class SimilarPhotos:
             photo = db.execute('SELECT * FROM photos WHERE rowid=last_insert_rowid()').fetchone()
         return photo
 
-    def compare(self, db, scope, entry, check, managed):
+    def compare(self, db, scope, entry, check, cross_source):
         photo = self.register(db, entry)
-        group = photo['id']
         candidates = db.execute("""SELECT m.group_id,p.* FROM members m JOIN photos p USING(id)
             WHERE m.scope=? AND m.size=? AND p.deleted IS NULL AND p.error IS NULL
-              AND (?=0 OR m.source='@managed') ORDER BY m.group_id""",
-            (scope, entry['size'], managed))
-        last = match = None
+              AND (?=0 OR m.source<>?) ORDER BY m.group_id""",
+            (scope, entry['size'], cross_source, entry['source']))
+        # A new B file may match several previously unpaired A files. Keep every
+        # matching path in one group without comparing A files against one another.
+        matches = {}
         for candidate in candidates:
             check()
-            if last == candidate['group_id']:
+            group_id = candidate['group_id']
+            if group_id in matches:
                 continue
             photo = self.feature(db, photo)
             if photo['error']:
                 break
-            candidate_photo = self.feature(db, candidate)
-            if candidate_photo['error']:
+            other = self.feature(db, candidate)
+            if other['error'] or not similar(photo, other):
                 continue
-            last = candidate['group_id']
-            if photo['sha'] == candidate_photo['sha']:
-                group, match = last, candidate_photo
-                break
-            if match is None and similar(photo, candidate_photo):
-                group, match = last, candidate_photo
-        if match:
-            if not managed:
-                self.archive(db, match)
-            if not managed or photo['sha'] != match['sha']:
-                self.archive(db, photo)
+            if not cross_source:
+                if photo['sha'] == other['sha']:
+                    matches = {group_id: other['id']}
+                    break
+                if matches:
+                    continue
+            matches[group_id] = other['id']
+
+        group = next(iter(matches), photo['id'])
+        if matches:
+            self.archive(db, photo)
+            for other_id in matches.values():
+                check()
+                other = db.execute('SELECT * FROM photos WHERE id=?', (other_id,)).fetchone()
+                self.archive(db, other)
+            for old_group in matches:
+                if old_group != group:
+                    db.execute('UPDATE members SET group_id=? WHERE scope=? AND group_id=?',
+                               (group, scope, old_group))
         db.execute('INSERT INTO members VALUES(?,?,?,?,?)',
                    (scope, photo['id'], entry['source'], entry['size'], group))
-        return group != photo['id']
+        return bool(matches)
 
-    def inventory_managed(self, db, state, progress, check):
-        from photo_capacity import PhotoSizes, save_profile
-        root = self.library.local(self.library.config()['managed_root'])
-        sizes = PhotoSizes()
-        def failed(exc):
-            raise exc
-        state['managed'] = 0
-        if not root.is_dir():
-            raise ValueError('관리 폴더에 접근할 수 없습니다.')
-        for base, folders, names in os.walk(root, onerror=failed):
-            check()
-            folders[:] = [d for d in folders if not d.startswith('.') and not (Path(base) / d).is_symlink()]
-            for name in names:
-                check()
-                path = Path(base) / name
-                if name.startswith('.') or path.suffix.lower() not in IMAGE_EXTENSIONS or path.is_symlink():
-                    continue
-                sig, size = signature(path)
-                db.execute("INSERT INTO inventory VALUES(?,'@managed',?,?)", (str(path), sig, size))
-                sizes.add(path, size)
-                state['managed'] += 1
-                if state['managed'] % 250 == 0:
-                    progress(dict(state, current=str(path)))
-        save_profile(self.library.db, sizes.profile('managed'))
-
-    def reconcile(self, db, scope, managed):
-        # A baseline change invalidates only source comparisons in the affected size buckets.
-        db.execute("""CREATE TEMP TABLE changed_sizes(size INTEGER PRIMARY KEY)""")
-        db.execute("""INSERT OR IGNORE INTO changed_sizes
-            SELECT m.size FROM members m JOIN photos p USING(id) LEFT JOIN inventory i ON i.path=p.path
-            WHERE m.scope=? AND m.source='@managed' AND (i.path IS NULL OR p.signature<>i.signature)""", (scope,))
+    def reconcile(self, db, scope):
         db.execute("""DELETE FROM photos WHERE deleted IS NULL AND path IN
             (SELECT i.path FROM inventory i JOIN photos p ON p.path=i.path
              WHERE p.deleted IS NULL AND p.signature<>i.signature)""")
         db.execute("""DELETE FROM members WHERE scope=? AND id IN
             (SELECT m.id FROM members m JOIN photos p USING(id) LEFT JOIN inventory i ON i.path=p.path
              WHERE m.scope=? AND p.deleted IS NULL AND i.path IS NULL)""", (scope, scope))
-        db.execute("""CREATE TEMP TABLE fresh AS SELECT i.* FROM inventory i
-            LEFT JOIN photos p ON p.path=i.path AND p.deleted IS NULL
-            LEFT JOIN members m ON m.id=p.id AND m.scope=? WHERE i.source='@managed' AND m.id IS NULL""", (scope,))
-        db.execute('INSERT OR IGNORE INTO changed_sizes SELECT size FROM fresh')
-        mode = 'managed' if managed else 'source'
-        previous = db.execute('SELECT value FROM settings WHERE key=?', (scope,)).fetchone()
-        if previous and previous[0] != mode:
-            db.execute("INSERT OR IGNORE INTO changed_sizes SELECT size FROM inventory WHERE source<>'@managed'")
-        if not previous or previous[0] != mode:
-            db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (scope, mode))
-        db.execute("""DELETE FROM members WHERE scope=? AND source<>'@managed'
-            AND size IN (SELECT size FROM changed_sizes) AND id NOT IN (SELECT id FROM photos WHERE deleted IS NOT NULL)""", (scope,))
-        for entry in db.execute('SELECT * FROM fresh'):
-            photo = self.register(db, entry)
-            db.execute("INSERT INTO members VALUES(?,?,'@managed',?,?)", (scope, photo['id'], photo['size'], photo['id']))
 
-    def scan(self, ids, limit, progress, stopped):
+    def scan(self, ids, limit, progress, stopped, auto_continue=False):
         state = dict(phase='inventory', source_ids=ids, found=0, processed=0, matched=0)
         def check():
             if stopped():
@@ -266,12 +234,12 @@ class SimilarPhotos:
 
         with self.library.writing(), self.connect() as db:
             selected, scope = self.selection(ids)
+            state['scope'] = scope
             db.execute("INSERT OR REPLACE INTO settings VALUES('selection',?)", (json.dumps(ids),))
             db.commit()
             db.execute('CREATE TEMP TABLE inventory(path TEXT PRIMARY KEY,source TEXT,signature TEXT,size INTEGER)')
             progress(dict(state))
             try:
-                self.inventory_managed(db, state, progress, check)
                 for source in selected:
                     for _, item in local_media_files(self.library, source, check):
                         path = Path(item['path'])
@@ -285,27 +253,39 @@ class SimilarPhotos:
                             progress(dict(state, current=str(path)))
                 check()
                 # Reconcile only after a complete traversal. Never discard other selections.
-                self.reconcile(db, scope, state['managed'])
+                self.reconcile(db, scope)
                 db.execute("""CREATE TEMP TABLE pending AS SELECT i.* FROM inventory i
                     LEFT JOIN photos p ON p.path=i.path AND p.deleted IS NULL
-                    LEFT JOIN members m ON m.id=p.id AND m.scope=? WHERE i.source<>'@managed' AND m.id IS NULL""", (scope,))
+                    LEFT JOIN members m ON m.id=p.id AND m.scope=? WHERE m.id IS NULL""", (scope,))
                 count = db.execute('SELECT count(*) FROM pending').fetchone()[0]
-                total = db.execute('SELECT count(*) FROM inventory').fetchone()[0] - state['managed']
+                total = db.execute('SELECT count(*) FROM inventory').fetchone()[0]
                 state.update(phase='compare', found=total, unchanged=total-count,
-                             total=min(count, limit), remaining=count)
-                db.commit()
+                             total=count if auto_continue else min(count, limit), remaining=count,
+                             batch_limit=limit, auto_continue=auto_continue)
+                # Keep the checkpoint in the same transaction as the compared photos.
+                def checkpoint():
+                    db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',
+                               ('remaining:' + scope, str(state['remaining'])))
+                    db.commit()
+
+                checkpoint()
                 progress(dict(state))
-                for entry in db.execute('SELECT * FROM pending ORDER BY rowid LIMIT ?', (limit,)):
+                # Automatic batches share one inventory, even when the browser closes.
+                for entry in db.execute('SELECT * FROM pending ORDER BY rowid LIMIT ?', (state['total'],)):
                     check()
                     state['current'] = entry['path']
-                    state['matched'] += self.compare(db, scope, entry, check, state['managed'])
+                    progress(dict(state))
+                    state['matched'] += self.compare(db, scope, entry, check, len(selected) > 1)
+                    state.pop('current')
                     state['processed'] += 1
                     state['remaining'] -= 1
-                    if state['processed'] % 100 == 0:
-                        db.commit()
+                    if state['processed'] % 100 == 0 or state['processed'] % limit == 0:
+                        checkpoint()
                     progress(dict(state))
             except Stopped:
                 state['status'] = 'stopped'
+            if state['phase'] == 'compare':
+                checkpoint()
             if not state.get('status'):
                 from run_versions import fingerprint
                 rows = db.execute('''SELECT m.id, m.group_id FROM members m JOIN photos p USING(id)
@@ -319,7 +299,8 @@ class SimilarPhotos:
     def page(self, ids, offset, history):
         sources = self.sources()
         result = dict(sources=[dict(source_id=key, root=s['root']) for key, s in sources.items()],
-                      managed_root=self.library.config()['managed_root'], root=str(self.root), database=str(self.db), groups=[], total=0, offset=offset, limit=10)
+                      managed_root=self.library.config()['managed_root'], root=str(self.root),
+                      copies=str(self.copies), database=str(self.db), groups=[], total=0, offset=offset, limit=10)
         with self.connect() as db:
             if not ids:
                 last = db.execute("SELECT value FROM settings WHERE key='selection'").fetchone()
@@ -327,34 +308,42 @@ class SimilarPhotos:
             result['selection'] = ids
             if not ids:
                 return result
-            _, scope = self.selection(ids)
-            # Limit by group, so the user sees every path in a matching set.
-            groups = """SELECT group_id FROM members JOIN photos USING(id)
-                WHERE scope=? GROUP BY group_id HAVING """ + (
-                'count(deleted)>0' if history else 'sum(deleted IS NULL)>1')
-            result['total'] = db.execute('SELECT count(*) FROM (' + groups + ')', (scope,)).fetchone()[0]
-            for row in db.execute(groups + ' ORDER BY group_id LIMIT ? OFFSET ?', (scope, result['limit'], offset)):
+            selected, scope = self.selection(ids)
+            result['scope'] = scope
+            saved = db.execute('SELECT value FROM settings WHERE key=?', ('remaining:' + scope,)).fetchone()
+            result['remaining'] = int(saved[0]) if saved else None
+            # Old managed comparisons are read-only history, never deletion candidates.
+            if history:
+                groups = """SELECT DISTINCT m.scope,m.group_id FROM members m JOIN photos p USING(id)
+                    WHERE p.deleted IS NOT NULL AND m.source<>'@managed'
+                      AND (m.scope=? OR (m.scope=? AND NOT EXISTS
+                        (SELECT 1 FROM members n WHERE n.scope=? AND n.id=m.id)))"""
+                params = (scope, scope.removeprefix(SOURCE_SCOPE), scope)
+            else:
+                groups = """SELECT scope,group_id FROM members JOIN photos USING(id)
+                    WHERE scope=? AND deleted IS NULL GROUP BY group_id HAVING """ + (
+                    'count(DISTINCT source)>1' if len(selected) > 1 else 'count(*)>1')
+                params = (scope,)
+            result['total'] = db.execute('SELECT count(*) FROM (' + groups + ')', params).fetchone()[0]
+            for row in db.execute(groups + ' ORDER BY scope,group_id LIMIT ? OFFSET ?', (*params, result['limit'], offset)):
                 members = db.execute("""SELECT id,source,path,sha,p.size,deleted,copied FROM members m JOIN photos p USING(id)
-                    WHERE scope=? AND group_id=? ORDER BY source='@managed' DESC, deleted IS NOT NULL, path""",
-                    (scope, row['group_id'])).fetchall()
+                    WHERE scope=? AND group_id=? AND source<>'@managed' AND (? OR deleted IS NULL)
+                    ORDER BY deleted IS NOT NULL, source, path""",
+                    (row['scope'], row['group_id'], history)).fetchall()
                 result['groups'].append(dict(size=members[0]['size'],
                     exact=len({m['sha'] for m in members}) == 1,
                     items=[dict(id=m['id'], path=m['path'], source=m['source'], deleted=m['deleted'],
-                                managed=m['source']=='@managed', copy=str(self.copy_path(m)) if m['copied'] else None) for m in members]))
+                                managed=False, copy=str(self.copy_path(m)) if m['copied'] else None) for m in members]))
         return result
 
     def verify(self, row, check_hash=True):
         source = self.sources().get(row['source'])
         path = Path(row['path'])
         managed = Path(self.library.config()['managed_root']).resolve()
-        baseline = row['source'] == '@managed'
-        if baseline:
-            source = {'root': str(managed)}
         if (not source or self.library.local(path) != path or
                 not path.is_relative_to(source['root']) or
                 (not source.get('recursive', True) and path.parent != Path(source['root'])) or
-                any(path.is_relative_to(p) for p in (self.library.db, managed / '.trash', self.root)) or
-                (not baseline and path.is_relative_to(managed)) or
+                any(path.is_relative_to(p) for p in (self.library.db, managed, self.root)) or
                 path.suffix.lower() not in IMAGE_EXTENSIONS or
                 signature(path)[0] != row['signature'] or (check_hash and digest(path) != row['sha'])):
             raise ValueError('원본 경로 또는 내용이 변경되었습니다. 다시 검색하세요.')
@@ -362,15 +351,15 @@ class SimilarPhotos:
 
     def remove(self, data):
         with self.library.writing(), self.connect() as db:
-            _, scope = self.selection(data.get('source_ids'))
+            selected, scope = self.selection(data.get('source_ids'))
             rows = db.execute("""SELECT p.*,m.group_id,m.source FROM members m JOIN photos p USING(id)
                 WHERE scope=? AND id IN (?,?) AND deleted IS NULL""",
                 (scope, data['id'], data['keep'])).fetchall()
             if len(rows) != 2 or rows[0]['group_id'] != rows[1]['group_id']:
                 raise ValueError('같은 그룹에 보존할 다른 원본이 필요합니다.')
             victim, keep = sorted(rows, key=lambda row: row['id'] != data['id'])
-            if victim['source'] == '@managed':
-                raise ValueError('관리 파일은 삭제할 수 없습니다.')
+            if len(selected) > 1 and victim['source'] == keep['source']:
+                raise ValueError('다른 소스에서 보존할 원본을 선택하세요.')
             if data.get('confirm_path') != victim['path'] or not similar(victim, keep):
                 raise ValueError('삭제 경로와 보존할 유사 사진을 다시 확인하세요.')
             survivor = self.verify(keep)
@@ -393,7 +382,7 @@ class SimilarPhotos:
     def preview(self, photo_id, small):
         with self.connect() as db:
             photo = db.execute('''SELECT p.*,m.source FROM photos p JOIN members m USING(id)
-                WHERE id=? AND (p.copied=1 OR p.sha IS NOT NULL) LIMIT 1''', (photo_id,)).fetchone()
+                WHERE id=? AND m.source<>'@managed' AND (p.copied=1 OR p.sha IS NOT NULL) LIMIT 1''', (photo_id,)).fetchone()
             if not photo:
                 abort(404)
             path = self.copy_path(photo) if photo['copied'] else self.verify(photo, check_hash=False)
@@ -425,7 +414,11 @@ def register_similar(app, library, launch, body):
         store.selection(ids)
         if type(limit) is not int or not 1 <= limit <= 50000:
             raise ValueError('한 번에 1~50,000장을 지정하세요.')
-        return launch(lambda progress, stopped: store.scan(ids, limit, progress, stopped), 'similar_scan')
+        auto_continue = data.get('auto_continue', False)
+        if not isinstance(auto_continue, bool):
+            raise ValueError('자동 이어서 검사 설정을 확인하세요.')
+        return launch(lambda progress, stopped: store.scan(ids, limit, progress, stopped, auto_continue),
+                      'similar_scan')
 
     @app.get('/api/similar/<photo_id>/file')
     def similar_file(photo_id):

@@ -5,10 +5,12 @@
 #similar-sources label:has(:checked) {background:#203a38; border-radius:6px}
 #similar-panel input {accent-color:var(--panel-accent)}
 #similar-start {background:var(--panel-accent); color:#10261b; font-weight:600}
+#similar-remaining {padding:12px 16px; border-left:4px solid #e5a02c; background:rgba(229,160,44,.13); font-weight:600}
 #similar-state {margin:20px 0 8px; color:var(--panel-accent)}
-#similar-progress {width:100%; accent-color:var(--panel-accent)}
-#similar-panel details {color:#b3c6da; margin:12px 0}
-#similar-paths,#similar-panel article p,#similar-confirm p {white-space:pre-wrap}
+#similar-panel progress {width:100%; height:18px; margin:4px 0 10px; accent-color:var(--panel-accent)}
+#similar-paths dl {margin:0}
+#similar-root {color:var(--panel-accent); font-weight:600}
+#similar-panel article p,#similar-confirm p {white-space:pre-wrap}
 #similar-results h4 {border-top:1px solid #46566a; margin:25px 0 14px; padding-top:20px}
 .similar-grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); gap:16px}
 .similar-grid article {background:#101820; border-radius:10px; border:1px solid #394555; padding:15px; display:flex; flex-direction:column; min-width:0}

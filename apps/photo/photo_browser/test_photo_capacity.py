@@ -83,43 +83,41 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(result['operations'][0]['status'], 'copied')
         self.assertNotEqual(result['operations'][0]['destination'], str(target))
 
-    def test_similar_managed_is_read_only_no_extra_exact_copy(self):
+    def test_similar_only_uses_originals_after_merge(self):
         target = self.baseline()
         store = SimilarPhotos(self.library)
         new = self.b / 'new.png'
         shutil.copy2(self.image, new)
-        def scan():
-            return store.scan(['B'], 50000, lambda _: None, lambda: False)
-        self.assertEqual(scan()['managed'], 1)
-        managed, source = store.page([], 0, False)['groups'][0]['items']
-        self.assertTrue(managed['managed'])
-        self.assertFalse(source['managed'])
+        def scan(ids):
+            return store.scan(ids, 50000, lambda _: None, lambda: False)
+        for ids in [['A'], ['B']]:
+            result = scan(ids)
+            self.assertEqual((result['found'], result['matched']), (1, 0))
+            self.assertEqual(store.page([], 0, False)['total'], 0)
         self.assertFalse(list(store.copies.iterdir()))
-        self.assertEqual(scan()['processed'], 0)
-        with self.app.test_client().get('/api/similar/' + managed['id'] + '/file?thumb=1') as preview:
-            self.assertEqual(preview.mimetype, 'image/jpeg')
-        with self.assertRaises(ValueError):
-            store.remove(dict(source_ids=['B'], id=managed['id'], keep=source['id'], confirm_path=str(target)))
+        self.assertEqual(scan(['A', 'B'])['matched'], 1)
+        group, = store.page([], 0, False)['groups']
+        self.assertTrue(group['exact'])
+        self.assertEqual({m['path'] for m in group['items']}, {str(self.image), str(new)})
         self.assertTrue(target.exists())
+        self.assertEqual(scan(['A', 'B'])['processed'], 0)
+        self.assertEqual(len(list(store.copies.iterdir())), 2)
         Image.new('RGB', (40, 30), (250, 0, 0)).save(new, compress_level=0)
-        self.assertEqual(scan()['matched'], 1)
-        self.assertEqual(len(list(store.copies.iterdir())), 1)
-        self.assertEqual(scan()['processed'], 0)
-        self.assertEqual(len(list(store.copies.iterdir())), 1)
+        self.assertEqual(scan(['A', 'B'])['matched'], 1)
+        self.assertFalse(store.page([], 0, False)['groups'][0]['exact'])
         self.library.scan('B')
         self.assertEqual(self.library.merge(source_id='B')['operations'][0]['status'], 'copied')
 
-    def test_recompare_when_baseline_changes(self):
+    def test_managed_changes_do_not_trigger_source_comparison(self):
         target = self.baseline()
-        new = self.b / 'new.png'
-        shutil.copy2(self.image, new)
+        shutil.copy2(self.image, self.b / 'new.png')
         store = SimilarPhotos(self.library)
         def scan():
-            return store.scan(['B'], 50000, lambda _: None, lambda: False)
+            return store.scan(['A', 'B'], 50000, lambda _: None, lambda: False)
         self.assertEqual(scan()['matched'], 1)
         Image.new('RGB', (40, 30), 'blue').save(target, compress_level=0)
-        self.assertEqual(scan()['matched'], 0)
-        self.assertEqual(store.page([], 0, False)['total'], 0)
+        self.assertEqual(scan()['processed'], 0)
+        self.assertEqual(store.page([], 0, False)['total'], 1)
 
     def test_distribution_and_portable_free_space(self):
         for name, size in [('one.jpg', 1), ('two.png', 2), ('big.webp', 12), ('film.mp4', 20), ('.trash/skip.jpg', 6)]:

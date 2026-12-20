@@ -254,10 +254,13 @@ def register_library(app, boundary, db):
     @app.post('/api/photo-profile')
     def upload_photo_profile():
         from photo_capacity import normalize, profile_path
+        from source_health import audit_lock
         if request.content_length is None or request.content_length > 16384:
             abort(413)
         profile = normalize(body())
-        atomic_json(profile_path(library.db), profile)
+        # Serialize imports with the storage worker's read/compare/write of this profile.
+        with audit_lock(library.db, blocking=True):
+            atomic_json(profile_path(library.db), profile)
         return jsonify(photo_capacity=storage_usage.capacity())
 
     @app.get('/api/source-path-health/issues')

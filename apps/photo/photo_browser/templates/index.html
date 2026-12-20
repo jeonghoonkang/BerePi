@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PINKFL_Browser</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='db-retention-1') }}"><link rel="stylesheet" href="{{ url_for('static', filename='similar_photos.css') }}"></head>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PINKFL_Browser</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='db-retention-1') }}"><link rel="stylesheet" href="{{ url_for('static', filename='similar_photos.css', v='similar-resume-1') }}"></head>
 <body{% if jobs_page %} class="jobs-page"{% endif %}><header>{% include 'version_banner.html' %}<section id="storage-overview" class="storage-overview" aria-labelledby="storage-title">
 <div class="storage-heading"><h2 id="storage-title">저장 공간 사용 현황</h2><button id="storage-refresh" type="button">용량 다시 집계</button></div>
 <div class="storage-metrics">
@@ -30,7 +30,7 @@
 <div class="tab-menu-item"><button data-tab="sources-panel" aria-describedby="sources-menu-help">소스·스캔·병합</button><p id="sources-menu-help" class="tab-menu-help">원본을 등록·스캔하고 관리 폴더로 복사합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="trash-panel" aria-describedby="trash-menu-help">휴지통</button><p id="trash-menu-help" class="tab-menu-help">보관한 관리 파일을 복원하거나 영구 삭제합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="duplicates-panel" aria-describedby="duplicates-menu-help">중복 파일</button><p id="duplicates-menu-help" class="tab-menu-help">내용이 같은 파일과 중복 후보를 확인합니다.</p></div>
-<div class="tab-menu-item"><button data-tab="similar-panel" aria-describedby="similar-help">유사 사진 찾기</button><p id="similar-help" class="tab-menu-help">크기가 같고 화면이 비슷한 사진을 묶어 원본 경로를 비교합니다.</p></div>
+<div class="tab-menu-item"><button data-tab="similar-panel" aria-describedby="similar-help">유사 사진 찾기</button><p id="similar-help" class="tab-menu-help">선택한 소스의 원본끼리 크기와 화면을 비교합니다. 관리 폴더는 제외합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="duplicate-sources-panel" aria-describedby="duplicate-sources-menu-help">중복 소스 찾기</button><p id="duplicate-sources-menu-help" class="tab-menu-help">스캔 목록이 같은 소스를 비교·정리합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="folder-panel" aria-describedby="folder-menu-help">기존 폴더 탐색</button><p id="folder-menu-help" class="tab-menu-help">서버 폴더의 사진·동영상을 직접 둘러봅니다.</p></div>
 <div class="tab-menu-item"><button data-tab="upload-panel" aria-describedby="upload-menu-help">파일 업로드</button><p id="upload-menu-help" class="tab-menu-help">내 기기의 파일을 서버 폴더에 올립니다.</p></div>
@@ -217,6 +217,6 @@
 <script src="{{ url_for('static', filename='server_restart.js', v='20261123') }}"></script>
 <script src="{{ url_for('static', filename='library_summary.js') }}"></script>
 <script src="{{ url_for('static', filename='source_comparison.js', v='20261118-db-cleanup') }}"></script>
-<script src="{{ url_for('static', filename='similar_photos.js') }}"></script>
+<script src="{{ url_for('static', filename='similar_photos.js', v='similar-sources-1') }}"></script>
 <script src="{{ url_for('static', filename='duplicate_cleanup.js', v='20261118-cleanup-summary') }}"></script>
 <script src="{{ url_for('static', filename='server_network.js') }}"></script><script src="{{ url_for('static', filename='app.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='job_records.js') }}"></script><script src="{{ url_for('static', filename='scan_duplicates.js', v='20261121-scan-duplicates') }}"></script><script src="{{ url_for('static', filename='library.js', v='run-versions-1') }}"></script><script src="{{ url_for('static', filename='workflow.js') }}"></script><script src="{{ url_for('static', filename='directory_update.js') }}"></script><script src="{{ url_for('static', filename='uploads.js') }}"></script><script src="{{ url_for('static', filename='category_merges.js') }}"></script><script src="{{ url_for('static', filename='nominatim.js') }}"></script><script src="{{ url_for('static', filename='nominatim_statistics.js') }}"></script><script src="{{ url_for('static', filename='nominatim_scan.js') }}"></script><script src="{{ url_for('static', filename='source_folders.js', v='20261122') }}"></script><script src="{{ url_for('static', filename='directory_tree.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='source_health.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='storage_usage.js', v='photo-capacity-1') }}"></script><script src="{{ url_for('static', filename='retention.js') }}"></script></body></html>

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from scan_engine import local_media_files
-from similar_photos import SimilarPhotos
+from similar_photos import SOURCE_SCOPE, SimilarPhotos, signature
 from test_support import create_app
 
 
@@ -43,6 +43,43 @@ class SimilarTests(unittest.TestCase):
     def post(self, route, data):
         return self.client.post('/api/similar/' + route, json=data, headers={'X-Photo-Browser': '1'})
 
+    def test_progress_across_batches_and_current_file(self):
+        for i in range(3):
+            self.image(f'a/{i}.png')
+        self.scan(1)
+        events = []
+        compare = self.store.compare
+        def inspect(db, scope, entry, *args):
+            current = events[-1]
+            self.assertEqual(current['current'], entry['path'])
+            self.assertEqual((current['processed'], current['total']), (0, 1))
+            self.assertEqual((current['unchanged'], current['found']), (1, 3))
+            return compare(db, scope, entry, *args)
+        with patch.object(self.store, 'compare', side_effect=inspect):
+            result = self.scan(1, progress=events.append)
+        self.assertEqual((result['processed'], result['remaining']), (1, 1))
+        self.assertNotIn('current', result)
+        self.scan()
+        done = self.scan()
+        self.assertEqual((done['unchanged'], done['found'], done['total']), (3, 3, 0))
+
+    def test_saved_remaining_by_selection_and_auto_resume(self):
+        for i in range(6):
+            self.image(f'a/{i}.png', extra=i)
+        self.scan(2)
+        self.assertEqual(self.client.get('/api/similar').json['remaining'], 4)
+        self.assertIsNone(self.store.page(['b'], 0, False)['remaining'])
+        values = {}
+        stopped = self.store.scan(['a'], 2, values.update, lambda: values.get('processed') == 2,
+                                  auto_continue=True)
+        self.assertEqual(stopped['status'], 'stopped')
+        self.assertEqual(self.page()['remaining'], 2)
+        with patch('similar_photos.local_media_files', wraps=local_media_files) as inventory:
+            result = self.store.scan(['a'], 1, values.update, lambda: False, auto_continue=True)
+        inventory.assert_called_once()
+        self.assertEqual((result['unchanged'], result['processed'], result['remaining']), (4, 2, 0))
+        self.assertEqual(self.page()['remaining'], 0)
+
     def test_incremental_same_size_only_and_multiple_sources(self):
         self.image('a/1.png')
         self.image('a/2.png', extra=2)
@@ -70,6 +107,57 @@ class SimilarTests(unittest.TestCase):
         self.assertEqual(self.scan(ids=['a', 'b'])['processed'], 1)
         self.assertTrue(self.page()['groups'][0]['exact'])
         self.assertEqual(self.store.page(['a'], 0, False)['total'], 0)
+
+    def test_cross_source_only_and_single_source_internal_matches(self):
+        self.image('a/1.png')
+        self.image('a/2.png')
+        self.image('b/unrelated.png', extra=1)
+        ids = ['a', 'b']
+        with patch('similar_photos.describe', side_effect=AssertionError('same source')):
+            self.assertEqual(self.scan(ids=ids)['matched'], 0)
+        self.assertEqual(self.page()['total'], 0)
+        self.assertFalse(list(self.store.copies.iterdir()))
+        third = self.image('b/3.png')
+        self.assertEqual(self.scan(ids=ids)['processed'], 1)
+        first, second, other = self.page()['groups'][0]['items']
+        self.assertEqual([first['source'], second['source'], other['source']], ['a', 'a', 'b'])
+        payload = dict(source_ids=ids, id=first['id'], keep=second['id'], confirm_path=first['path'])
+        self.assertEqual(self.post('remove', payload).status_code, 400)
+        third.unlink()
+        self.scan(ids=ids)
+        self.assertEqual(self.page()['total'], 0)
+        self.scan(ids=['a'])
+        self.assertEqual(self.page()['total'], 1)
+
+    def test_legacy_managed_results_and_checkpoints_are_not_reused(self):
+        source = self.image('a/file.png')
+        managed = self.root / 'managed'
+        managed.mkdir(exist_ok=True)
+        target = self.image('managed/file.png')
+        _, scope = self.store.selection(['a'])
+        legacy = scope.removeprefix(SOURCE_SCOPE)
+        with self.store.connect() as db:
+            for path, origin in [(source, 'a'), (target, '@managed')]:
+                sig, size = signature(path)
+                photo = self.store.register(db, dict(path=str(path), signature=sig, size=size))
+                self.store.feature(db, photo)
+                db.execute('INSERT INTO members VALUES(?,?,?,?,?)', (legacy, photo['id'], origin, size, 'old'))
+            db.execute('INSERT INTO settings VALUES(?,?)', ('remaining:' + legacy, '23'))
+        page = self.store.page(['a'], 0, False)
+        self.assertIsNone(page['remaining'])
+        self.assertEqual(page['total'], 0)
+        result = self.scan()
+        self.assertEqual((result['found'], result['processed'], result['matched']), (1, 1, 0))
+        self.assertEqual(self.page()['total'], 0)
+        self.assertFalse(list(self.store.copies.iterdir()))
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET deleted='2026-01-01' WHERE path=?", (str(source),))
+        self.assertEqual(self.page(history=True)['total'], 1)
+        # A pre-upgrade deletion has only a legacy membership.
+        with self.store.connect() as db:
+            db.execute("DELETE FROM members WHERE scope=?", (scope,))
+        old, = self.page(history=True)['groups']
+        self.assertEqual([m['source'] for m in old['items']], ['a'])
 
     def test_delete_only_confirmed_original_preserves_backup_and_last_original(self):
         for i in range(3):
@@ -146,13 +234,22 @@ class SimilarTests(unittest.TestCase):
         self.assertEqual(self.post('remove', dict(source_ids=['a'])).status_code, 400)
         self.assertTrue(first.is_file())
 
+    def test_storage_paths_before_selecting_sources(self):
+        page = self.client.get('/api/similar').json
+        self.assertEqual(page['selection'], [])
+        self.assertEqual(page['managed_root'], str(self.root / 'managed'))
+        self.assertEqual(page['root'], str(self.root / 'similar_find'))
+        self.assertEqual(page['copies'], str(self.root / 'similar_find' / 'photos'))
+        self.assertEqual(page['database'], str(self.store.db))
+
     def test_web_job_and_previews(self):
         self.image('a/a.png')
         self.image('a/b.png')
         self.assertIn(b'data-tab="similar-panel"', self.client.get('/').data)
-        for data in [{}, {'source_ids': ['unknown']}, {'source_ids': ['a'], 'limit': 50001}]:
+        for data in [{}, {'source_ids': ['unknown']}, {'source_ids': ['a'], 'limit': 50001},
+                     {'source_ids': ['a'], 'auto_continue': 'false'}]:
             self.assertEqual(self.post('scan', data).status_code, 400)
-        job = self.post('scan', {'source_ids': ['a']})
+        job = self.post('scan', {'source_ids': ['a'], 'limit': 1, 'auto_continue': True})
         self.assertEqual(job.status_code, 202)
         for _ in range(100):
             status = self.client.get('/api/jobs/' + job.json['job_id']).json
@@ -160,6 +257,7 @@ class SimilarTests(unittest.TestCase):
                 break
             time.sleep(.02)
         self.assertEqual(status['status'], 'completed', status)
+        self.assertEqual(status['result']['processed'], 2)
         item = self.client.get('/api/similar').json['groups'][0]['items'][0]
         for query, mime in [('?thumb=1', 'image/jpeg'), ('', 'image/png')]:
             with self.client.get('/api/similar/' + item['id'] + '/file' + query) as result:

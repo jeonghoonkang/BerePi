@@ -28,6 +28,7 @@
     el('sources').disabled = !!id;
     el('start').disabled = !!id || !selected().length;
     el('limit').disabled = !!id;
+    el('auto').disabled = !!id;
     el('stop').hidden = !id;
     el('results').querySelectorAll('button').forEach(button => { button.disabled = !!id; });
   }
@@ -36,7 +37,8 @@
     el('victim').textContent = item.path;
     const keep = el('keep');
     keep.replaceChildren();
-    for (const other of items.filter(o => !o.deleted && o.id !== item.id)) {
+    for (const other of items.filter(o => !o.deleted && o.id !== item.id &&
+      (page.selection.length === 1 || o.source !== item.source))) {
       const option = make('option', other.path);
       option.value = other.id;
       keep.append(option);
@@ -59,10 +61,10 @@
     const details = make('details');
     if (item.copy) details.append(make('summary', '보관용 복사본 경로'), make('small', item.copy));
     else details.hidden = true;
-    box.append(link, make('strong', item.managed ? '관리 파일 · 보존' : item.source), make('p', item.path), details);
+    box.append(link, make('strong', item.source), make('p', item.path), details);
     if (item.deleted) {
       box.append(make('small', '원본 삭제 · ' + new Date(item.deleted).toLocaleString('ko-KR')));
-    } else if (!item.managed && !el('history').checked) {
+    } else if (!el('history').checked) {
       const remove = make('button', '이 원본 삭제…');
       remove.disabled = !!jobId;
       remove.onclick = () => confirmRemoval(item, items);
@@ -113,6 +115,11 @@
     const result = await api('similar?' + query);
     if (token !== generation) return;
     page = result;
+    if (!jobId) showRemaining(page.remaining);
+    el('baseline').textContent = page.managed_root;
+    el('root').textContent = page.root;
+    el('copies').textContent = page.copies;
+    el('database').textContent = page.database;
     if (initial) {
       const choices = el('sources').querySelector('div');
       choices.replaceChildren();
@@ -126,12 +133,50 @@
         label.append(input, make('strong', input.value), make('span', source.root));
         choices.append(label);
       }
-      el('baseline').textContent = '비교 기준 · ' + page.managed_root;
-      el('paths').textContent = '복사본  ' + page.root + '/photos\nDB  ' + page.database;
       busy(jobId);
     }
     if (!page.groups.length && offset) return load(Math.max(0, Math.floor((page.total - 1) / page.limit) * page.limit));
     render();
+  }
+  function showRemaining(remaining) {
+    const more = remaining > 0;
+    el('remaining').hidden = !more;
+    el('remaining').textContent = more
+      ? '아직 검사할 사진이 ' + number(remaining) + '장 남았습니다. 마지막 저장 기준이며 다시 시작할 때 파일 목록을 확인합니다.'
+      : '';
+    el('start').textContent = more ? '이어서 검사 · ' + number(remaining) + '장 남음' : '검색 시작 · 이어서 검사';
+  }
+  function progressText(title, done, total) {
+    const percent = done === total ? 100 : Math.floor(done * 1000 / total) / 10;
+    return title + ' ' + number(done) + ' / ' + number(total) + '장 (' + percent + '%)';
+  }
+  function showProgress(p, active) {
+    const comparing = p.phase === 'compare';
+    const overall = comparing && p.found > 0;
+    el('overall').hidden = !overall;
+    if (overall) {
+      const done = p.unchanged + p.processed;
+      el('overall-label').textContent = progressText('전체 소스 처리 완료', done, p.found);
+      el('overall-bar').max = p.found;
+      el('overall-bar').value = done;
+    }
+    const batch = comparing && p.total > 0;
+    el('batch-label').hidden = !batch;
+    el('progress').hidden = !batch && !(active && !comparing);
+    if (batch) {
+      const limit = p.batch_limit || p.total;
+      const index = Math.floor(Math.min(p.processed, p.total - 1) / limit);
+      const done = p.processed - index * limit;
+      const total = Math.min(limit, p.total - index * limit);
+      const title = p.auto_continue ? '자동 검사 ' + (index + 1) + '/' + Math.ceil(p.total / limit) + '회차' : '이번 검사';
+      el('batch-label').textContent = progressText(title, done, total);
+      el('progress').max = total;
+      el('progress').value = done;
+    } else {
+      el('progress').removeAttribute('value');
+    }
+    const prefix = comparing ? '비교 중 · 이번 검사 ' + number(p.processed + 1) + '번째 파일 · ' : '';
+    el('current').textContent = active && p.current ? prefix + p.current : '';
   }
   function display(job) {
     const p = job.result || job.progress || {};
@@ -139,22 +184,21 @@
     busy(active ? job.job_id : null);
     const labels = {queued: '대기 중', running: '검사 중', stopping: '중지 요청 중', stopped: '중지됨',
       completed: '완료', failed: '실패', interrupted: '서버 재시작으로 중단됨'};
+    if (job.status === 'completed' && p.phase === 'compare') {
+      labels.completed = p.remaining > 0 ? '이번 회차 완료' : '전체 검사 완료';
+    }
+    showRemaining(active ? null : (job.result?.remaining ?? page?.remaining ?? p.remaining));
     const summary = [labels[job.status] || job.status];
-    if (p.managed != null) summary.push('관리 사진 ' + number(p.managed) + '장');
     if (p.source_ids) summary.push(p.source_ids.join(', '));
     if (p.phase === 'inventory') summary.push('파일 목록 확인 중 ' + number(p.found) + '장');
     if (p.phase === 'compare') {
       summary.push('전체 ' + number(p.found) + '장', '기존 ' + number(p.unchanged) + '장',
-        '이번 검사 ' + number(p.processed) + '/' + number(p.total) + '장',
+        ...(p.total ? [] : ['이번 검사 대상 없음']),
         '일치 추가 ' + number(p.matched) + '장', '남은 사진 ' + number(p.remaining) + '장');
     }
     if (p.invalid) summary.push('이미지 읽기 실패 ' + number(p.invalid) + '장');
     el('state').textContent = summary.join(' · ');
-    el('progress').hidden = !active;
-    el('progress').max = p.total || 1;
-    if (p.total) el('progress').value = p.processed;
-    else el('progress').removeAttribute('value');
-    el('current').textContent = active ? p.current || '' : '';
+    showProgress(p, active);
     if (job.error) el('error').textContent = job.error;
     clearTimeout(timer);
     if (active && !el('panel').hidden) timer = setTimeout(poll, 1500);
@@ -168,9 +212,15 @@
   const open = safe(async () => {
     clearTimeout(timer);
     await load(0, true);
-    const job = (await api('jobs?limit=100')).items.find(item => item.kind === 'similar_scan');
+    const job = (await api('jobs?limit=100')).items.find(item => item.kind === 'similar_scan' &&
+      (['queued', 'running', 'stopping'].includes(item.status) ||
+        (page.scope && (item.result || item.progress)?.scope === page.scope)));
     if (job) display(job);
-    else busy(null);
+    else {
+      busy(null);
+      el('state').textContent = '';
+      showProgress({}, false);
+    }
   });
   new MutationObserver(() => {
     if (el('panel').hidden) clearTimeout(timer);
@@ -179,6 +229,8 @@
   el('sources').onchange = safe(async () => {
     busy(jobId);
     el('state').textContent = '';
+    showRemaining(null);
+    showProgress({}, false);
     el('results').replaceChildren();
     await load();
   });
@@ -187,7 +239,10 @@
     el('start').disabled = true;
     try {
       const source_ids = selected();
-      const job = await api('similar/scan', {source_ids, limit: Number(el('limit').value)});
+      const job = await api('similar/scan', {
+        source_ids, limit: Number(el('limit').value), auto_continue: el('auto').checked
+      });
+      page.remaining = null;
       el('history').checked = false;
       display({...job, status: 'queued', progress: {source_ids}});
     } finally { busy(jobId); }
