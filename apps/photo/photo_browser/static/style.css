@@ -71,3 +71,6 @@ body{overflow-wrap:anywhere}.tools>*{min-width:0}.source-row{min-width:0}input,s
 #retention-fields button { align-self: end; }
 #retention-status[data-warning=true] { color: #ffd08a; }
 @media (max-width: 650px) { #retention-fields { grid-template-columns: 1fr; } }
+
+#managed-duplicates-panel,[data-tab="managed-duplicates-panel"]{--panel-bg:#372635;--panel-accent:#f2b1db}
+#managed-duplicates-results label{display:block;overflow-wrap:anywhere;margin:.5rem 0}

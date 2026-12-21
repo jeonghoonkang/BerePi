@@ -1580,10 +1580,12 @@ class Library:
                 remember(self.db, 'merge_preview', source_id, report, plan_id=report['plan_id'])
         return report
 
-    def trash(self, ids, *, duplicates_only=False, progress=None):
+    def trash(self, ids, *, duplicates_only=False, progress=None, validated_selection=None):
         ids = set(ids)
         with self.writing():
             items = self.items()
+            if validated_selection is not None:
+                ids = validated_selection(items)
             selected = [i for i in items if i['media_id'] in ids and i['lifecycle']['status'] == 'active']
             if not selected:
                 raise ValueError('삭제할 파일을 선택하세요.')

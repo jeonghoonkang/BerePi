@@ -27,6 +27,8 @@ JOBS = {
 # Record user operations, never recurring status/thumbnail requests.
 REQUESTS = {
     'GET /api/library': ('library', '검색'), 'PATCH /api/library': ('library', '분류 편집'),
+    'GET /api/managed-duplicates': ('managed-duplicates', '관리 사본 검색'),
+    'POST /api/managed-duplicates/trash': ('managed-duplicates', '관리 사본 선택 삭제'),
     'GET /api/duplicates': ('duplicates', '중복 파일 조회'),
     'GET /api/duplicate-sources': ('duplicate-sources', '중복 소스 검색'),
     'POST /api/similar/remove': ('similar', '원본 삭제'),
