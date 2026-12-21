@@ -59,9 +59,16 @@
 {% include 'similar_photos.html' %}
 <section id="managed-duplicates-panel" class="panel" hidden>
 <h2>managed 내부중복 삭제</h2>
-<p>‘유사 사진 찾기’에서 두 소스 이상에 걸쳐 발견된 동일 사진을 관리 라이브러리에서 찾습니다. 각 그룹에서 휴지통으로 보낼 사본을 선택하세요. 한 장 이상은 남겨야 합니다.</p>
+<p>‘유사 사진 찾기’에서 두 소스 이상에 걸쳐 발견된 동일 사진을 관리 라이브러리에서 찾습니다. 경로별로 일괄 정리하거나 각 그룹에서 휴지통으로 보낼 사본을 선택하세요.</p>
 <button id="managed-duplicates-search">중복 사본 검색</button>
 <p id="managed-duplicates-status" role="status"></p>
+<fieldset id="managed-duplicates-folders" hidden>
+<legend>경로별 일괄 정리</legend>
+<label for="managed-duplicates-folder-choice">휴지통으로 보낼 경로와 보관 경로</label>
+<select id="managed-duplicates-folder-choice"></select>
+<button id="managed-duplicates-folder-preview" type="button" disabled>일괄 이동 미리보기</button>
+<div id="managed-duplicates-folder-plan"></div>
+</fieldset>
 <div id="managed-duplicates-results"></div>
 </section>
 <section id="source-health-panel" class="panel" hidden>

@@ -1595,7 +1595,7 @@ class Library:
             shared = {l['path'] for i in items if i['media_id'] not in selected_ids and i['lifecycle']['status'] == 'active' for l in i['locations'] if l['role'] == 'managed'}
             entry = {'trash_id': uid(), 'created_at': now(), 'status': 'moving', 'media_ids': sorted(selected_ids), 'moves': []}
             if duplicates_only:
-                if selected_ids != ids or len(ids) > 3000:
+                if selected_ids != ids or (validated_selection is None and len(ids) > 3000):
                     raise ValueError('중복 목록이 변경되었습니다. 다시 조회하세요.')
                 remaining = {i.get('sha256') for i in items if i['media_id'] not in ids
                              and i['lifecycle']['status'] == 'active'}

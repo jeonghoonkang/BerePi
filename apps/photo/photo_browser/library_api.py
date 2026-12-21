@@ -202,7 +202,7 @@ def register_library(app, boundary, db):
         return jsonify(job_id=job_id), 202
 
     from managed_duplicates import register_managed_duplicates
-    register_managed_duplicates(app, library, body)
+    register_managed_duplicates(app, library, body, launch)
     from similar_photos import register_similar
     recover_similar = register_similar(app, library, launch, body)
 

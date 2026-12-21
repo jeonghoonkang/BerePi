@@ -1,6 +1,9 @@
 """Find distinct catalogued managed copies of exact cross-source search results."""
 from collections import defaultdict
 from contextlib import closing
+import hashlib
+from itertools import combinations
+import json
 from pathlib import Path
 import sqlite3
 
@@ -37,6 +40,7 @@ def groups(library, items, only_sha=None):
     root = library.local(library.config()['managed_root'])
     copies = defaultdict(lambda: defaultdict(list))
     blocked = set()
+    path_keys = {}
     for item in items:
         key = item.get('sha256'), item.get('size_bytes')
         locations = item['locations']
@@ -56,6 +60,8 @@ def groups(library, items, only_sha=None):
         if loc is None:
             blocked.update(paths)
             continue
+        if path_keys.setdefault(loc['path'], key) != key:
+            blocked.add(loc['path'])
         copies[key][loc['path']].append(item['media_id'])
     result = []
     for (sha, size), paths in sorted(copies.items()):
@@ -77,10 +83,87 @@ def groups(library, items, only_sha=None):
     return result
 
 
-def register_managed_duplicates(app, library, body):
+def folder_matches(root, duplicate_groups):
+    """Group identical copies by the different prefixes of otherwise similar paths."""
+    matches = defaultdict(dict)
+    for group in duplicate_groups:
+        for left, right in combinations(group['copies'], 2):
+            a, b = (Path(copy['path']).relative_to(root) for copy in (left, right))
+            if a.parent == b.parent:
+                continue
+            a_parts, b_parts = a.parts[:-1], b.parts[:-1]
+            while a_parts and b_parts and a_parts[-1] == b_parts[-1]:
+                a_parts, b_parts = a_parts[:-1], b_parts[:-1]
+            if not a_parts or not b_parts:
+                continue
+            if a_parts == a.parts[:-1] and a.name != b.name:
+                continue  # Neither the directory suffix nor the filename matches.
+            left_root, right_root = root.joinpath(*a_parts), root.joinpath(*b_parts)
+            if left_root.is_relative_to(right_root) or right_root.is_relative_to(left_root):
+                continue
+            for remove_root, keep_root, remove, keep in ((left_root, right_root, left, right),
+                                                         (right_root, left_root, right, left)):
+                matches[str(remove_root), str(keep_root)].setdefault(
+                    remove['path'], dict(remove=remove, keep=keep, sha=group['sha'], size=group['size']))
+    return matches
+
+
+def folder_summary(pair, matches):
+    return dict(remove_folder=pair[0], keep_folder=pair[1], files=len(matches),
+                groups=len({row['sha'] for row in matches.values()}),
+                bytes=sum(row['size'] for row in matches.values()),
+                db_items=sum(len(row['remove']['ids']) for row in matches.values()))
+
+
+def folder_plan(library, items, pair):
+    root = library.local(library.config()['managed_root'])
+    matches = folder_matches(root, groups(library, items)).get(pair)
+    if not matches:
+        raise ValueError('이 경로 조합에서 확인된 중복 사본이 없습니다. 다시 검색하세요.')
+    rows = [matches[path] for path in sorted(matches)]
+    data = dict(folder_summary(pair, matches), matches=rows)
+    token = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return dict(data, plan_id=token)
+
+
+def register_managed_duplicates(app, library, body, launch):
     @app.get('/api/managed-duplicates')
     def managed_duplicate_list():
-        return jsonify(groups=groups(library, library.items()))
+        root = library.local(library.config()['managed_root'])
+        duplicate_groups = groups(library, library.items())
+        pairs = folder_matches(root, duplicate_groups)
+        folders = sorted((folder_summary(pair, matches) for pair, matches in pairs.items()),
+                         key=lambda item: (-item['files'], item['remove_folder'], item['keep_folder']))
+        return jsonify(groups=duplicate_groups, folders=folders, managed_root=str(root))
+
+    def requested_pair(data):
+        pair = data.get('remove_folder'), data.get('keep_folder')
+        if any(not isinstance(value, str) or not value for value in pair):
+            raise ValueError('휴지통으로 보낼 경로와 보관할 경로를 선택하세요.')
+        return pair
+
+    @app.post('/api/managed-duplicates/folder-preview')
+    def managed_folder_preview():
+        return jsonify(folder_plan(library, library.items(), requested_pair(body())))
+
+    @app.post('/api/managed-duplicates/folder-trash')
+    def managed_folder_trash():
+        data = body()
+        pair, token = requested_pair(data), data.get('plan_id')
+        if not isinstance(token, str) or len(token) != 64:
+            raise ValueError('경로별 중복 삭제 미리보기를 먼저 확인하세요.')
+
+        def checked_ids(items):
+            plan = folder_plan(library, items, pair)
+            if plan['plan_id'] != token:
+                raise ValueError('미리보기 이후 파일 또는 DB 항목이 변경되었습니다. 다시 확인하세요.')
+            return {mid for row in plan['matches'] for mid in row['remove']['ids']}
+
+        def move(progress, stopped):
+            entry = library.trash([], duplicates_only=True, progress=progress, validated_selection=checked_ids)
+            return dict(trash_id=entry['trash_id'], moved=len(entry['moves']))
+
+        return launch(move, 'duplicate_trash')
 
     @app.post('/api/managed-duplicates/trash')
     def managed_duplicate_trash():
