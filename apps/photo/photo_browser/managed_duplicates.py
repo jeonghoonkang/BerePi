@@ -6,6 +6,7 @@ from itertools import combinations
 import json
 from pathlib import Path
 import sqlite3
+import stat
 import time
 import zlib
 
@@ -18,27 +19,36 @@ from similar_photos import SimilarPhotos, SOURCE_SCOPE, Stopped, signature
 FILES_PER_PAGE = 100
 
 
-def exact_keys(library):
+def exact_rows(library, *, include_sources=False):
     db = SimilarPhotos(library).db
     if db.resolve() != db:
         raise ValueError('유사 사진 DB 경로에 링크가 있습니다.')
     if not db.is_file():
-        return set()
+        return []
     try:
         with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as connection:
-            return set(connection.execute("""
-                SELECT p.sha, p.size FROM members m JOIN photos p USING(id)
+            eligible = """WITH candidates AS (
+                SELECT m.scope, m.group_id, p.sha, p.size, m.source, p.path, p.id
+                FROM members m JOIN photos p USING(id)
                 WHERE m.scope GLOB ? AND p.deleted IS NULL AND p.error IS NULL
                   AND p.sha IS NOT NULL AND m.source <> '@managed'
-                GROUP BY m.scope, m.group_id, p.sha, p.size
-                HAVING count(DISTINCT m.source) > 1
-            """, (SOURCE_SCOPE + '*',)))
+            ), exact AS (
+                SELECT scope, group_id, sha, size FROM candidates
+                GROUP BY scope, group_id, sha, size HAVING count(DISTINCT source) > 1
+            ) """
+            if include_sources:
+                query = """SELECT DISTINCT sha, size, source, path, id FROM exact
+                           JOIN candidates USING(scope, group_id, sha, size)
+                           ORDER BY sha, size, source, path"""
+            else:
+                query = 'SELECT DISTINCT sha, size FROM exact'
+            return connection.execute(eligible + query, (SOURCE_SCOPE + '*',)).fetchall()
     except sqlite3.Error as exc:
         raise ValueError('유사 사진 검색 DB를 읽을 수 없습니다.') from exc
 
 
 def candidates(library, items, root, only_sha=None):
-    keys = exact_keys(library)
+    keys = set(exact_rows(library))
     if only_sha is not None:
         keys = {key for key in keys if key[0] == only_sha}
     if not keys:
@@ -343,6 +353,48 @@ def folder_plan(library, items, pair):
     return dict(data, plan_id=token)
 
 
+def missing_groups(library):
+    sources = defaultdict(list)
+    for sha, size, source, path, photo_id in exact_rows(library, include_sources=True):
+        sources[sha, size].append(dict(source=source, path=path, id=photo_id))
+    paths = defaultdict(set)
+    if sources:
+        root = library.local(library.config()['managed_root'])
+        for item in library.items():
+            key = item.get('sha256'), item.get('size_bytes')
+            if key not in sources or item['lifecycle']['status'] != 'active' or item['media_type'] != 'image':
+                continue
+            for loc in item['locations']:
+                if (loc['role'] == 'managed' and loc.get('protocol') == 'file'
+                        and loc.get('status') == 'available' and loc.get('path')):
+                    path = Path(loc['path'])
+                    if path.is_relative_to(root) and not path.is_relative_to(root / '.trash'):
+                        paths[key].add(path)
+    missing = []
+    for (sha, size), originals in sources.items():
+        candidates = paths[sha, size]
+        reason = '사본 파일 없음' if candidates else '활성 관리 경로 미등록'
+        errors = []
+        for path in sorted(candidates):
+            try:
+                if path.resolve() != path:
+                    errors.append(str(path))
+                    continue
+                info = path.stat()
+                if stat.S_ISREG(info.st_mode) and info.st_size == size and digest(path) == sha:
+                    break
+                reason = '등록된 사본의 내용이 다름'
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, RuntimeError):
+                errors.append(str(path))
+        else:
+            missing.append(dict(sha=sha, size=size, sources=originals,
+                                reason='관리 경로 확인 불가' if errors else reason,
+                                unchecked=errors))
+    return dict(compared=len(sources), groups=missing)
+
+
 def register_managed_duplicates(app, library, body, launch):
     @app.get('/api/managed-duplicates')
     def managed_duplicate_list():
@@ -397,6 +449,10 @@ def register_managed_duplicates(app, library, body, launch):
             return dict(trash_id=entry['trash_id'], moved=len(entry['moves']))
 
         return launch(move, 'duplicate_trash')
+
+    @app.get('/api/managed-duplicates/missing')
+    def missing_managed_list():
+        return jsonify(missing_groups(library))
 
     @app.post('/api/managed-duplicates/trash')
     def managed_duplicate_trash():

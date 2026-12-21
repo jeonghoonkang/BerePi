@@ -1,4 +1,5 @@
 (() => {
+  const missing = document.getElementById('managed-missing-search');
   const search = document.getElementById('managed-duplicates-search');
   const panel = document.getElementById('managed-duplicates-panel');
   const force = document.getElementById('managed-duplicates-force');
@@ -33,7 +34,7 @@
   }
 
   function busy(value) {
-    folders.inert = results.inert = search.disabled = force.disabled = value;
+    folders.inert = results.inert = missing.disabled = search.disabled = force.disabled = value;
   }
 
   function element(tag, text) {
@@ -323,6 +324,45 @@
       status.textContent = err.message;
     }
   }
+  missing.onclick = async () => {
+    busy(true);
+    renderFolders([]);
+    results.replaceChildren();
+    status.textContent = '소스 간 동일 사진과 등록된 관리 사본의 내용을 대조하고 있습니다…';
+    try {
+      const {compared, groups} = await api('/missing');
+      const unchecked = groups.filter(group => group.unchecked.length).length;
+      status.textContent = compared
+        ? `소스 간 동일 사진 ${compared}개 그룹 대조 · managed 누락 ${groups.length - unchecked}개 · 확인 불가 ${unchecked}개`
+        : '대조할 동일 사진이 없습니다. 먼저 유사 사진 찾기에서 두 개 이상의 소스를 선택해 검색하세요.';
+      for (const group of groups) {
+        const box = document.createElement('fieldset');
+        const legend = document.createElement('legend');
+        legend.textContent = group.reason + ' · ' + group.size.toLocaleString() + ' 바이트';
+        box.append(legend);
+        for (const source of group.sources) {
+          const row = document.createElement('p');
+          const link = document.createElement('a');
+          link.href = 'api/similar/' + encodeURIComponent(source.id) + '/file';
+          link.textContent = source.path;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          row.append(source.source + ' · ', link);
+          box.append(row);
+        }
+        for (const path of group.unchecked) {
+          const row = document.createElement('p');
+          row.textContent = '확인 불가 · ' + path;
+          box.append(row);
+        }
+        results.append(box);
+      }
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      busy(false);
+    }
+  };
   search.onclick = () => load('', force.checked);
   new MutationObserver(restoreHistory).observe(panel, {attributes: true, attributeFilter: ['hidden']});
   restoreHistory();

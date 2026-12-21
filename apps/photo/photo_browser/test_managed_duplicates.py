@@ -293,3 +293,27 @@ class ManagedDuplicatesTests(unittest.TestCase):
             self.assertTrue(path.is_file())
         self.library.restore(result['trash_id'])
         self.assertTrue(all(keep.read_bytes() == remove.read_bytes() for keep, remove in managed_pairs))
+
+    def test_missing_before_merge_and_after_file_change(self):
+        original = self.scan_both()
+        client = self.app.test_client()
+        def report():
+            response = client.get(self.url + '/missing')
+            self.assertEqual(response.status_code, 200)
+            return response.get_json()
+
+        self.assertEqual(report(), dict(compared=0, groups=[]))
+        SimilarPhotos(self.library).scan(['A', 'B'], 100, lambda _: None, lambda: False)
+        group, = report()['groups']
+        self.assertEqual(group['reason'], '활성 관리 경로 미등록')
+        self.assertEqual({(row['source'], row['path']) for row in group['sources']},
+                         {('A', str(self.image)), ('B', str(original))})
+        result = self.library.merge()
+        self.assertEqual(report(), dict(compared=1, groups=[]))
+        path = Path(result['operations'][0]['destination'])
+        path.write_bytes(b'x' * path.stat().st_size)
+        self.assertEqual(report()['groups'][0]['reason'], '등록된 사본의 내용이 다름')
+        path.unlink()
+        self.assertEqual(report()['groups'][0]['reason'], '사본 파일 없음')
+        path.symlink_to(original)
+        self.assertEqual(report()['groups'][0]['unchecked'], [str(path)])
