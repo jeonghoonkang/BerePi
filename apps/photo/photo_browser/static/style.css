@@ -76,5 +76,7 @@ body{overflow-wrap:anywhere}.tools>*{min-width:0}.source-row{min-width:0}input,s
 #managed-duplicates-results label{display:block;overflow-wrap:anywhere;margin:.5rem 0}
 #managed-duplicates-folder-choice{max-width:100%}
 #managed-duplicates-folder-plan{overflow-wrap:anywhere}
-#managed-duplicates-folder-plan ol{max-height:24rem;overflow:auto}
-#managed-duplicates-folder-plan li{margin:.5rem 0}
+#managed-duplicates-folder-plan ol,#managed-files-list{max-height:24rem;overflow:auto}
+#managed-duplicates-folder-plan li,#managed-files-list li{margin:.5rem 0}
+#managed-duplicates-files .tools{margin-top:12px}
+#managed-files-list summary{color:inherit}

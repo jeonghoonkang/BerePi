@@ -1,5 +1,18 @@
 (() => {
   const search = document.getElementById('managed-duplicates-search');
+  const panel = document.getElementById('managed-duplicates-panel');
+  const force = document.getElementById('managed-duplicates-force');
+  const history = document.getElementById('managed-duplicates-history');
+  const files = document.getElementById('managed-duplicates-files');
+  const runChoice = document.getElementById('managed-files-run');
+  const fileList = document.getElementById('managed-files-list');
+  const fileStatus = document.getElementById('managed-files-status');
+  const prev = document.getElementById('managed-files-prev');
+  const next = document.getElementById('managed-files-next');
+  const scanStates = {completed: '완료 100%', failed: '실패', stopped: '중지됨', interrupted: '중단됨', running: '검사 중'};
+  let currentPage = 1;
+  let fileRequest = 0;
+  const progressBar = document.getElementById('managed-duplicates-progress');
   const status = document.getElementById('managed-duplicates-status');
   const results = document.getElementById('managed-duplicates-results');
   const folders = document.getElementById('managed-duplicates-folders');
@@ -20,7 +33,7 @@
   }
 
   function busy(value) {
-    folders.inert = results.inert = search.disabled = value;
+    folders.inert = results.inert = search.disabled = force.disabled = value;
   }
 
   function element(tag, text) {
@@ -46,19 +59,126 @@
     folderPlan.replaceChildren();
   }
 
-  async function waitForMove(jobId) {
+  async function waitForJob(jobId, update) {
     for (;;) {
       const response = await fetch('api/jobs/' + encodeURIComponent(jobId), {cache: 'no-store'});
       const job = await response.json();
       if (!response.ok) throw Error(job.error || '작업 상태를 읽을 수 없습니다.');
       if (job.status === 'completed') return job.result;
       if (!['queued', 'running', 'stopping'].includes(job.status)) {
-        throw Error(job.error || '일괄 이동이 중단되었습니다.');
+        throw Error(job.error || job.result?.error || '작업이 중단되었습니다.');
       }
-      const progress = job.progress;
-      status.textContent = progress?.total ? `휴지통으로 이동 중 ${progress.processed}/${progress.total}` :
-        '일괄 이동을 위해 파일과 보관 사본을 다시 확인하고 있습니다…';
+      update(job.progress);
       await new Promise(resolve => setTimeout(resolve, 800));
+    }
+  }
+
+  function inspectLine(scan) {
+    const total = scan.total;
+    const percent = total ? Math.min(99, Math.floor(scan.processed * 100 / total)) : 0;
+    const change = {first: '첫 검사', unchanged: '이전 완료 검사 대비 대상 변화 없음', changed: '이전 완료 검사 대비 대상 변경'};
+    const count = total == null ? '검사 대상 집계 중' :
+      `확인 ${scan.processed.toLocaleString()}/${total.toLocaleString()}개` +
+      (scan.status === 'completed' ? '' : ` (${percent}%)`);
+    return [scanStates[scan.status], count, `해시 계산 ${scan.hashed.toLocaleString()}개`,
+      `재사용 ${scan.reused.toLocaleString()}개`, scan.excluded ? `제외 ${scan.excluded.toLocaleString()}개` : '',
+      scan.failed ? `오류 ${scan.failed.toLocaleString()}개` : '',
+      change[scan.change], `${(scan.elapsed_ms / 1000).toLocaleString(undefined, {maximumFractionDigits: 2})}초`]
+      .filter(Boolean).join(' · ');
+  }
+
+  function fileRow(file) {
+    const outcome = {matched: 'DB 일치', hash_mismatch: '제외 · 해시 불일치', size_mismatch: '제외 · 크기 불일치',
+      unavailable: '제외 · 파일 없음 또는 부적합한 경로', failed: '검사 오류'};
+    const method = {hashed: '해시 계산', reused: '해시 재사용'};
+    const row = document.createElement('li');
+    const detail = document.createElement('details');
+    detail.append(element('summary', [outcome[file.outcome], method[file.method], file.path].filter(Boolean).join(' · ')),
+      element('div', '검사 시각 ' + new Date(file.checked_at).toLocaleString() +
+        ' · DB 크기 ' + file.expected_size.toLocaleString() + '바이트'),
+      element('div', 'DB 항목 ID ' + file.ids.join(', ')),
+      element('div', 'DB SHA-256 ' + file.expected_sha),
+      element('div', '확인 SHA-256 ' + (file.sha || '확인 불가')));
+    if (file.error) detail.append(element('div', file.error));
+    row.append(detail);
+    return row;
+  }
+
+  async function loadFiles(page = 1, refresh = false) {
+    const token = ++fileRequest;
+    prev.disabled = next.disabled = true;
+    fileList.replaceChildren();
+    fileStatus.textContent = '처리 파일 목록을 불러오고 있습니다…';
+    try {
+      if (refresh) {
+        const {runs} = await api('/scan-files');
+        if (token !== fileRequest) return;
+        runChoice.replaceChildren();
+        for (const run of runs) {
+          const option = element('option', new Date(run.started_at).toLocaleString() + ' · ' +
+            scanStates[run.status] + ' · ' + run.count.toLocaleString() + '개');
+          option.value = run.job_id;
+          runChoice.append(option);
+        }
+      }
+      if (!runChoice.value) {
+        fileStatus.textContent = '저장된 파일 목록이 없습니다. 중복 사본 검색을 실행하면 기록됩니다.';
+        return;
+      }
+      const query = new URLSearchParams({job_id: runChoice.value, page});
+      const data = await api('/scan-files?' + query);
+      if (token !== fileRequest) return;
+      currentPage = data.page;
+      const start = (currentPage - 1) * data.page_size;
+      const end = start + data.files.length;
+      fileList.start = start + 1;
+      fileList.replaceChildren(...data.files.map(fileRow));
+      fileList.scrollTop = 0;
+      fileStatus.textContent = data.count ?
+        `전체 ${data.count.toLocaleString()}개 중 ${(start + 1).toLocaleString()}–${end.toLocaleString()}개 · 경로를 눌러 상세 확인` :
+        '이 검사에 저장된 처리 파일이 없습니다.';
+      prev.disabled = currentPage === 1;
+      next.disabled = end >= data.count;
+    } catch (err) {
+      if (token === fileRequest) fileStatus.textContent = err.message;
+    }
+  }
+
+  files.ontoggle = () => { if (files.open) loadFiles(1, true); };
+  document.getElementById('managed-files-refresh').onclick = () => loadFiles(1, true);
+  runChoice.onchange = () => loadFiles();
+  prev.onclick = () => loadFiles(currentPage - 1);
+  next.onclick = () => loadFiles(currentPage + 1);
+
+  function showHistory({latest, last_complete}) {
+    if (files.open) loadFiles(1, true);
+    const record = latest || last_complete;
+    history.textContent = record ? '지난 검사 ' + new Date(record.started_at).toLocaleString() + ' · ' + inspectLine(record) :
+      '저장된 검사 기록이 없습니다.';
+    if (last_complete && last_complete.job_id !== record?.job_id) {
+      history.append(document.createElement('br'), '마지막 완료 ' +
+        new Date(last_complete.started_at).toLocaleString() + ' · ' + inspectLine(last_complete));
+    }
+  }
+
+  async function showScan(jobId, prefix = '') {
+    progressBar.hidden = false;
+    progressBar.removeAttribute('value');
+    try {
+      await waitForJob(jobId, scan => {
+        status.textContent = prefix + (scan ? inspectLine(scan) : '검사 준비 중…');
+        if (scan?.total) progressBar.value = Math.min(99, scan.processed * 100 / scan.total);
+      });
+      const record = await api('/scan-status?result=' + encodeURIComponent(jobId));
+      const {groups, folders, managed_root} = record.result;
+      showHistory(record);
+      renderFolders(folders, managed_root);
+      results.replaceChildren();
+      for (const group of groups) results.append(render(group));
+      status.textContent = prefix + (groups.length ? '동일 사진 ' + groups.length.toLocaleString() + '개 그룹' :
+        '현재 검사 대상에서 관리 사본이 여러 경로에 있는 동일 사진을 찾지 못했습니다.');
+    } finally {
+      progressBar.hidden = true;
     }
   }
 
@@ -87,7 +207,10 @@
         const job = await api('/folder-trash', {
           remove_folder: plan.remove_folder, keep_folder: plan.keep_folder, plan_id: plan.plan_id
         });
-        const entry = await waitForMove(job.job_id);
+        const entry = await waitForJob(job.job_id, progress => {
+          status.textContent = progress?.total ? `휴지통으로 이동 중 ${progress.processed}/${progress.total}` :
+            '일괄 이동을 위해 파일과 보관 사본을 다시 확인하고 있습니다…';
+        });
         await load(entry.moved.toLocaleString() + '개 사본을 휴지통으로 이동했습니다. ');
       } catch (err) {
         folderPlan.replaceChildren();
@@ -164,22 +287,43 @@
     return box;
   }
 
-  async function load(prefix = '') {
+  async function load(prefix = '', full = false) {
     busy(true);
     renderFolders([]);
     results.replaceChildren();
     status.textContent = prefix + '관리 사본의 내용을 확인하고 있습니다…';
     try {
-      const {groups, folders, managed_root} = await api();
-      renderFolders(folders, managed_root);
-      status.textContent = prefix + (groups.length ? '동일 사진 ' + groups.length + '개 그룹' :
-        '관리 사본이 여러 경로에 있는 동일 사진이 없습니다. 소스 간 유사 사진 검색 결과가 있어야 합니다.');
-      for (const group of groups) results.append(render(group));
+      const job = await api('/scan', {force: full});
+      await showScan(job.job_id, prefix);
     } catch (err) {
       status.textContent = prefix + err.message;
+      try { showHistory(await api('/scan-status')); } catch (_) { /* Keep the scan error visible. */ }
     } finally {
       busy(false);
     }
   }
-  search.onclick = () => load();
+
+  async function restoreHistory() {
+    if (panel.hidden || search.disabled) return;
+    try {
+      const record = await api('/scan-status');
+      if (search.disabled) return;
+      showHistory(record);
+      if (record.latest?.status !== 'running') return;
+      busy(true);
+      try {
+        await showScan(record.latest.job_id);
+      } catch (err) {
+        status.textContent = err.message;
+        showHistory(await api('/scan-status'));
+      } finally {
+        busy(false);
+      }
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  }
+  search.onclick = () => load('', force.checked);
+  new MutationObserver(restoreHistory).observe(panel, {attributes: true, attributeFilter: ['hidden']});
+  restoreHistory();
 })();

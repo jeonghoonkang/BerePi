@@ -6,10 +6,16 @@ from itertools import combinations
 import json
 from pathlib import Path
 import sqlite3
+import time
+import zlib
 
-from flask import jsonify
-from library import digest
-from similar_photos import SimilarPhotos, SOURCE_SCOPE
+from flask import jsonify, request
+from db_locks import LockBusyError, exclusive_file_lock
+from library import digest, now, uid
+from similar_photos import SimilarPhotos, SOURCE_SCOPE, Stopped, signature
+
+
+FILES_PER_PAGE = 100
 
 
 def exact_keys(library):
@@ -31,13 +37,12 @@ def exact_keys(library):
         raise ValueError('유사 사진 검색 DB를 읽을 수 없습니다.') from exc
 
 
-def groups(library, items, only_sha=None):
+def candidates(library, items, root, only_sha=None):
     keys = exact_keys(library)
     if only_sha is not None:
         keys = {key for key in keys if key[0] == only_sha}
     if not keys:
         return []
-    root = library.local(library.config()['managed_root'])
     copies = defaultdict(lambda: defaultdict(list))
     blocked = set()
     path_keys = {}
@@ -66,21 +71,45 @@ def groups(library, items, only_sha=None):
     result = []
     for (sha, size), paths in sorted(copies.items()):
         available = sorted(paths.keys() - blocked)
-        if len(available) < 2:
-            continue
-        matches = []
-        for value in available:
-            path = Path(value)
-            try:
-                if (path.resolve() != path or not path.is_file() or path.stat().st_size != size
-                        or digest(path) != sha):
-                    continue
-            except FileNotFoundError:
-                continue
-            matches.append(dict(path=value, ids=sorted(paths[value])))
-        if len(matches) > 1:
-            result.append(dict(sha=sha, size=size, copies=matches))
+        if len(available) > 1:
+            result.append(dict(sha=sha, size=size, copies=[dict(path=value, ids=sorted(paths[value]))
+                                                          for value in available]))
     return result
+
+
+def checked_copy(value, size, cached=None, control=None):
+    path = Path(value)
+    try:
+        if path.resolve() != path:
+            return None, None, False
+        try:
+            stamp, actual_size = signature(path)
+        except ValueError:  # A directory or link is not an eligible copy.
+            return None, None, False
+        if actual_size != size:
+            return stamp, None, False
+        reused = cached is not None and cached[0] == stamp and stamp.split(':', 2)[1] != '0'
+        checksum = cached[1] if reused else digest(path, control=control)
+        if signature(path)[0] != stamp or path.resolve() != path:
+            raise OSError(f'검사 중 관리 사본이 변경되었습니다: {path}')
+        return stamp, checksum, reused
+    except FileNotFoundError:
+        return None, None, False
+
+
+def confirmed_groups(groups, verify):
+    result = []
+    for group in groups:
+        matches = [copy for copy in group['copies'] if verify(copy, group['sha'], group['size'])]
+        if len(matches) > 1:
+            result.append(dict(group, copies=matches))
+    return result
+
+
+def groups(library, items, only_sha=None):
+    root = library.local(library.config()['managed_root'])
+    return confirmed_groups(candidates(library, items, root, only_sha),
+                            lambda copy, sha, size: checked_copy(copy['path'], size)[1] == sha)
 
 
 def folder_matches(root, duplicate_groups):
@@ -115,6 +144,194 @@ def folder_summary(pair, matches):
                 db_items=sum(len(row['remove']['ids']) for row in matches.values()))
 
 
+def search_result(root, duplicate_groups):
+    pairs = folder_matches(root, duplicate_groups)
+    folders = sorted((folder_summary(pair, matches) for pair, matches in pairs.items()),
+                     key=lambda item: (-item['files'], item['remove_folder'], item['keep_folder']))
+    return dict(groups=duplicate_groups, folders=folders, managed_root=str(root))
+
+
+def scan_path(library):
+    path = library.db / 'managed-duplicate-scan.sqlite'
+    if path.resolve() != path:
+        raise ValueError('관리 사본 검사 기록 경로에 링크가 있습니다.')
+    return path
+
+
+def load_state(db, key):
+    row = db.execute('SELECT value FROM scan_state WHERE key=?', (key,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def save_state(db, key, value):
+    db.execute('INSERT OR REPLACE INTO scan_state VALUES (?,?)', (key, json.dumps(value, ensure_ascii=False)))
+
+
+def scan_status(library, result_id=None, *, include_runs=False):
+    path = scan_path(library)
+    empty = dict(latest=None, last_complete=None)
+    if include_runs:
+        empty['runs'] = []
+    if not path.is_file():
+        return empty
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        def snapshot(active):
+            db.execute('BEGIN')
+            try:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'scan_state' not in tables:
+                    return empty
+                complete = load_state(db, 'complete')
+                latest = load_state(db, 'latest')
+                if latest and latest['status'] == 'running' and not active:
+                    latest['status'] = 'interrupted'
+                response = dict(latest=latest, last_complete=complete)
+                if include_runs:
+                    runs = response['runs'] = []
+                    if 'scan_runs' in tables:
+                        for job_id, started_at, status, count in db.execute(
+                                'SELECT job_id,started_at,status,count FROM scan_runs ORDER BY rowid DESC'):
+                            if status == 'running':
+                                status = latest['status'] if latest and latest['job_id'] == job_id else 'interrupted'
+                            runs.append(dict(job_id=job_id, started_at=started_at, status=status, count=count))
+                if result_id is not None:
+                    if not complete or complete['job_id'] != result_id:
+                        raise ValueError('완료된 검사 결과가 바뀌었습니다. 최신 상태를 확인하세요.')
+                    response['result'] = load_state(db, 'result')
+                return response
+            finally:
+                db.rollback()
+
+        try:
+            with exclusive_file_lock(path.with_suffix('.lock')):
+                return snapshot(False)
+        except LockBusyError:
+            return snapshot(True)
+
+
+def scan_files(library, job_id, page):
+    path = scan_path(library)
+    if page is None or not 1 <= page <= 2**31:
+        raise ValueError('파일 목록 페이지를 확인하세요.')
+    if path.is_file():
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_files'").fetchone():
+                row = db.execute('''SELECT r.count, f.data FROM scan_runs r LEFT JOIN scan_files f
+                                    ON f.job_id=r.job_id AND f.page=? WHERE r.job_id=?''', (page, job_id)).fetchone()
+                if row and (row[1] is not None or (page == 1 and row[0] == 0)):
+                    files = json.loads(zlib.decompress(row[1])) if row[1] is not None else []
+                    return dict(job_id=job_id, count=row[0], page=page, page_size=FILES_PER_PAGE, files=files)
+    raise ValueError('해당 검사의 처리 파일 목록을 찾을 수 없습니다.')
+
+
+def scan_managed(library, job_id, force, progress, stopped):
+    path = scan_path(library)
+    with exclusive_file_lock(path.with_suffix('.lock')), closing(sqlite3.connect(path)) as db:
+        db.executescript('CREATE TABLE IF NOT EXISTS scan_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);'
+                         'CREATE TABLE IF NOT EXISTS checks(path TEXT PRIMARY KEY, signature TEXT NOT NULL,'
+                         ' sha TEXT NOT NULL, job_id TEXT NOT NULL);'
+                         'CREATE TABLE IF NOT EXISTS scan_runs(job_id TEXT PRIMARY KEY, started_at TEXT NOT NULL,'
+                         ' status TEXT NOT NULL, count INTEGER NOT NULL);'
+                         'CREATE TABLE IF NOT EXISTS scan_files(job_id TEXT NOT NULL, page INTEGER NOT NULL,'
+                         ' data BLOB NOT NULL, PRIMARY KEY(job_id,page)) WITHOUT ROWID;')
+        start = time.monotonic()
+        last_save = start
+        inspected = 0
+        file_page = []
+        state = dict(job_id=job_id, status='running', started_at=now(), total=None,
+                     processed=0, hashed=0, reused=0, excluded=0, failed=0, change=None)
+
+        db.execute('INSERT INTO scan_runs VALUES (?,?,?,0)', (job_id, state['started_at'], state['status']))
+
+        def check_stop():
+            if stopped():
+                raise Stopped
+
+        def checkpoint():
+            nonlocal last_save
+            last_save = time.monotonic()
+            state['elapsed_ms'] = round((last_save - start) * 1000)
+            state['updated_at'] = now()
+            # Commit the list and its counters together. Only the last page can change.
+            if file_page:
+                page = (inspected - 1) // FILES_PER_PAGE + 1
+                data = zlib.compress(json.dumps(file_page, ensure_ascii=False).encode(), level=1)
+                db.execute('INSERT OR REPLACE INTO scan_files VALUES (?,?,?)', (job_id, page, data))
+            db.execute('UPDATE scan_runs SET status=?,count=? WHERE job_id=?', (state['status'], inspected, job_id))
+            save_state(db, 'latest', state)
+            if state['status'] == 'completed':
+                save_state(db, 'complete', state)
+            db.commit()
+            if len(file_page) == FILES_PER_PAGE:
+                file_page.clear()
+            progress(dict(state))
+
+        checkpoint()
+        try:
+            previous = load_state(db, 'complete')
+            with library.writing():
+                check_stop()
+                root = library.local(library.config()['managed_root'])
+                pending = candidates(library, library.items(), root)
+                state['total'] = sum(len(group['copies']) for group in pending)
+                checkpoint()
+                fingerprint = hashlib.sha256(json.dumps(str(root)).encode())
+
+                def verify(copy, sha, size):
+                    nonlocal inspected
+                    check_stop()
+                    value = copy['path']
+                    cached = None if force else db.execute('SELECT signature,sha FROM checks WHERE path=?', (value,)).fetchone()
+                    record = dict(path=value, ids=copy['ids'], expected_size=size, expected_sha=sha,
+                                  sha=None, method=None)
+                    try:
+                        stamp, checksum, reused = checked_copy(value, size, cached, check_stop)
+                    except (OSError, ValueError) as exc:
+                        record.update(outcome='failed', error=str(exc))
+                        state['failed'] += 1
+                        state.setdefault('error', str(exc))
+                        matched = False
+                    else:
+                        state['processed'] += 1
+                        matched = checksum == sha
+                        if not matched:
+                            state['excluded'] += 1
+                        if checksum is not None:
+                            method = 'reused' if reused else 'hashed'
+                            record.update(outcome='matched' if matched else 'hash_mismatch', sha=checksum, method=method)
+                            state[method] += 1
+                            db.execute('INSERT OR REPLACE INTO checks VALUES (?,?,?,?)', (value, stamp, checksum, job_id))
+                        else:
+                            record['outcome'] = 'size_mismatch' if stamp else 'unavailable'
+                        fingerprint.update(json.dumps([value, copy['ids'], sha, size, stamp, checksum]).encode())
+                    file_page.append(dict(record, checked_at=now()))
+                    inspected += 1
+                    if len(file_page) == FILES_PER_PAGE or time.monotonic() - last_save >= 1:
+                        checkpoint()
+                    return matched
+
+                verified = confirmed_groups(pending, verify)
+                check_stop()
+                if state['failed']:
+                    state['status'] = 'failed'
+                else:
+                    state['status'] = 'completed'
+                    state['fingerprint'] = fingerprint.hexdigest()
+                    state['change'] = ('first' if previous is None else
+                                       'unchanged' if previous['fingerprint'] == state['fingerprint'] else 'changed')
+                    state['groups'] = len(verified)
+                    save_state(db, 'result', search_result(root, verified))
+                    db.execute('DELETE FROM checks WHERE job_id<>?', (job_id,))
+        except Stopped:
+            state['status'] = 'stopped'
+        except Exception as exc:
+            db.rollback()
+            state.update(status='failed', error=str(exc))
+        state['finished_at'] = now()
+        checkpoint()
+        return state
+
+
 def folder_plan(library, items, pair):
     root = library.local(library.config()['managed_root'])
     matches = folder_matches(root, groups(library, items)).get(pair)
@@ -130,11 +347,27 @@ def register_managed_duplicates(app, library, body, launch):
     @app.get('/api/managed-duplicates')
     def managed_duplicate_list():
         root = library.local(library.config()['managed_root'])
-        duplicate_groups = groups(library, library.items())
-        pairs = folder_matches(root, duplicate_groups)
-        folders = sorted((folder_summary(pair, matches) for pair, matches in pairs.items()),
-                         key=lambda item: (-item['files'], item['remove_folder'], item['keep_folder']))
-        return jsonify(groups=duplicate_groups, folders=folders, managed_root=str(root))
+        return jsonify(search_result(root, groups(library, library.items())))
+
+    @app.get('/api/managed-duplicates/scan-status')
+    def managed_scan_status():
+        return jsonify(scan_status(library, request.args.get('result')))
+
+    @app.get('/api/managed-duplicates/scan-files')
+    def managed_scan_files():
+        if 'job_id' not in request.args:
+            return jsonify(runs=scan_status(library, include_runs=True)['runs'])
+        page = request.args.get('page', type=int) if 'page' in request.args else 1
+        return jsonify(scan_files(library, request.args['job_id'], page))
+
+    @app.post('/api/managed-duplicates/scan')
+    def managed_scan_start():
+        job_id = uid()
+        force = body().get('force', False)
+        if type(force) is not bool:
+            raise ValueError('전체 재검사 설정을 확인하세요.')
+        return launch(lambda progress, stopped: scan_managed(library, job_id, force, progress, stopped),
+                      'managed_duplicate_scan', job_id=job_id)
 
     def requested_pair(data):
         pair = data.get('remove_folder'), data.get('keep_folder')

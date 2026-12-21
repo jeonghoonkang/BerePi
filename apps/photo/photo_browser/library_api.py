@@ -129,7 +129,7 @@ def register_library(app, boundary, db):
 
     tracked_jobs = {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'category_merge',
                     'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare',
-                    'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup'}
+                    'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup', 'managed_duplicate_scan'}
     progress_jobs = tracked_jobs | {'download', 'duplicate_trash', 'duplicate_restore'}
 
     def launch(function, kind='verify', source_id=None, job_id=None, *, similar_resume=None):
@@ -140,7 +140,8 @@ def register_library(app, boundary, db):
                 raise ValueError('서버 재시작 또는 종료 중입니다. 새 작업을 시작할 수 없습니다.')
             active = [j for j in jobs.values() if j['status'] in {'queued', 'running', 'stopping'}]
             exclusive = {'source_path_repair', 'source_folder_sync', 'source_rename', 'source_update', 'source_cleanup', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'duplicate_db_preview', 'duplicate_db_cleanup', 'duplicate_db_undo', 'similar_scan'}
-            exclusive.update({'duplicate_trash', 'duplicate_restore', 'similar_remove', 'similar_restore', 'similar_cleanup'})
+            exclusive.update({'duplicate_trash', 'duplicate_restore', 'similar_remove', 'similar_restore',
+                              'similar_cleanup', 'managed_duplicate_scan'})
             if (kind in exclusive and active) or any(j.get('kind') in exclusive for j in active):
                 raise ValueError('실행 중인 작업이 있습니다. 작업이 완료되거나 중지된 뒤 다시 시도하세요.')
             if kind == 'merge' and any(j.get('kind') == 'merge' and j['status'] in {'queued', 'running', 'stopping'} for j in jobs.values()):

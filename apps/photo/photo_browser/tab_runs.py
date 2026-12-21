@@ -20,6 +20,7 @@ JOBS = {
     'category_merge_undo': ('category-merge', '통합 취소'), 'location_scan': ('nominatim', '위치 태그 검사'),
     'similar_scan': ('similar', '유사 사진 검사'), 'similar_remove': ('similar', '원본 선택 삭제'),
     'similar_cleanup': ('similar', '기존 복사본 정리'),
+    'managed_duplicate_scan': ('managed-duplicates', '관리 사본 중복 검사'),
     'similar_restore': ('similar', '원본 복원'), 'duplicate_trash': ('duplicates', '중복 항목 삭제'),
     'duplicate_restore': ('duplicates', '중복 항목 복원'),
     'download': ('library', '다운로드 준비'), 'verify': ('library', '파일 검증'),

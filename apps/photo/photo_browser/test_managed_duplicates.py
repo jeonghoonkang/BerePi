@@ -2,10 +2,13 @@ import shutil
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
-from similar_photos import SimilarPhotos
+from managed_duplicates import checked_copy, digest, scan_managed
+from similar_photos import SimilarPhotos, Stopped
+from test_support import create_app
 import test_photo_capacity
 
 
@@ -13,6 +16,168 @@ class ManagedDuplicatesTests(unittest.TestCase):
     setUp = test_photo_capacity.CapacityTests.setUp
     scan_both = test_photo_capacity.CapacityTests.scan_both
     url = '/api/managed-duplicates'
+
+    def managed_pair(self):
+        self.scan_both()
+        self.library.merge()
+        SimilarPhotos(self.library).scan(['A', 'B'], 100, lambda _: None, lambda: False)
+        items = self.library.items()
+        keep = Path(self.library.managed_location(items[0])['path'])
+        other = keep.with_name('legacy.png')
+        shutil.copy2(keep, other)
+        self.library.managed_location(items[1])['path'] = str(other)
+        self.library.commit(items)
+        return keep, other
+
+    def run_managed_scan(self, client, force=False):
+        response = client.post(self.url + '/scan', json={'force': force}, headers={'X-Photo-Browser': '1'})
+        self.assertEqual(response.status_code, 202, response.json)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            job = client.get('/api/jobs/' + response.json['job_id']).json
+            if job['status'] not in ('queued', 'running', 'stopping'):
+                return job['result']
+            time.sleep(.01)
+        self.fail('관리 사본 검사가 끝나지 않았습니다.')
+
+    def files(self, client, job_id, page=1):
+        response = client.get(self.url + '/scan-files', query_string=dict(job_id=job_id, page=page))
+        self.assertEqual(response.status_code, 200, response.json)
+        return response.json
+
+    def test_file_history_survives_new_scans_and_restart(self):
+        keep, other = self.managed_pair()
+        client = self.app.test_client()
+        self.assertEqual(client.get(self.url + '/scan-files').json['runs'], [])
+        first = self.run_managed_scan(client)
+        other.write_bytes(b'x' * other.stat().st_size)
+        second = self.run_managed_scan(client)
+        client = create_app(self.root, self.root, self.db).test_client()
+        runs = client.get(self.url + '/scan-files').json['runs']
+        self.assertEqual([run['job_id'] for run in runs], [second['job_id'], first['job_id']])
+        self.assertEqual([run['count'] for run in runs], [2, 2])
+        old = self.files(client, first['job_id'])['files']
+        self.assertEqual({row['path'] for row in old}, {str(keep), str(other)})
+        for row in old:
+            self.assertEqual((row['method'], row['outcome']), ('hashed', 'matched'))
+            self.assertEqual(row['sha'], row['expected_sha'])
+            self.assertTrue(row['ids'] and row['checked_at'])
+        current = {row['path']: row for row in self.files(client, second['job_id'])['files']}
+        self.assertEqual(current[str(keep)]['method'], 'reused')
+        changed = current[str(other)]
+        self.assertEqual((changed['outcome'], changed['method']), ('hash_mismatch', 'hashed'))
+        self.assertNotEqual(changed['sha'], changed['expected_sha'])
+        other.write_bytes(b'')
+        third = self.run_managed_scan(client)
+        self.assertIn('size_mismatch', [row['outcome'] for row in self.files(client, third['job_id'])['files']])
+
+    def test_file_pages_and_interrupted_checkpoint(self):
+        client = self.app.test_client()
+        copies = [dict(path=str(self.managed / f'사진 {i}.jpg'), ids=[str(i)]) for i in range(102)]
+        pending = [dict(copies=copies, sha='a' * 64, size=10)]
+        with patch('managed_duplicates.candidates', return_value=pending):
+            complete = self.run_managed_scan(client)
+            def interrupt(state):
+                if state['processed'] == 100:
+                    raise KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                scan_managed(self.library, 'partial', False, interrupt, lambda: False)
+            self.run_managed_scan(client)
+        runs = client.get(self.url + '/scan-files').json['runs']
+        self.assertEqual((runs[1]['status'], runs[1]['count']), ('interrupted', 100))
+        first = self.files(client, complete['job_id'])
+        second = self.files(client, complete['job_id'], 2)
+        self.assertEqual((first['count'], len(first['files']), len(second['files'])), (102, 100, 2))
+        self.assertEqual([row['path'] for row in first['files'] + second['files']], [c['path'] for c in copies])
+        partial = self.files(client, 'partial')
+        self.assertEqual(len(partial['files']), 100)
+        self.assertTrue(all(row['outcome'] == 'unavailable' for row in partial['files']))
+        for job_id, page in [('partial', 2), ('missing', 1), ('partial', 0), ('partial', 'x')]:
+            response = client.get(self.url + '/scan-files', query_string=dict(job_id=job_id, page=page))
+            self.assertEqual(response.status_code, 400)
+
+    def test_stopped_scan_saves_partial_page_before_next_scan(self):
+        self.managed_pair()
+        client = self.app.test_client()
+        calls = []
+
+        def stop_second(value, *args):
+            if calls:
+                raise Stopped
+            calls.append(value)
+            return checked_copy(value, *args)
+
+        with patch('managed_duplicates.checked_copy', side_effect=stop_second):
+            partial = self.run_managed_scan(client)
+        self.assertEqual((partial['status'], partial['processed']), ('stopped', 1))
+        self.assertEqual(self.run_managed_scan(client)['reused'], 1)
+        self.assertEqual([row['path'] for row in self.files(client, partial['job_id'])['files']], calls)
+
+    def test_managed_scan_persists_counts_and_only_hashes_changed_copies(self):
+        keep, other = self.managed_pair()
+        client = self.app.test_client()
+        first = self.run_managed_scan(client)
+        self.assertEqual((first['status'], first['change']), ('completed', 'first'))
+        self.assertEqual((first['total'], first['processed'], first['hashed'], first['reused']), (2, 2, 2, 0))
+        self.assertIn('elapsed_ms', first)
+
+        client = create_app(self.root, self.root, self.db).test_client()
+        history = client.get(self.url + '/scan-status').json
+        self.assertEqual(history['last_complete'], first)
+        with patch('managed_duplicates.digest', wraps=digest) as hasher:
+            unchanged = self.run_managed_scan(client)
+            hasher.assert_not_called()
+        self.assertEqual((unchanged['change'], unchanged['processed'], unchanged['reused']), ('unchanged', 2, 2))
+        result = client.get(self.url + '/scan-status', query_string={'result': unchanged['job_id']}).json
+        self.assertEqual(len(result['result']['groups']), 1)
+
+        other.write_bytes(b'x' * other.stat().st_size)
+        with patch('managed_duplicates.digest', wraps=digest) as hasher:
+            changed = self.run_managed_scan(client)
+            self.assertEqual([call.args[0] for call in hasher.call_args_list], [other])
+        self.assertEqual((changed['change'], changed['hashed'], changed['reused'], changed['excluded']),
+                         ('changed', 1, 1, 1))
+        result = client.get(self.url + '/scan-status', query_string={'result': changed['job_id']}).json
+        self.assertEqual(result['result']['groups'], [])
+        refreshed = self.run_managed_scan(client, force=True)
+        self.assertEqual((refreshed['change'], refreshed['hashed'], refreshed['reused']), ('unchanged', 2, 0))
+        self.assertTrue(keep.is_file())
+
+    def test_unreadable_copy_keeps_last_complete_scan(self):
+        _, other = self.managed_pair()
+        client = self.app.test_client()
+        complete = self.run_managed_scan(client)
+
+        def inaccessible(value, *args):
+            if value == str(other):
+                raise PermissionError('관리 사본을 읽을 수 없습니다.')
+            return checked_copy(value, *args)
+
+        with patch('managed_duplicates.checked_copy', side_effect=inaccessible):
+            partial = self.run_managed_scan(client)
+        self.assertEqual((partial['status'], partial['processed'], partial['total'], partial['failed']),
+                         ('failed', 1, 2, 1))
+        self.assertIsNone(partial['change'])
+        history = client.get(self.url + '/scan-status').json
+        self.assertEqual(history['latest'], partial)
+        self.assertEqual(history['last_complete'], complete)
+        rows = self.files(client, partial['job_id'])['files']
+        self.assertEqual(len(rows), partial['processed'] + partial['failed'])
+        failure, = [row for row in rows if row['outcome'] == 'failed']
+        self.assertEqual(failure['path'], str(other))
+        self.assertIn('읽을 수 없습니다', failure['error'])
+
+    def test_interrupted_scan_is_never_reported_as_completed(self):
+        self.managed_pair()
+        client = self.app.test_client()
+        complete = self.run_managed_scan(client)
+        with patch('managed_duplicates.checked_copy', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            scan_managed(self.library, 'interrupted', False, lambda _: None, lambda: False)
+        history = client.get(self.url + '/scan-status').json
+        self.assertEqual(history['latest']['status'], 'interrupted')
+        self.assertEqual(history['latest']['processed'], 0)
+        self.assertEqual(history['last_complete'], complete)
+        self.assertEqual(self.files(client, 'interrupted')['files'], [])
 
     def test_search_select_and_restore(self):
         original = self.scan_both()
