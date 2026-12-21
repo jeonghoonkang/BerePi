@@ -2,13 +2,14 @@
 import json
 import os
 import shutil
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from flask import abort, jsonify, request, send_file
+from flask import abort, has_request_context, jsonify, request, send_file
 
 from library import Library, atomic_json, component, item_location_tags, now, read_json, uid
 
@@ -71,6 +72,7 @@ def register_library(app, boundary, db):
     source_comparisons = SourceComparison(library)
     from duplicate_cleanup import DuplicateCleanup
     duplicate_cleanups = DuplicateCleanup(library)
+    legacy_similar_jobs = set()
     for path in (library.db / 'jobs').glob('*.json'):
         try:
             previous = read_json(path)
@@ -91,9 +93,13 @@ def register_library(app, boundary, db):
             atomic_json(path, previous)
             app.logger.warning(previous['error'])
         if previous['status'] in {'queued', 'running', 'stopping'}:
+            if previous.get('kind') == 'similar_scan' and previous['status'] in {'queued', 'running'}:
+                legacy_similar_jobs.add(previous['job_id'])
             previous['status'] = 'interrupted'
             previous['warning'] = '서버가 재시작되었습니다. 이어하기 버튼으로 재개하세요.'
-            atomic_json(path, previous)
+            # The owned server claims resumable jobs after acquiring its lock.
+            if not previous.get('similar_resume'):
+                atomic_json(path, previous)
         jobs[previous['job_id']] = previous
     from itertools import count
     from tab_runs import JOBS, panel_for, register_tab_runs, scan_timing
@@ -126,7 +132,7 @@ def register_library(app, boundary, db):
                     'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup'}
     progress_jobs = tracked_jobs | {'download', 'duplicate_trash', 'duplicate_restore'}
 
-    def launch(function, kind='verify', source_id=None, job_id=None):
+    def launch(function, kind='verify', source_id=None, job_id=None, *, similar_resume=None):
         job_id = job_id or uid()
         stop = threading.Event()
         with guard:
@@ -142,7 +148,10 @@ def register_library(app, boundary, db):
             if kind == 'scan' and any(j.get('source_id') == source_id and j['status'] in {'queued', 'running', 'stopping'} for j in jobs.values()):
                 raise ValueError('이 소스는 이미 스캔 중입니다.')
             jobs[job_id] = {'job_id': job_id, 'sequence': next(sequence), 'status': 'queued', 'kind': kind, 'source_id': source_id, 'created_at': now()}
-            jobs[job_id]['tab'] = 'folder' if request.path == '/api/folder-downloads' else panel_for(JOBS[kind][0])
+            jobs[job_id]['tab'] = ('folder' if has_request_context() and request.path == '/api/folder-downloads'
+                                   else panel_for(JOBS[kind][0]))
+            if similar_resume is not None:
+                jobs[job_id]['similar_resume'] = similar_resume
             controls[job_id] = stop
             atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
         def run():
@@ -176,6 +185,8 @@ def register_library(app, boundary, db):
             activity.code = 0 if update['status'] == 'completed' else 1
             activity.finish(update['status'])
             with guard:
+                if update['status'] in {'completed', 'failed'}:
+                    jobs[job_id].pop('similar_resume', None)
                 jobs[job_id].update(update, finished_at=now())
                 if kind == 'similar_scan':
                     jobs[job_id].update(scan_timing(jobs[job_id], scan_starts))
@@ -193,7 +204,35 @@ def register_library(app, boundary, db):
     from managed_duplicates import register_managed_duplicates
     register_managed_duplicates(app, library, body)
     from similar_photos import register_similar
-    register_similar(app, library, launch, body)
+    recover_similar = register_similar(app, library, launch, body)
+
+    def resume_similar_after_restart():
+        job = max((job for job in jobs.values() if job.get('kind') == 'similar_scan'),
+                  key=lambda job: (job.get('sequence') if type(job.get('sequence')) is int else 0,
+                                   job['created_at']), default=None)
+        if not job or job['status'] not in {'interrupted', 'stopped'}:
+            return
+        legacy_running = job['job_id'] in legacy_similar_jobs
+        if not job.get('similar_resume') and not legacy_running:
+            return
+        try:
+            recover_similar(job, legacy_running)
+        except (ValueError, OSError, KeyError, TypeError, sqlite3.Error) as exc:
+            job['warning'] = f'유사 사진 자동 이어서 검사 보류 · {exc}'
+            atomic_json(library.db / 'jobs' / (job['job_id'] + '.json'), job)
+            app.logger.warning(job['warning'])
+
+    def finish_similar_for_restart():
+        with guard:
+            active = [controls[job['job_id']] for job in jobs.values()
+                      if job.get('similar_resume') and job['job_id'] in controls]
+            for stop in active:
+                stop.set()
+        if active:
+            executor.shutdown(wait=True)
+
+    app.extensions['resume_similar_after_restart'] = resume_similar_after_restart
+    app.extensions['finish_similar_for_restart'] = finish_similar_for_restart
 
     @app.post('/api/nominatim/scan-missing')
     def scan_missing_location_tags():
@@ -443,8 +482,11 @@ def register_library(app, boundary, db):
             if not job or job.get('kind') not in {'source_folder_sync', 'scan', 'merge', 'category_merge', 'location_scan', 'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup'}:
                 raise ValueError('중지할 스캔 또는 병합 작업이 없습니다.')
             if job['status'] in {'queued', 'running', 'stopping'}:
-                controls[job_id].set()
                 job['status'] = 'stopping'
+                if job['kind'] == 'similar_scan':
+                    job.pop('similar_resume', None)
+                    atomic_json(library.db / 'jobs' / (job_id + '.json'), job)
+                controls[job_id].set()
             return jsonify(job_with_clock(job))
 
     @app.get('/api/library-summary')
@@ -458,7 +500,9 @@ def register_library(app, boundary, db):
     @app.post('/api/server-restart')
     def restart_server():
         with guard:
-            if any(job['status'] in {'queued', 'running', 'stopping'} for job in jobs.values()):
+            if any(job['status'] in {'queued', 'running', 'stopping'}
+                   and not (job['kind'] == 'similar_scan' and job.get('similar_resume'))
+                   for job in jobs.values()):
                 abort(409, description='실행 중이거나 대기 중인 작업이 있습니다. 중지하고 저장한 뒤 중지 완료를 확인하거나, 작업 완료 후 재시작하세요.')
             try:
                 result = restart.request()

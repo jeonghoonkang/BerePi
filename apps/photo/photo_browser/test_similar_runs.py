@@ -1,9 +1,12 @@
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import similar_runs
 import test_similar_photos
+from similar_photos import SimilarPhotos
+from library import atomic_json, now
 from test_support import create_app
 
 
@@ -32,6 +35,119 @@ class SimilarRunTests(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(job['status'], 'completed', job)
         return job
+
+    def wait_for_job(self, job_id, status):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            job = self.client.get('/api/jobs/' + job_id).json
+            if job['status'] == status:
+                return job
+            time.sleep(.01)
+        self.fail(f'작업이 {status} 상태가 되지 않았습니다: {job}')
+
+    def test_web_restart_resumes_auto_scan_from_committed_photos(self):
+        for i in range(3):
+            self.image(f'a/{i}.png')
+        entered = threading.Event()
+        compare = SimilarPhotos.compare
+        compared = []
+
+        def pause_after_first(scanner, db, scope, entry, check, cross_source):
+            if compared:
+                entered.set()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    check()
+                    time.sleep(.01)
+                self.fail('자동 검사에 종료 신호가 전달되지 않았습니다.')
+            compared.append(entry['path'])
+            return compare(scanner, db, scope, entry, check, cross_source)
+
+        controller = self.app.extensions['server_restart']
+        controller.capture([])
+        controller.enabled = True
+        controller.shutdown = Mock()
+        with patch.object(SimilarPhotos, 'compare', pause_after_first), patch('server_restart.threading.Timer'):
+            response = self.post('scan', {'source_ids': ['a'], 'limit': 1, 'auto_continue': True})
+            self.assertEqual(response.status_code, 202, response.json)
+            job_id = response.json['job_id']
+            try:
+                self.assertTrue(entered.wait(5))
+                response = self.client.post('/api/server-restart', json={}, headers={'X-Photo-Browser': '1'})
+                self.assertEqual(response.status_code, 202, response.json)
+            finally:
+                self.app.extensions['finish_similar_for_restart']()
+        before = self.history(source='a')['items'][0]
+        self.assertEqual((before['status'], before['processed'], before['remaining']), ('stopped', 1, 2))
+
+        self.restart()
+        server = Mock(server_port=7081)
+        server.__enter__ = Mock(return_value=server)
+        server.__exit__ = Mock(return_value=False)
+        server.serve_forever.side_effect = lambda: self.wait_for_job(job_id, 'completed')
+        with patch('werkzeug.serving.make_server', return_value=server):
+            self.app.extensions['server_restart'].serve(self.app, '127.0.0.1', 0)
+        resumed = self.history(source='a')['items'][0]
+        self.assertEqual(resumed['previous_run_id'], before['run_id'])
+        self.assertEqual(resumed['scope'], before['scope'])
+        self.assertTrue(resumed['auto_continue'])
+        self.assertEqual((resumed['processed'], resumed['unchanged'], resumed['remaining']), (2, 1, 0))
+
+    def test_explicit_stop_does_not_requeue_auto_scan_on_startup(self):
+        self.image('a/1.png')
+        entered = threading.Event()
+
+        def wait_for_stop(scanner, db, scope, entry, check, cross_source):
+            entered.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                check()
+                time.sleep(.01)
+            self.fail('자동 검사에 사용자 중지 신호가 전달되지 않았습니다.')
+
+        with patch.object(SimilarPhotos, 'compare', wait_for_stop):
+            response = self.post('scan', {'source_ids': ['a'], 'auto_continue': True})
+            self.assertEqual(response.status_code, 202, response.json)
+            job_id = response.json['job_id']
+            self.assertTrue(entered.wait(5))
+            response = self.client.post('/api/jobs/' + job_id + '/stop', json={}, headers={'X-Photo-Browser': '1'})
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertNotIn('similar_resume', self.wait_for_job(job_id, 'stopped'))
+        self.restart()
+        with patch.object(SimilarPhotos, 'scan') as scan:
+            self.app.extensions['resume_similar_after_restart']()
+            scan.assert_not_called()
+        self.assertEqual(self.history(source='a')['total'], 1)
+
+    def test_interrupted_legacy_auto_scan_reuses_saved_run_settings(self):
+        for i in range(3):
+            self.image(f'a/{i}.png')
+        job_id = 'legacy-auto-scan'
+        scanner = SimilarPhotos(self.library, job_id=job_id)
+        compare = scanner.compare
+        checked = 0
+
+        def interrupt_second_photo(*args):
+            nonlocal checked
+            checked += 1
+            if checked == 2:
+                raise KeyboardInterrupt
+            return compare(*args)
+
+        # A prior server version recorded the auto setting in the SQLite run
+        # but did not capture it in the queued job JSON.
+        atomic_json(self.library.db / 'jobs' / (job_id + '.json'),
+                    dict(job_id=job_id, kind='similar_scan', status='running', created_at=now()))
+        with patch.object(scanner, 'compare', side_effect=interrupt_second_photo), self.assertRaises(KeyboardInterrupt):
+            scanner.scan(['a'], 1, lambda state: None, lambda: False, auto_continue=True)
+
+        self.restart()
+        self.app.extensions['resume_similar_after_restart']()
+        job = self.wait_for_job(job_id, 'completed')
+        self.assertEqual((job['result']['processed'], job['result']['unchanged']), (2, 1))
+        latest, interrupted = self.history(source='a')['items']
+        self.assertEqual(latest['scope'], interrupted['scope'])
+        self.assertEqual((interrupted['status'], interrupted['processed']), ('interrupted', 1))
 
     def test_wall_clock_order_restart_and_return_to_previous_result(self):
         self.image('a/1.png')

@@ -87,6 +87,9 @@ class ServerRestart:
             self.local_control.start()
             print(f'웹서버 시작: {"https" if ssl_context else "http"}://{host}:{server.server_port}', flush=True)
             try:
+                resume_scan = app.extensions.get('resume_similar_after_restart')
+                if resume_scan:
+                    resume_scan()
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass
@@ -94,6 +97,10 @@ class ServerRestart:
                 self.local_control.stop_watching()
                 with self.lock:
                     self.enabled = False
+                    self.stopping = True
+                finish_scan = app.extensions.get('finish_similar_for_restart')
+                if finish_scan:
+                    finish_scan()
 
     def replace_process(self):
         if not self.pending or not self.command:

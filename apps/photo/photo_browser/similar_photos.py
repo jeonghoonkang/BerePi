@@ -262,9 +262,11 @@ class SimilarPhotos:
              WHERE m.scope=? AND p.deleted IS NULL AND i.path IS NULL)""", (scope, scope))
 
     @contextmanager
-    def scan_session(self, state, limit, auto_continue):
+    def scan_session(self, state, limit, auto_continue, expected_scope):
         with self.library.writing(), self.connect() as db:
             selected, scope = self.selection(state['source_ids'])
+            if expected_scope is not None and scope != expected_scope:
+                raise ValueError('기존 유사 사진 검사와 소스 경로 또는 검사 범위가 달라졌습니다.')
             state['scope'] = scope
             run = similar_runs.ScanRun(db, state, selected, limit, auto_continue, self.version, self.job_id,
                                        self.library.config()['managed_root'])
@@ -276,13 +278,13 @@ class SimilarPhotos:
                 run.save(state, 'failed', str(exc)[:1000])
                 raise
 
-    def scan(self, ids, limit, progress, stopped, auto_continue=False):
+    def scan(self, ids, limit, progress, stopped, auto_continue=False, *, expected_scope=None):
         state = dict(phase='inventory', source_ids=ids, found=0, processed=0, matched=0)
         def check():
             if stopped():
                 raise Stopped
 
-        with self.scan_session(state, limit, auto_continue) as (db, selected, scope, run):
+        with self.scan_session(state, limit, auto_continue, expected_scope) as (db, selected, scope, run):
             db.execute("INSERT OR REPLACE INTO settings VALUES('selection',?)", (json.dumps(ids),))
             db.commit()
             db.execute('CREATE TEMP TABLE inventory(path TEXT PRIMARY KEY,source TEXT,signature TEXT,size INTEGER)')
@@ -683,6 +685,39 @@ def register_similar(app, library, launch, body):
         except (ValueError, OSError, sqlite3.Error) as exc:
             app.logger.warning('유사 사진 검색 기록 복구 보류 · %s', exc)
 
+    def start_scan(ids, limit, auto_continue, scope, job_id=None):
+        job_id = job_id or uuid.uuid4().hex
+        options = dict(source_ids=ids, limit=limit, scope=scope) if auto_continue else None
+        scan_options = {'expected_scope': scope} if auto_continue else {}
+        scanner = SimilarPhotos(library, app.config.get('PHOTO_BROWSER_VERSION'), job_id)
+        return launch(lambda progress, stopped: scanner.scan(ids, limit, progress, stopped, auto_continue,
+                                                              **scan_options),
+                      'similar_scan', job_id=job_id, similar_resume=options)
+
+    def recover_scan(job, legacy_running):
+        options = job.get('similar_resume')
+        prior = None
+        if store.db.is_file():
+            with store.connect() as db:
+                prior = db.execute('SELECT status,scope,settings FROM scan_runs WHERE job_id=? '
+                                   'ORDER BY run_id DESC LIMIT 1', (job['job_id'],)).fetchone()
+        # A crash can happen after SQLite commits the terminal result but before
+        # the worker saves its job JSON. Respect the committed result.
+        if prior and prior['status'] in {'completed', 'failed'}:
+            return
+        if options is None and legacy_running and prior and prior['status'] == 'interrupted':
+            settings = json.loads(prior['settings'])
+            if settings.get('auto_continue') is True:
+                options = dict(source_ids=[source['source_id'] for source in settings['sources']],
+                               limit=settings['limit'], scope=prior['scope'])
+        if options is None:
+            return
+        ids, limit, scope = options['source_ids'], options['limit'], options['scope']
+        if type(limit) is not int or not 1 <= limit <= 50000 or store.selection(ids)[1] != scope:
+            raise ValueError('기존 유사 사진 검사와 소스 경로 또는 검사 범위가 달라졌습니다.')
+        with app.app_context():
+            start_scan(ids, limit, True, scope, job_id=job['job_id'])
+
     @app.get('/api/similar/runs')
     def similar_history():
         ids = request.args.getlist('source')
@@ -702,16 +737,13 @@ def register_similar(app, library, launch, body):
     def similar_scan():
         data = body()
         ids, limit = data.get('source_ids'), data.get('limit', 50000)
-        store.selection(ids)
+        selected, scope = store.selection(ids)
         if type(limit) is not int or not 1 <= limit <= 50000:
             raise ValueError('한 번에 1~50,000장을 지정하세요.')
         auto_continue = data.get('auto_continue', False)
         if not isinstance(auto_continue, bool):
             raise ValueError('자동 이어서 검사 설정을 확인하세요.')
-        job_id = uuid.uuid4().hex
-        scanner = SimilarPhotos(library, app.config.get('PHOTO_BROWSER_VERSION'), job_id)
-        return launch(lambda progress, stopped: scanner.scan(ids, limit, progress, stopped, auto_continue),
-                      'similar_scan', job_id=job_id)
+        return start_scan([source['source_id'] for source in selected], limit, auto_continue, scope)
 
     @app.get('/api/similar/<photo_id>/file')
     def similar_file(photo_id):
@@ -738,3 +770,5 @@ def register_similar(app, library, launch, body):
     @app.post('/api/similar/batch')
     def similar_batch():
         return launch(*store.prepare_batch(body()))
+
+    return recover_scan

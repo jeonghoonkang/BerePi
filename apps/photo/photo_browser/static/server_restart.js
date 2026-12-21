@@ -32,7 +32,7 @@
     status.textContent = '재연결 대기 시간이 지났습니다. 서버 로그를 확인하고 페이지를 새로고침하세요.';
   }
   button.onclick = async () => {
-    if (!confirm('웹서버를 실행 당시 명령과 옵션으로 재시작하시겠습니까?\n모든 접속자의 연결이 잠시 끊깁니다. 진행 중인 작업이 있으면 먼저 중지하고 저장해야 합니다.')) return;
+    if (!confirm('웹서버를 실행 당시 명령과 옵션으로 재시작하시겠습니까?\n모든 접속자의 연결이 잠시 끊깁니다. 자동 이어서 검사가 켜진 유사 사진 검색은 재시작 후 이어집니다. 다른 작업은 완료하거나 중지하고 저장하세요.')) return;
     button.disabled = true; status.textContent = '서버 재시작 요청 중…';
     try {
       const response = await fetch('api/server-restart', {method: 'POST', headers: {'X-Photo-Browser': '1', 'Content-Type': 'application/json'}, body: '{}'});
