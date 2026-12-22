@@ -10,9 +10,10 @@ import stat
 import time
 import zlib
 
-from flask import jsonify, request
+from flask import abort, jsonify, request, send_file
 from db_locks import LockBusyError, exclusive_file_lock
 from library import digest, now, uid
+from managed_scan_archive import archive_path, archive_scan, list_archives
 from similar_photos import SimilarPhotos, SOURCE_SCOPE, Stopped, signature
 
 
@@ -234,6 +235,25 @@ def scan_files(library, job_id, page):
     raise ValueError('해당 검사의 처리 파일 목록을 찾을 수 없습니다.')
 
 
+def save_file_list(library, run):
+    def rows(db):
+        # Finished pages are immutable. Release each read before formatting it
+        # so exporting an older run never holds a lock for the whole report.
+        for offset in range(0, run['count'], FILES_PER_PAGE):
+            page = offset // FILES_PER_PAGE + 1
+            entry = db.execute('SELECT data FROM scan_files WHERE job_id=? AND page=?',
+                               (run['job_id'], page)).fetchone()
+            if not entry:
+                raise ValueError('검사 목록에 누락된 페이지가 있습니다.')
+            yield from json.loads(zlib.decompress(entry[0]))
+
+    try:
+        with closing(sqlite3.connect(scan_path(library).as_uri() + '?mode=ro', uri=True)) as db:
+            return archive_scan(library, run, rows(db))
+    except (sqlite3.Error, zlib.error) as exc:
+        raise ValueError('저장된 검사 목록을 읽을 수 없습니다.') from exc
+
+
 def scan_managed(library, job_id, force, progress, stopped):
     path = scan_path(library)
     with exclusive_file_lock(path.with_suffix('.lock')), closing(sqlite3.connect(path)) as db:
@@ -339,6 +359,16 @@ def scan_managed(library, job_id, force, progress, stopped):
             state.update(status='failed', error=str(exc))
         state['finished_at'] = now()
         checkpoint()
+        # Publish the TXT only after every page is committed. Export errors must
+        # leave the scan and its SQLite history available for a later retry.
+        try:
+            save_file_list(library, dict(state, count=inspected))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            state['archive_error'] = str(exc)
+            save_state(db, 'latest', state)
+            if state['status'] == 'completed':
+                save_state(db, 'complete', state)
+            db.commit()
         return state
 
 
@@ -411,6 +441,33 @@ def register_managed_duplicates(app, library, body, launch):
             return jsonify(runs=scan_status(library, include_runs=True)['runs'])
         page = request.args.get('page', type=int) if 'page' in request.args else 1
         return jsonify(scan_files(library, request.args['job_id'], page))
+
+    @app.get('/api/managed-duplicates/scan-archives')
+    def managed_archives():
+        return jsonify(list_archives(library))
+
+    @app.post('/api/managed-duplicates/scan-archives')
+    def managed_archive_save():
+        job_id = body().get('job_id')
+        history = scan_status(library, include_runs=True)
+        run = next((item for item in history['runs'] if item['job_id'] == job_id), None)
+        if not run:
+            raise ValueError('저장할 검사 기록을 찾을 수 없습니다.')
+        for state in (history['latest'], history['last_complete']):
+            if state and state['job_id'] == job_id:
+                run.update(state)
+                break
+        return jsonify(name=save_file_list(library, run))
+
+    @app.get('/api/managed-duplicates/scan-archives/<name>')
+    def managed_archive_read(name):
+        path = archive_path(library, name)
+        if not path.is_file():
+            abort(404, description='저장한 검사 기록을 찾을 수 없습니다.')
+        response = send_file(path, mimetype='text/plain', as_attachment=request.args.get('download') == '1')
+        response.cache_control.no_store = True
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        return response
 
     @app.post('/api/managed-duplicates/scan')
     def managed_scan_start():

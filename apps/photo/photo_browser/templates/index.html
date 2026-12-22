@@ -70,11 +70,24 @@
 <div class="tools">
 <label>검사 일시 <select id="managed-files-run"></select></label>
 <button type="button" id="managed-files-refresh">목록 새로고침</button>
+<button type="button" id="managed-files-save" disabled>선택 검사 TXT 저장</button>
 <button type="button" id="managed-files-prev" disabled>이전</button>
 <button type="button" id="managed-files-next" disabled>다음</button>
 </div>
 <p id="managed-files-status" role="status"></p>
+<p id="managed-files-save-status" role="status"></p>
 <ol id="managed-files-list"></ol>
+</details>
+<details id="managed-archives" class="path-settings">
+<summary>검사 목록 TXT 보관함</summary>
+<p class="tab-menu-help">검사가 끝날 때마다 전체 목록을 별도 파일로 저장합니다. 예전 기록은 위에서 검사 일시를 선택하고 ‘선택 검사 TXT 저장’을 누르세요.</p>
+<div class="tools">
+<label>보관 파일 <select id="managed-archive-choice"></select></label>
+<button type="button" id="managed-archive-refresh">보관함 새로고침</button>
+<a id="managed-archive-view" target="_blank" rel="noopener" hidden>TXT 보기</a>
+<a id="managed-archive-download" hidden>TXT 다운로드</a>
+</div>
+<p id="managed-archive-status" role="status"></p>
 </details>
 <p id="managed-duplicates-status" role="status"></p>
 <progress id="managed-duplicates-progress" max="100" hidden></progress>

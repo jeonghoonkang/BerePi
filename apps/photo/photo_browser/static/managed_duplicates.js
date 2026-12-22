@@ -8,6 +8,15 @@
   const runChoice = document.getElementById('managed-files-run');
   const fileList = document.getElementById('managed-files-list');
   const fileStatus = document.getElementById('managed-files-status');
+  const saveFiles = document.getElementById('managed-files-save');
+  const saveStatus = document.getElementById('managed-files-save-status');
+  const archives = document.getElementById('managed-archives');
+  const archiveChoice = document.getElementById('managed-archive-choice');
+  const archiveStatus = document.getElementById('managed-archive-status');
+  const viewArchive = document.getElementById('managed-archive-view');
+  const downloadArchive = document.getElementById('managed-archive-download');
+  let archiveRequest = 0;
+  let savedRuns = [];
   const prev = document.getElementById('managed-files-prev');
   const next = document.getElementById('managed-files-next');
   const scanStates = {completed: '완료 100%', failed: '실패', stopped: '중지됨', interrupted: '중단됨', running: '검사 중'};
@@ -84,7 +93,8 @@
     return [scanStates[scan.status], count, `해시 계산 ${scan.hashed.toLocaleString()}개`,
       `재사용 ${scan.reused.toLocaleString()}개`, scan.excluded ? `제외 ${scan.excluded.toLocaleString()}개` : '',
       scan.failed ? `오류 ${scan.failed.toLocaleString()}개` : '',
-      change[scan.change], `${(scan.elapsed_ms / 1000).toLocaleString(undefined, {maximumFractionDigits: 2})}초`]
+      change[scan.change], `${(scan.elapsed_ms / 1000).toLocaleString(undefined, {maximumFractionDigits: 2})}초`,
+      scan.archive_error && '자동 TXT 저장 실패 · ' + scan.archive_error + ' · 선택 검사 TXT 저장으로 다시 시도하세요.']
       .filter(Boolean).join(' · ');
   }
 
@@ -117,15 +127,67 @@
     return row;
   }
 
+  function updateArchiveLinks() {
+    viewArchive.hidden = downloadArchive.hidden = !archiveChoice.value;
+    if (!archiveChoice.value) return;
+    const url = 'api/managed-duplicates/scan-archives/' + encodeURIComponent(archiveChoice.value);
+    viewArchive.href = url;
+    downloadArchive.href = url + '?download=1';
+  }
+
+  async function loadArchives(selected = archiveChoice.value) {
+    const token = ++archiveRequest;
+    try {
+      const {directory, names} = await api('/scan-archives');
+      if (token !== archiveRequest) return;
+      archiveChoice.replaceChildren();
+      for (const name of names) {
+        const option = element('option', name);
+        option.value = name;
+        archiveChoice.append(option);
+      }
+      if (names.includes(selected)) archiveChoice.value = selected;
+      updateArchiveLinks();
+      archiveStatus.textContent = `보관 파일 ${names.length.toLocaleString()}개 · 서버 경로 ${directory}`;
+    } catch (err) {
+      if (token === archiveRequest) archiveStatus.textContent = err.message;
+    }
+  }
+
+  archives.ontoggle = () => { if (archives.open) loadArchives(); };
+  archiveChoice.onchange = updateArchiveLinks;
+  document.getElementById('managed-archive-refresh').onclick = () => loadArchives();
+  saveFiles.onclick = async () => {
+    const job_id = runChoice.value;
+    saveFiles.disabled = true;
+    saveStatus.textContent = '선택한 검사의 전체 파일 목록을 저장하고 있습니다…';
+    try {
+      const {name} = await api('/scan-archives', {job_id});
+      saveStatus.textContent = 'TXT 보관 완료 · ' + name;
+      await loadArchives(name);
+      archives.open = true;
+    } catch (err) {
+      saveStatus.textContent = err.message;
+    } finally {
+      if (runChoice.value === job_id) saveFiles.disabled = false;
+    }
+  };
+
   async function loadFiles(page = 1, refresh = false) {
     const token = ++fileRequest;
-    prev.disabled = next.disabled = true;
+    prev.disabled = next.disabled = saveFiles.disabled = true;
+    saveStatus.textContent = '';
     fileList.replaceChildren();
     fileStatus.textContent = '처리 파일 목록을 불러오고 있습니다…';
     try {
       if (refresh) {
         const {runs} = await api('/scan-files');
         if (token !== fileRequest) return;
+        savedRuns = runs;
+        const previous = runs.find(run => run.job_id === runChoice.value);
+        const selected = previous || runs.find(run => run.status === 'completed' && run.count) ||
+          runs.find(run => run.count) || runs[0];
+        if (previous) page = currentPage;
         runChoice.replaceChildren();
         for (const run of runs) {
           const option = element('option', new Date(run.started_at).toLocaleString() + ' · ' +
@@ -133,6 +195,7 @@
           option.value = run.job_id;
           runChoice.append(option);
         }
+        if (selected) runChoice.value = selected.job_id;
       }
       if (!runChoice.value) {
         fileStatus.textContent = '저장된 파일 목록이 없습니다. 중복 사본 검색을 실행하면 기록됩니다.';
@@ -142,6 +205,9 @@
       const data = await api('/scan-files?' + query);
       if (token !== fileRequest) return;
       currentPage = data.page;
+      const selected = savedRuns.find(run => run.job_id === data.job_id);
+      const running = selected?.status === 'running';
+      saveFiles.disabled = !selected || running;
       const start = (currentPage - 1) * data.page_size;
       const end = start + data.files.length;
       fileList.start = start + 1;
@@ -149,7 +215,10 @@
       fileList.scrollTop = 0;
       fileStatus.textContent = data.count ?
         `전체 ${data.count.toLocaleString()}개 중 ${(start + 1).toLocaleString()}–${end.toLocaleString()}개 · 경로를 눌러 상세 확인` :
-        '이 검사에 저장된 처리 파일이 없습니다.';
+        running ? '검사 중입니다. 첫 처리 목록이 저장되면 목록 새로고침을 누르세요.' : '이 검사에 저장된 처리 파일이 없습니다.';
+      if (savedRuns[0]?.job_id !== data.job_id) {
+        fileStatus.textContent += ' · 이전 검사 표시 중입니다. 최신 검사는 검사 일시에서 선택하세요.';
+      }
       prev.disabled = currentPage === 1;
       next.disabled = end >= data.count;
     } catch (err) {
@@ -165,6 +234,7 @@
 
   function showHistory({latest, last_complete}) {
     if (files.open) loadFiles(1, true);
+    if (archives.open) loadArchives();
     const record = latest || last_complete;
     history.textContent = record ? '지난 검사 ' + new Date(record.started_at).toLocaleString() + ' · ' + inspectLine(record) :
       '저장된 검사 기록이 없습니다.';

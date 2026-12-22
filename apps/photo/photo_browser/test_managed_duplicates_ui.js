@@ -18,14 +18,23 @@ function element(tag) {
 async function main() {
   const nodes = {};
   const document = {createElement: element, getElementById(id) {
-    return nodes[id] ||= element(id === 'managed-files-run' ? 'select' : 'div');
+    return nodes[id] ||= element(['managed-files-run', 'managed-archive-choice'].includes(id) ? 'select' : 'div');
   }};
   const runs = [
+    {job_id: 'active', started_at: '2026-12-22T10:00:00Z', status: 'running', count: 0},
     {job_id: 'new', started_at: '2026-12-22T09:00:00Z', status: 'completed', count: 2},
     {job_id: 'old', started_at: '2026-12-21T09:00:00Z', status: 'interrupted', count: 1}
   ];
-  async function fetch(url) {
+  const name = '20261221-180000-old.txt';
+  async function fetch(url, options) {
     const {pathname, searchParams} = new URL(url, 'http://localhost/');
+    if (pathname === '/api/managed-duplicates/scan-archives') {
+      if (options.method === 'POST') {
+        assert.equal(JSON.parse(options.body).job_id, 'old');
+        return {ok: true, json: () => ({name})};
+      }
+      return {ok: true, json: () => ({directory: '/db/managed-duplicate-history', names: ['new.txt', name]})};
+    }
     assert.equal(pathname, '/api/managed-duplicates/scan-files');
     if (!searchParams.has('job_id')) return {ok: true, json: () => ({runs})};
     const run = runs.find(item => item.job_id === searchParams.get('job_id'));
@@ -33,7 +42,7 @@ async function main() {
     const file = {path: page === 1 ? '/사진/family/tinyos/<test>.jpg' : 'D:\\photo_box\\tinyos\\사진 1.jpg',
       checked_at: run.started_at, expected_size: 8, ids: ['a'],
       outcome: run.job_id === 'old' ? 'failed' : 'matched', method: page === 1 ? 'hashed' : 'reused'};
-    return {ok: true, json: () => ({page, count: run.count, page_size: 1, files: [file]})};
+    return {ok: true, json: () => ({job_id: run.job_id, page, count: run.count, page_size: 1, files: run.count ? [file] : []})};
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'static/managed_duplicates.js'), 'utf8'),
     {document, fetch, URLSearchParams, MutationObserver: class { observe() {} }});
@@ -57,12 +66,27 @@ async function main() {
   assert.deepEqual(pathColumns(), ['D:\\photo_box\\tinyos\\', '사진 1.jpg']);
   assert.equal(next.disabled, true);
   assert.equal(prev.disabled, false);
+  await nodes['managed-files-refresh'].onclick();
+  assert.equal(choice.value, 'new');
+  assert.equal(list.start, 2);
+  choice.value = 'active';
+  await choice.onchange();
+  assert.equal(nodes['managed-files-save'].disabled, true);
+  assert.match(nodes['managed-files-status'].textContent, /검사 중/);
   choice.value = 'old';
   await choice.onchange();
   assert.equal(list.start, 1);
   assert.match(title().textContent, /검사 오류/);
   assert.equal(prev.disabled, true);
   assert.equal(next.disabled, true);
+  await nodes['managed-files-refresh'].onclick();
+  assert.equal(choice.value, 'old');
+  assert.equal(nodes['managed-files-save'].disabled, false);
+  await nodes['managed-files-save'].onclick();
+  assert.equal(nodes['managed-archives'].open, true);
+  assert.equal(nodes['managed-archive-choice'].value, name);
+  assert.equal(nodes['managed-archive-view'].href, 'api/managed-duplicates/scan-archives/' + name);
+  assert.equal(nodes['managed-archive-download'].href, 'api/managed-duplicates/scan-archives/' + name + '?download=1');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

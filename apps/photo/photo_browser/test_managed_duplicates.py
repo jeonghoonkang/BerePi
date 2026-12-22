@@ -1,4 +1,6 @@
+from contextlib import closing
 import shutil
+import sqlite3
 import time
 import unittest
 from pathlib import Path
@@ -44,6 +46,69 @@ class ManagedDuplicatesTests(unittest.TestCase):
         response = client.get(self.url + '/scan-files', query_string=dict(job_id=job_id, page=page))
         self.assertEqual(response.status_code, 200, response.json)
         return response.json
+
+    def archive(self, client, job_id):
+        return client.post(self.url + '/scan-archives', json={'job_id': job_id},
+                           headers={'X-Photo-Browser': '1'})
+
+    def test_text_archives_survive_cache_loss_and_repeat_export(self):
+        keep, other = self.managed_pair()
+        client = self.app.test_client()
+        url = self.url + '/scan-archives'
+        first = self.run_managed_scan(client)
+        self.assertNotIn('archive_error', first)
+        listing = client.get(url).json
+        name, = listing['names']
+        path = Path(listing['directory']) / name
+        original = path.read_text(encoding='utf-8')
+        for text in (first['job_id'], '기록 건수: 2', 'KST', str(keep), str(other), 'DB 일치', digest(keep)):
+            self.assertIn(text, original)
+        self.run_managed_scan(client)
+        self.assertEqual(self.archive(client, first['job_id']).json['name'], name)
+        self.assertEqual(path.read_text(encoding='utf-8'), original)
+        self.assertEqual(self.archive(client, 'unknown').status_code, 400)
+        self.assertEqual(client.get(url + '/settings.txt').status_code, 400)
+        (self.db / 'managed-duplicate-scan.sqlite').rename(self.db / 'saved.sqlite')
+        client = create_app(self.root, self.root, self.db).test_client()
+        self.assertEqual(len(client.get(url).json['names']), 2)
+        for download in (0, 1):
+            with client.get(f'{url}/{name}?download={download}') as result:
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.mimetype, 'text/plain')
+                self.assertEqual(result.data, path.read_bytes())
+                self.assertEqual('attachment' in result.headers['Content-Disposition'], bool(download))
+
+    def test_export_failure_keeps_sqlite_and_allows_manual_retry(self):
+        self.managed_pair()
+        client = self.app.test_client()
+        with patch('managed_duplicates.archive_scan', side_effect=OSError('TXT 저장 오류')):
+            result = self.run_managed_scan(client)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['archive_error'], 'TXT 저장 오류')
+        self.assertEqual(self.files(client, result['job_id'])['count'], 2)
+        response = self.archive(client, result['job_id'])
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertIn(response.json['name'], client.get(self.url + '/scan-archives').json['names'])
+
+    def test_archive_rejects_running_and_incomplete_history(self):
+        self.managed_pair()
+        client = self.app.test_client()
+        directory = self.db / 'managed-duplicate-history'
+        attempts = []
+
+        def interrupt(state):
+            if state['status'] == 'running':
+                attempts.append(self.archive(client, state['job_id']).status_code)
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            scan_managed(self.library, 'unfinished', False, interrupt, lambda: False)
+        self.assertEqual(attempts, [400])
+        with closing(sqlite3.connect(self.db / 'managed-duplicate-scan.sqlite')) as db:
+            db.execute("UPDATE scan_runs SET count=1 WHERE job_id='unfinished'")
+            db.commit()
+        self.assertEqual(self.archive(client, 'unfinished').status_code, 400)
+        self.assertEqual(list(directory.glob('*')), [])
 
     def test_file_history_survives_new_scans_and_restart(self):
         keep, other = self.managed_pair()
@@ -92,6 +157,17 @@ class ManagedDuplicatesTests(unittest.TestCase):
         partial = self.files(client, 'partial')
         self.assertEqual(len(partial['files']), 100)
         self.assertTrue(all(row['outcome'] == 'unavailable' for row in partial['files']))
+        directory = self.db / 'managed-duplicate-history'
+        txt, = directory.glob('*' + complete['job_id'] + '.txt')
+        text = txt.read_text(encoding='utf-8')
+        self.assertIn('기록 건수: 102', text)
+        self.assertIn(copies[-1]['path'], text)
+        response = self.archive(client, 'partial')
+        self.assertEqual(response.status_code, 200, response.json)
+        text = (directory / response.json['name']).read_text(encoding='utf-8')
+        self.assertIn('상태: 중단', text)
+        self.assertIn('기록 건수: 100', text)
+        self.assertNotIn(copies[-1]['path'], text)
         for job_id, page in [('partial', 2), ('missing', 1), ('partial', 0), ('partial', 'x')]:
             response = client.get(self.url + '/scan-files', query_string=dict(job_id=job_id, page=page))
             self.assertEqual(response.status_code, 400)
@@ -110,6 +186,8 @@ class ManagedDuplicatesTests(unittest.TestCase):
         with patch('managed_duplicates.checked_copy', side_effect=stop_second):
             partial = self.run_managed_scan(client)
         self.assertEqual((partial['status'], partial['processed']), ('stopped', 1))
+        txt, = (self.db / 'managed-duplicate-history').glob('*.txt')
+        self.assertIn('상태: 중지', txt.read_text(encoding='utf-8'))
         self.assertEqual(self.run_managed_scan(client)['reused'], 1)
         self.assertEqual([row['path'] for row in self.files(client, partial['job_id'])['files']], calls)
 
@@ -166,6 +244,8 @@ class ManagedDuplicatesTests(unittest.TestCase):
         failure, = [row for row in rows if row['outcome'] == 'failed']
         self.assertEqual(failure['path'], str(other))
         self.assertIn('읽을 수 없습니다', failure['error'])
+        txt, = (self.db / 'managed-duplicate-history').glob('*' + partial['job_id'] + '.txt')
+        self.assertIn(failure['error'], txt.read_text(encoding='utf-8'))
 
     def test_interrupted_scan_is_never_reported_as_completed(self):
         self.managed_pair()
