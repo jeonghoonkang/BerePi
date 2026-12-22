@@ -94,7 +94,19 @@
     const method = {hashed: '해시 계산', reused: '해시 재사용'};
     const row = document.createElement('li');
     const detail = document.createElement('details');
-    detail.append(element('summary', [outcome[file.outcome], method[file.method], file.path].filter(Boolean).join(' · ')),
+    const summary = document.createElement('summary');
+    const line = document.createElement('span');
+    line.className = 'managed-file-line';
+    // Anchor each path at its last separator so shared trailing folders line up too.
+    const separator = file.path.includes('/') ? '/' : '\\';
+    const parts = file.path.split(separator);
+    const name = parts.pop();
+    const folder = document.createElement('span');
+    for (const part of parts) folder.append(part + separator, document.createElement('wbr'));
+    line.append(element('span', [outcome[file.outcome], method[file.method]].filter(Boolean).join(' · ')),
+      folder, element('span', name));
+    summary.append(line);
+    detail.append(summary,
       element('div', '검사 시각 ' + new Date(file.checked_at).toLocaleString() +
         ' · DB 크기 ' + file.expected_size.toLocaleString() + '바이트'),
       element('div', 'DB 항목 ID ' + file.ids.join(', ')),

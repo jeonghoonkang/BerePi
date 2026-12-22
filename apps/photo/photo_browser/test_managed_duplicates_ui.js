@@ -6,6 +6,8 @@ const vm = require('node:vm');
 
 function element(tag) {
   return {children: [], value: '', hidden: true,
+    get textContent() { return this.children.map(node => typeof node === 'string' ? node : node.textContent).join(''); },
+    set textContent(value) { this.children = [value]; },
     append(...children) {
       this.children.push(...children);
       if (tag === 'select') this.value = this.children[0]?.value || '';
@@ -28,7 +30,8 @@ async function main() {
     if (!searchParams.has('job_id')) return {ok: true, json: () => ({runs})};
     const run = runs.find(item => item.job_id === searchParams.get('job_id'));
     const page = Number(searchParams.get('page'));
-    const file = {path: '/사진/<test>.jpg', checked_at: run.started_at, expected_size: 8, ids: ['a'],
+    const file = {path: page === 1 ? '/사진/family/tinyos/<test>.jpg' : 'D:\\photo_box\\tinyos\\사진 1.jpg',
+      checked_at: run.started_at, expected_size: 8, ids: ['a'],
       outcome: run.job_id === 'old' ? 'failed' : 'matched', method: page === 1 ? 'hashed' : 'reused'};
     return {ok: true, json: () => ({page, count: run.count, page_size: 1, files: [file]})};
   }
@@ -39,22 +42,25 @@ async function main() {
   const list = nodes['managed-files-list'];
   const next = nodes['managed-files-next'];
   const prev = nodes['managed-files-prev'];
-  const title = () => list.children[0].children[0].children[0].textContent;
+  const title = () => list.children[0].children[0].children[0].children[0];
+  const pathColumns = () => title().children.slice(1).map(node => node.textContent);
   section.open = true;
   section.ontoggle();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(choice.value, 'new');
-  assert.match(title(), /해시 계산.*<test>/);
+  assert.match(title().textContent, /해시 계산.*<test>/);
+  assert.deepEqual(pathColumns(), ['/사진/family/tinyos/', '<test>.jpg']);
   assert.equal(next.disabled, false);
   await next.onclick();
   assert.equal(list.start, 2);
-  assert.match(title(), /해시 재사용/);
+  assert.match(title().textContent, /해시 재사용/);
+  assert.deepEqual(pathColumns(), ['D:\\photo_box\\tinyos\\', '사진 1.jpg']);
   assert.equal(next.disabled, true);
   assert.equal(prev.disabled, false);
   choice.value = 'old';
   await choice.onchange();
   assert.equal(list.start, 1);
-  assert.match(title(), /검사 오류/);
+  assert.match(title().textContent, /검사 오류/);
   assert.equal(prev.disabled, true);
   assert.equal(next.disabled, true);
 }

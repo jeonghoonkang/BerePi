@@ -79,4 +79,25 @@ body{overflow-wrap:anywhere}.tools>*{min-width:0}.source-row{min-width:0}input,s
 #managed-duplicates-folder-plan ol,#managed-files-list{max-height:24rem;overflow:auto}
 #managed-duplicates-folder-plan li,#managed-files-list li{margin:.5rem 0}
 #managed-duplicates-files .tools{margin-top:12px}
+#managed-files-list{container-type:inline-size}
 #managed-files-list summary{color:inherit}
+.managed-file-line{
+  display:inline-block;
+  vertical-align:top;
+  width:calc(100% - 1.5em);
+  --status-width:11rem;
+  --name-width:clamp(16rem,28%,22rem);
+  font-variant-numeric:tabular-nums;
+}
+.managed-file-line>span:first-child{display:inline-block;vertical-align:top;width:var(--status-width);color:#bdc9d8;padding-right:.5rem}
+/* The last folder line and the first filename line share a baseline. */
+.managed-file-line>span:nth-child(2){display:inline-block;width:calc(100% - var(--status-width) - var(--name-width));text-align:right}
+.managed-file-line>span:last-child{display:inline-flex;width:var(--name-width)}
+.managed-file-line>span:not(:first-child){white-space:pre-wrap}
+@container (max-width:70rem){
+  .managed-file-line{--status-width:0rem}
+  .managed-file-line>span:first-child{display:block;width:100%;font-size:.85rem}
+}
+@container (max-width:40rem){
+  .managed-file-line>span:not(:first-child){display:block;width:100%;text-align:left}
+}
