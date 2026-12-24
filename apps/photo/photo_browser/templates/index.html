@@ -31,7 +31,7 @@
 <div class="tab-menu-item"><button data-tab="trash-panel" aria-describedby="trash-menu-help">휴지통</button><p id="trash-menu-help" class="tab-menu-help">보관한 관리 파일을 복원하거나 영구 삭제합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="duplicates-panel" aria-describedby="duplicates-menu-help">중복 파일</button><p id="duplicates-menu-help" class="tab-menu-help">내용이 같은 파일과 중복 후보를 확인합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="similar-panel" aria-describedby="similar-help">유사 사진 찾기</button><p id="similar-help" class="tab-menu-help">선택한 소스의 원본끼리 크기와 화면을 비교합니다. 관리 폴더는 제외합니다.</p></div>
-<div class="tab-menu-item"><button data-tab="managed-duplicates-panel" aria-describedby="managed-duplicates-help">managed 내부중복 삭제</button><p id="managed-duplicates-help" class="tab-menu-help">소스 간 동일 사진의 관리 사본을 비교하고 선택 삭제합니다.</p></div>
+<div class="tab-menu-item"><button data-tab="managed-duplicates-panel" aria-describedby="managed-duplicates-help">managed 내부중복 삭제</button><p id="managed-duplicates-help" class="tab-menu-help">관리 폴더 전체 또는 소스 간 동일 사진을 검사하고 중복 사본을 정리합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="duplicate-sources-panel" aria-describedby="duplicate-sources-menu-help">중복 소스 찾기</button><p id="duplicate-sources-menu-help" class="tab-menu-help">스캔 목록이 같은 소스를 비교·정리합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="folder-panel" aria-describedby="folder-menu-help">기존 폴더 탐색</button><p id="folder-menu-help" class="tab-menu-help">서버 폴더의 사진·동영상을 직접 둘러봅니다.</p></div>
 <div class="tab-menu-item"><button data-tab="upload-panel" aria-describedby="upload-menu-help">파일 업로드</button><p id="upload-menu-help" class="tab-menu-help">내 기기의 파일을 서버 폴더에 올립니다.</p></div>
@@ -59,10 +59,13 @@
 {% include 'similar_photos.html' %}
 <section id="managed-duplicates-panel" class="panel" hidden>
 <h2>managed 내부중복 삭제</h2>
-<p>‘유사 사진 찾기’에서 두 소스 이상에 걸쳐 발견된 동일 사진을 관리 라이브러리에서 찾습니다. 경로별로 일괄 정리하거나 각 그룹에서 휴지통으로 보낼 사본을 선택하세요.</p>
+<p>관리 폴더 전체 검사는 유사 사진 검색 이력 없이 하위 폴더까지 확인합니다. 크기가 같은 사진은 SHA-256으로 대조합니다. 휴지통과 심볼릭 링크는 제외합니다.</p>
+<button id="managed-duplicates-all">managed 전체 사진 중복 검사</button>
+<label><input id="managed-duplicates-force" type="checkbox"> 전체 해시 다시 계산</label>
+<p class="tab-menu-help">두 검사 모두 DB와 일치하는 관리 사본을 한 장 이상 남겨야 합니다. DB 미등록 또는 불일치 파일은 조회만 가능합니다.</p>
+<p>‘유사 사진 찾기’에서 두 소스 이상에 걸쳐 발견된 동일 사진만 확인하려면 아래 검색을 사용하세요.</p>
 <button id="managed-duplicates-search">중복 사본 검색</button>
 <button id="managed-missing-search">managed에 없는 소스 중복 사진 검색</button>
-<label><input id="managed-duplicates-force" type="checkbox"> 전체 해시 다시 계산</label>
 <p id="managed-duplicates-history" class="tab-menu-help"></p>
 <details id="managed-duplicates-files" class="path-settings">
 <summary>검사별 처리 파일 목록</summary>
@@ -278,4 +281,4 @@
 <script src="{{ url_for('static', filename='source_comparison.js', v='20261118-db-cleanup') }}"></script>
 <script src="{{ url_for('static', filename='similar_photos.js', v='similar-runs-1') }}"></script>
 <script src="{{ url_for('static', filename='duplicate_cleanup.js', v='20261118-cleanup-summary') }}"></script>
-<script src="{{ url_for('static', filename='server_network.js') }}"></script><script src="{{ url_for('static', filename='app.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='scan_duplicates.js', v='20261121-scan-duplicates') }}"></script><script src="{{ url_for('static', filename='library.js', v='similar-merge-1') }}"></script><script src="{{ url_for('static', filename='workflow.js') }}"></script><script src="{{ url_for('static', filename='directory_update.js') }}"></script><script src="{{ url_for('static', filename='uploads.js') }}"></script><script src="{{ url_for('static', filename='category_merges.js') }}"></script><script src="{{ url_for('static', filename='nominatim.js') }}"></script><script src="{{ url_for('static', filename='nominatim_statistics.js') }}"></script><script src="{{ url_for('static', filename='nominatim_scan.js') }}"></script><script src="{{ url_for('static', filename='source_folders.js', v='20261122') }}"></script><script src="{{ url_for('static', filename='directory_tree.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='source_health.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='storage_usage.js', v='photo-capacity-1') }}"></script><script src="{{ url_for('static', filename='retention.js') }}"></script><script src="{{ url_for('static', filename='managed_duplicates.js') }}"></script></body></html>
+<script src="{{ url_for('static', filename='server_network.js') }}"></script><script src="{{ url_for('static', filename='app.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='scan_duplicates.js', v='20261121-scan-duplicates') }}"></script><script src="{{ url_for('static', filename='library.js', v='similar-merge-1') }}"></script><script src="{{ url_for('static', filename='workflow.js') }}"></script><script src="{{ url_for('static', filename='directory_update.js') }}"></script><script src="{{ url_for('static', filename='uploads.js') }}"></script><script src="{{ url_for('static', filename='category_merges.js') }}"></script><script src="{{ url_for('static', filename='nominatim.js') }}"></script><script src="{{ url_for('static', filename='nominatim_statistics.js') }}"></script><script src="{{ url_for('static', filename='nominatim_scan.js') }}"></script><script src="{{ url_for('static', filename='source_folders.js', v='20261122') }}"></script><script src="{{ url_for('static', filename='directory_tree.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='source_health.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='storage_usage.js', v='photo-capacity-1') }}"></script><script src="{{ url_for('static', filename='retention.js') }}"></script><script src="{{ url_for('static', filename='managed_duplicates.js', v='managed-all-1') }}"></script></body></html>

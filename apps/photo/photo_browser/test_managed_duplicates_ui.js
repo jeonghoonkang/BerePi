@@ -7,6 +7,7 @@ const vm = require('node:vm');
 function element(tag) {
   return {children: [], value: '', hidden: true,
     get textContent() { return this.children.map(node => typeof node === 'string' ? node : node.textContent).join(''); },
+    removeAttribute(key) { delete this[key]; },
     set textContent(value) { this.children = [value]; },
     append(...children) {
       this.children.push(...children);
@@ -26,8 +27,24 @@ async function main() {
     {job_id: 'old', started_at: '2026-12-21T09:00:00Z', status: 'interrupted', count: 1}
   ];
   const name = '20261221-180000-old.txt';
+  const scans = [];
+  let scope;
   async function fetch(url, options) {
     const {pathname, searchParams} = new URL(url, 'http://localhost/');
+    if (pathname === '/api/managed-duplicates/scan') {
+      const data = JSON.parse(options.body);
+      scope = data.scope;
+      scans.push(data);
+      return {ok: true, json: () => ({job_id: 'id'})};
+    }
+    if (pathname === '/api/jobs/id') return {ok: true, json: () => ({status: 'completed'})};
+    if (pathname === '/api/managed-duplicates/scan-status') {
+      const group = {size: 123, sha: 'a'.repeat(64), copies: [
+        {path: '/managed/db.png', ids: ['db']}, {path: '/managed/legacy.png', ids: []}
+      ]};
+      const result = {scope, groups: scope === 'managed' ? [group] : [], folders: [], managed_root: '/managed'};
+      return {ok: true, json: () => ({result})};
+    }
     if (pathname === '/api/managed-duplicates/scan-archives') {
       if (options.method === 'POST') {
         assert.equal(JSON.parse(options.body).job_id, 'old');
@@ -87,6 +104,19 @@ async function main() {
   assert.equal(nodes['managed-archive-choice'].value, name);
   assert.equal(nodes['managed-archive-view'].href, 'api/managed-duplicates/scan-archives/' + name);
   assert.equal(nodes['managed-archive-download'].href, 'api/managed-duplicates/scan-archives/' + name + '?download=1');
+  section.open = nodes['managed-archives'].open = false;
+  nodes['managed-duplicates-force'].checked = true;
+  await nodes['managed-duplicates-all'].onclick();
+  assert.match(nodes['managed-duplicates-status'].textContent, /managed 전체.*1개 그룹/);
+  const results = nodes['managed-duplicates-results'];
+  assert.match(results.textContent, /legacy.png.*조회 전용/);
+  assert.doesNotMatch(results.textContent, /선택한 사본 휴지통/);
+  assert.equal(results.children[0].children[1].children[0].disabled, true);
+  nodes['managed-duplicates-force'].checked = false;
+  await nodes['managed-duplicates-search'].onclick();
+  assert.deepEqual(scans, [{force: true, scope: 'managed'}, {force: false, scope: 'sources'}]);
+  assert.equal(results.textContent, '');
+  assert.equal(nodes['managed-duplicates-all'].disabled, false);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -10,6 +10,7 @@ from library import uid
 NAME = re.compile(r'[0-9]{8}-[0-9]{6}-[a-zA-Z0-9_-]{1,80}\.txt')
 STATES = {'completed': '완료', 'stopped': '중지', 'failed': '실패', 'interrupted': '중단'}
 OUTCOMES = {'matched': 'DB 일치', 'hash_mismatch': '해시 불일치', 'size_mismatch': '크기 불일치',
+            'unique_size': '동일 크기 없음', 'unverified': 'DB 연결 미확인',
             'unavailable': '파일 없음 또는 부적합한 경로', 'failed': '검사 오류'}
 
 
@@ -54,6 +55,8 @@ def archive_scan(library, run, rows):
     try:
         with temporary.open('x', encoding='utf-8') as out:
             out.write('Photo Browser · managed 내부중복 검사 처리 파일 목록\n')
+            scope = 'managed 전체' if run.get('scope') == 'managed' else '소스 간 동일 사진'
+            out.write(f"검사 범위: {scope}\n")
             out.write(f"작업 ID: {run['job_id']}\n시작: {display_time(run['started_at'])}\n")
             out.write(f"상태: {STATES[run['status']]} ({run['status']})\n기록 건수: {run['count']}\n")
             if run.get('finished_at'):
@@ -63,12 +66,13 @@ def archive_scan(library, run, rows):
                           f" · 제외: {run['excluded']} · 오류: {run['failed']}\n")
             if run.get('error'):
                 out.write(f"오류: {field(run['error'])}\n")
-            out.write('\n번호\t검사 시각\t처리 결과\t해시 처리\t파일 경로\tDB 크기(바이트)\tDB 항목 ID\tDB SHA-256\t확인 SHA-256\t오류\n')
+            out.write('\n번호\t검사 시각\t처리 결과\t해시 처리\t파일 경로\t검사 크기(바이트)\tDB 크기(바이트)\tDB 항목 ID\tDB SHA-256\t확인 SHA-256\t오류\n')
             count = 0
             for count, row in enumerate(rows, 1):
                 values = (count, display_time(row['checked_at']), OUTCOMES[row['outcome']],
                           {'hashed': '계산', 'reused': '재사용'}.get(row['method'], '-'), row['path'],
-                          row['expected_size'], ','.join(row['ids']), row['expected_sha'], row['sha'] or '-',
+                          row.get('size', '-'), row['expected_size'] if row['expected_size'] is not None else '-',
+                          ','.join(row['ids']), row['expected_sha'] or '-', row['sha'] or '-',
                           row.get('error', ''))
                 out.write('\t'.join(map(field, values)) + '\n')
             if count != run['count']:

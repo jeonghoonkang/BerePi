@@ -1,9 +1,10 @@
-"""Find distinct catalogued managed copies of exact cross-source search results."""
-from collections import defaultdict
+"""Check exact duplicates across sources or directly in the managed photo tree."""
+from collections import Counter, defaultdict
 from contextlib import closing
 import hashlib
 from itertools import combinations
 import json
+import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -12,7 +13,7 @@ import zlib
 
 from flask import abort, jsonify, request, send_file
 from db_locks import LockBusyError, exclusive_file_lock
-from library import digest, now, uid
+from library import IMAGE_EXTENSIONS, digest, now, uid
 from managed_scan_archive import archive_path, archive_scan, list_archives
 from similar_photos import SimilarPhotos, SOURCE_SCOPE, Stopped, signature
 
@@ -48,16 +49,20 @@ def exact_rows(library, *, include_sources=False):
         raise ValueError('유사 사진 검색 DB를 읽을 수 없습니다.') from exc
 
 
-def candidates(library, items, root, only_sha=None):
-    keys = set(exact_rows(library))
-    if only_sha is not None:
-        keys = {key for key in keys if key[0] == only_sha}
-    if not keys:
-        return []
-    copies = defaultdict(lambda: defaultdict(list))
+def scan_scope(data):
+    scope = data.get('scope', 'sources')
+    if scope not in ('sources', 'managed'):
+        raise ValueError('관리 사본 검사 범위를 확인하세요.')
+    return scope
+
+
+def catalog_copies(library, items, root, keys=None, only_sha=None, tick=None):
+    """Only paths safe for the existing whole-record trash transaction."""
+    copies = {}
     blocked = set()
-    path_keys = {}
     for item in items:
+        if tick:
+            tick()
         key = item.get('sha256'), item.get('size_bytes')
         locations = item['locations']
         paths = {loc['path'] for loc in locations if loc['role'] == 'managed'}
@@ -68,7 +73,9 @@ def candidates(library, items, root, only_sha=None):
             continue
         # The trash transaction acts on whole records. Only offer a path if
         # every reference can be moved together without affecting other copies.
-        if (len(paths) != 1 or key not in keys or item['media_type'] != 'image'
+        if (len(paths) != 1 or (keys is not None and key not in keys)
+                or (only_sha is not None and key[0] != only_sha) or item['media_type'] != 'image'
+                or not key[0] or key[1] is None
                 or item['lifecycle']['status'] != 'active'):
             blocked.update(paths)
             continue
@@ -76,16 +83,70 @@ def candidates(library, items, root, only_sha=None):
         if loc is None:
             blocked.update(paths)
             continue
-        if path_keys.setdefault(loc['path'], key) != key:
-            blocked.add(loc['path'])
-        copies[key][loc['path']].append(item['media_id'])
-    result = []
-    for (sha, size), paths in sorted(copies.items()):
-        available = sorted(paths.keys() - blocked)
-        if len(available) > 1:
-            result.append(dict(sha=sha, size=size, copies=[dict(path=value, ids=sorted(paths[value]))
-                                                          for value in available]))
-    return result
+        path = loc['path']
+        existing, ids = copies.setdefault(path, (key, []))
+        if existing != key:
+            blocked.add(path)
+        ids.append(item['media_id'])
+    for value in blocked:
+        copies.pop(value, None)
+    return copies
+
+
+def candidates(library, items, root, only_sha=None, scope='sources'):
+    keys = None
+    if scope == 'sources':
+        keys = set(exact_rows(library))
+        if not keys:
+            return []
+    copies = defaultdict(list)
+    for value, (key, ids) in catalog_copies(library, items, root, keys, only_sha).items():
+        if scope == 'managed' and not photo_path(root, Path(value)):
+            continue
+        copies[key].append(dict(path=value, ids=sorted(ids)))
+    return [dict(sha=sha, size=size, copies=sorted(paths, key=lambda copy: copy['path']))
+            for (sha, size), paths in sorted(copies.items()) if len(paths) > 1]
+
+
+def photo_path(root, path):
+    return (path.is_relative_to(root) and '.trash' not in path.relative_to(root).parts
+            and path.suffix.lower() in IMAGE_EXTENSIONS)
+
+
+def managed_inventory(root, tick):
+    """Walk the actual directory, including images absent from the catalog."""
+    sizes = {}
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        if directory.resolve() != directory:
+            raise ValueError(f'검사 중 관리 폴더 경로가 변경되었습니다. {directory}')
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                tick()
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name != '.trash':
+                        pending.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) and photo_path(root, Path(entry.path)):
+                    sizes[entry.path] = entry.stat(follow_symlinks=False).st_size
+    return sizes
+
+
+def inventory_groups(sizes, catalog, verify):
+    """Group actual bytes, attaching trash IDs only after verifying the catalog."""
+    counts = Counter(sizes.values())
+    by_content = defaultdict(list)
+    for value in sorted(sizes):
+        size = sizes[value]
+        (sha, expected_size), ids = catalog.get(value, ((None, None), []))
+        copy = dict(path=value, ids=sorted(ids))
+        checksum = verify(copy, sha, size, expected_size, unique=counts[size] == 1)
+        if checksum and counts[size] > 1:
+            if (checksum, size) != (sha, expected_size):
+                copy = dict(path=value, ids=[])
+            by_content[checksum, size].append(copy)
+    return [dict(sha=sha, size=size, copies=copies)
+            for (sha, size), copies in by_content.items() if len(copies) > 1]
 
 
 def checked_copy(value, size, cached=None, control=None):
@@ -117,9 +178,9 @@ def confirmed_groups(groups, verify):
     return result
 
 
-def groups(library, items, only_sha=None):
+def groups(library, items, only_sha=None, scope='sources'):
     root = library.local(library.config()['managed_root'])
-    return confirmed_groups(candidates(library, items, root, only_sha),
+    return confirmed_groups(candidates(library, items, root, only_sha, scope),
                             lambda copy, sha, size: checked_copy(copy['path'], size)[1] == sha)
 
 
@@ -127,7 +188,8 @@ def folder_matches(root, duplicate_groups):
     """Group identical copies by the different prefixes of otherwise similar paths."""
     matches = defaultdict(dict)
     for group in duplicate_groups:
-        for left, right in combinations(group['copies'], 2):
+        eligible = (copy for copy in group['copies'] if copy['ids'])
+        for left, right in combinations(eligible, 2):
             a, b = (Path(copy['path']).relative_to(root) for copy in (left, right))
             if a.parent == b.parent:
                 continue
@@ -200,11 +262,12 @@ def scan_status(library, result_id=None, *, include_runs=False):
                 if include_runs:
                     runs = response['runs'] = []
                     if 'scan_runs' in tables:
-                        for job_id, started_at, status, count in db.execute(
-                                'SELECT job_id,started_at,status,count FROM scan_runs ORDER BY rowid DESC'):
+                        column = 'scope' if has_scope(db) else "'sources'"
+                        for job_id, started_at, status, count, scope in db.execute(
+                                f'SELECT job_id,started_at,status,count,{column} FROM scan_runs ORDER BY rowid DESC'):
                             if status == 'running':
                                 status = latest['status'] if latest and latest['job_id'] == job_id else 'interrupted'
-                            runs.append(dict(job_id=job_id, started_at=started_at, status=status, count=count))
+                            runs.append(dict(job_id=job_id, started_at=started_at, status=status, count=count, scope=scope))
                 if result_id is not None:
                     if not complete or complete['job_id'] != result_id:
                         raise ValueError('완료된 검사 결과가 바뀌었습니다. 최신 상태를 확인하세요.')
@@ -254,7 +317,11 @@ def save_file_list(library, run):
         raise ValueError('저장된 검사 목록을 읽을 수 없습니다.') from exc
 
 
-def scan_managed(library, job_id, force, progress, stopped):
+def has_scope(db):
+    return any(row[1] == 'scope' for row in db.execute('PRAGMA table_info(scan_runs)'))
+
+
+def scan_managed(library, job_id, force, progress, stopped, scope='sources'):
     path = scan_path(library)
     with exclusive_file_lock(path.with_suffix('.lock')), closing(sqlite3.connect(path)) as db:
         db.executescript('CREATE TABLE IF NOT EXISTS scan_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);'
@@ -264,14 +331,17 @@ def scan_managed(library, job_id, force, progress, stopped):
                          ' status TEXT NOT NULL, count INTEGER NOT NULL);'
                          'CREATE TABLE IF NOT EXISTS scan_files(job_id TEXT NOT NULL, page INTEGER NOT NULL,'
                          ' data BLOB NOT NULL, PRIMARY KEY(job_id,page)) WITHOUT ROWID;')
+        if not has_scope(db):
+            db.execute("ALTER TABLE scan_runs ADD COLUMN scope TEXT NOT NULL DEFAULT 'sources'")
         start = time.monotonic()
         last_save = start
         inspected = 0
         file_page = []
-        state = dict(job_id=job_id, status='running', started_at=now(), total=None,
+        state = dict(job_id=job_id, scope=scope, status='running', started_at=now(), total=None,
                      processed=0, hashed=0, reused=0, excluded=0, failed=0, change=None)
 
-        db.execute('INSERT INTO scan_runs VALUES (?,?,?,0)', (job_id, state['started_at'], state['status']))
+        db.execute('INSERT INTO scan_runs(job_id,started_at,status,count,scope) VALUES (?,?,?,0,?)',
+                   (job_id, state['started_at'], state['status'], scope))
 
         def check_stop():
             if stopped():
@@ -291,6 +361,7 @@ def scan_managed(library, job_id, force, progress, stopped):
             save_state(db, 'latest', state)
             if state['status'] == 'completed':
                 save_state(db, 'complete', state)
+                save_state(db, 'complete_' + scope, state)
             db.commit()
             if len(file_page) == FILES_PER_PAGE:
                 file_page.clear()
@@ -299,48 +370,84 @@ def scan_managed(library, job_id, force, progress, stopped):
         checkpoint()
         try:
             previous = load_state(db, 'complete')
+            if previous and previous.get('scope', 'sources') != scope:
+                previous = load_state(db, 'complete_' + scope)
+
+            def tick():
+                check_stop()
+                if time.monotonic() - last_save >= 1:
+                    checkpoint()
+
             with library.writing():
                 check_stop()
                 root = library.local(library.config()['managed_root'])
-                pending = candidates(library, library.items(), root)
-                state['total'] = sum(len(group['copies']) for group in pending)
+                if scope == 'managed':
+                    sizes = managed_inventory(root, tick)
+                    catalog = catalog_copies(library, library.iter_items(), root, tick=tick)
+                    state.update(total=len(sizes), unique_size=0)
+                else:
+                    pending = candidates(library, library.iter_items(), root)
+                    state['total'] = sum(len(group['copies']) for group in pending)
                 checkpoint()
                 fingerprint = hashlib.sha256(json.dumps(str(root)).encode())
 
-                def verify(copy, sha, size):
+                def verify(copy, sha, size, expected_size=None, unique=False):
                     nonlocal inspected
                     check_stop()
                     value = copy['path']
-                    cached = None if force else db.execute('SELECT signature,sha FROM checks WHERE path=?', (value,)).fetchone()
-                    record = dict(path=value, ids=copy['ids'], expected_size=size, expected_sha=sha,
+                    record = dict(path=value, ids=copy['ids'], expected_sha=sha,
+                                  expected_size=size if scope == 'sources' else expected_size,
                                   sha=None, method=None)
+                    if scope == 'managed':
+                        record['size'] = size
+                    checksum = None
                     try:
-                        stamp, checksum, reused = checked_copy(value, size, cached, check_stop)
+                        if unique and not force:
+                            stamp, actual_size = signature(Path(value))
+                            if actual_size != size:
+                                raise OSError(f'검사 중 파일 크기가 변경되었습니다. {value}')
+                        else:
+                            cached = None if force else db.execute(
+                                'SELECT signature,sha FROM checks WHERE path=?', (value,)).fetchone()
+                            stamp, checksum, reused = checked_copy(value, size, cached, check_stop)
                     except (OSError, ValueError) as exc:
                         record.update(outcome='failed', error=str(exc))
                         state['failed'] += 1
                         state.setdefault('error', str(exc))
-                        matched = False
                     else:
                         state['processed'] += 1
-                        matched = checksum == sha
-                        if not matched:
-                            state['excluded'] += 1
-                        if checksum is not None:
+                        if unique and not force:
+                            record['outcome'] = 'unique_size'
+                            state['unique_size'] += 1
+                        elif checksum is not None:
                             method = 'reused' if reused else 'hashed'
-                            record.update(outcome='matched' if matched else 'hash_mismatch', sha=checksum, method=method)
+                            outcome = 'matched' if checksum == sha else 'hash_mismatch'
+                            if scope == 'managed':
+                                if not sha:
+                                    outcome = 'unverified'
+                                elif size != expected_size:
+                                    outcome = 'size_mismatch'
+                            elif checksum != sha:
+                                state['excluded'] += 1
+                            record.update(outcome=outcome, sha=checksum, method=method)
                             state[method] += 1
                             db.execute('INSERT OR REPLACE INTO checks VALUES (?,?,?,?)', (value, stamp, checksum, job_id))
                         else:
+                            state['excluded'] += 1
                             record['outcome'] = 'size_mismatch' if stamp else 'unavailable'
-                        fingerprint.update(json.dumps([value, copy['ids'], sha, size, stamp, checksum]).encode())
+                        # For a unique size, forcing a hash does not change the duplicate set.
+                        identity = [value, copy['ids'], sha, size, stamp, None if unique else checksum]
+                        fingerprint.update(json.dumps(identity).encode())
                     file_page.append(dict(record, checked_at=now()))
                     inspected += 1
                     if len(file_page) == FILES_PER_PAGE or time.monotonic() - last_save >= 1:
                         checkpoint()
-                    return matched
+                    return checksum
 
-                verified = confirmed_groups(pending, verify)
+                if scope == 'managed':
+                    verified = inventory_groups(sizes, catalog, verify)
+                else:
+                    verified = confirmed_groups(pending, lambda copy, sha, size: verify(copy, sha, size) == sha)
                 check_stop()
                 if state['failed']:
                     state['status'] = 'failed'
@@ -350,8 +457,9 @@ def scan_managed(library, job_id, force, progress, stopped):
                     state['change'] = ('first' if previous is None else
                                        'unchanged' if previous['fingerprint'] == state['fingerprint'] else 'changed')
                     state['groups'] = len(verified)
-                    save_state(db, 'result', search_result(root, verified))
-                    db.execute('DELETE FROM checks WHERE job_id<>?', (job_id,))
+                    save_state(db, 'result', dict(search_result(root, verified), scope=scope))
+                    if scope == 'managed' or not load_state(db, 'complete_managed'):
+                        db.execute('DELETE FROM checks WHERE job_id<>?', (job_id,))
         except Stopped:
             state['status'] = 'stopped'
         except Exception as exc:
@@ -368,17 +476,18 @@ def scan_managed(library, job_id, force, progress, stopped):
             save_state(db, 'latest', state)
             if state['status'] == 'completed':
                 save_state(db, 'complete', state)
+                save_state(db, 'complete_' + scope, state)
             db.commit()
         return state
 
 
-def folder_plan(library, items, pair):
+def folder_plan(library, items, pair, scope='sources'):
     root = library.local(library.config()['managed_root'])
-    matches = folder_matches(root, groups(library, items)).get(pair)
+    matches = folder_matches(root, groups(library, items, scope=scope)).get(pair)
     if not matches:
         raise ValueError('이 경로 조합에서 확인된 중복 사본이 없습니다. 다시 검색하세요.')
     rows = [matches[path] for path in sorted(matches)]
-    data = dict(folder_summary(pair, matches), matches=rows)
+    data = dict(folder_summary(pair, matches), matches=rows, scope=scope)
     token = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     return dict(data, plan_id=token)
 
@@ -472,10 +581,12 @@ def register_managed_duplicates(app, library, body, launch):
     @app.post('/api/managed-duplicates/scan')
     def managed_scan_start():
         job_id = uid()
-        force = body().get('force', False)
+        data = body()
+        scope = scan_scope(data)
+        force = data.get('force', False)
         if type(force) is not bool:
             raise ValueError('전체 재검사 설정을 확인하세요.')
-        return launch(lambda progress, stopped: scan_managed(library, job_id, force, progress, stopped),
+        return launch(lambda progress, stopped: scan_managed(library, job_id, force, progress, stopped, scope),
                       'managed_duplicate_scan', job_id=job_id)
 
     def requested_pair(data):
@@ -486,17 +597,19 @@ def register_managed_duplicates(app, library, body, launch):
 
     @app.post('/api/managed-duplicates/folder-preview')
     def managed_folder_preview():
-        return jsonify(folder_plan(library, library.items(), requested_pair(body())))
+        data = body()
+        return jsonify(folder_plan(library, library.iter_items(), requested_pair(data), scan_scope(data)))
 
     @app.post('/api/managed-duplicates/folder-trash')
     def managed_folder_trash():
         data = body()
+        scope = scan_scope(data)
         pair, token = requested_pair(data), data.get('plan_id')
         if not isinstance(token, str) or len(token) != 64:
             raise ValueError('경로별 중복 삭제 미리보기를 먼저 확인하세요.')
 
         def checked_ids(items):
-            plan = folder_plan(library, items, pair)
+            plan = folder_plan(library, items, pair, scope)
             if plan['plan_id'] != token:
                 raise ValueError('미리보기 이후 파일 또는 DB 항목이 변경되었습니다. 다시 확인하세요.')
             return {mid for row in plan['matches'] for mid in row['remove']['ids']}
@@ -514,6 +627,7 @@ def register_managed_duplicates(app, library, body, launch):
     @app.post('/api/managed-duplicates/trash')
     def managed_duplicate_trash():
         data = body()
+        scope = scan_scope(data)
         selected = data.get('copies')
         sha = data.get('sha')
         if (not isinstance(sha, str) or len(sha) != 64 or not isinstance(selected, list)
@@ -521,7 +635,7 @@ def register_managed_duplicates(app, library, body, launch):
             raise ValueError('삭제할 managed 사본을 선택하세요.')
 
         def checked_ids(items):
-            current = groups(library, items, only_sha=sha)
+            current = groups(library, items, only_sha=sha, scope=scope)
             if len(current) != 1 or any(copy not in current[0]['copies'] for copy in selected):
                 raise ValueError('파일 또는 검색 결과가 변경되었습니다. 다시 검색하세요.')
             if all(copy in selected for copy in current[0]['copies']):

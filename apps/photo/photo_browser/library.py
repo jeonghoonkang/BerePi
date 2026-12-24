@@ -683,6 +683,10 @@ class Library:
         return None
 
     def items(self, filters=None):
+        return list(self.iter_items(filters))
+
+    def iter_items(self, filters=None):
+        """Read one catalog chunk at a time from the current manifest."""
         manifest = read_json(self.db / 'index.json', {'chunks': []})
         chunks = manifest['chunks']
         if filters:
@@ -693,7 +697,8 @@ class Library:
                 chunks = [c for c in chunks if c['last_date'] >= filters['from']]
             if filters.get('to'):
                 chunks = [c for c in chunks if c['first_date'] <= filters['to']]
-        return [item for entry in chunks for item in read_json(self.db / entry['path'])['items']]
+        for entry in chunks:
+            yield from read_json(self.db / entry['path'])['items']
 
     def _write_pages(self, directory, generation, values, start, end, chunks, control):
         from metadata_store import chunk_entry

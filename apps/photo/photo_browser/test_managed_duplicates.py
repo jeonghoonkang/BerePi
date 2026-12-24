@@ -31,8 +31,8 @@ class ManagedDuplicatesTests(unittest.TestCase):
         self.library.commit(items)
         return keep, other
 
-    def run_managed_scan(self, client, force=False):
-        response = client.post(self.url + '/scan', json={'force': force}, headers={'X-Photo-Browser': '1'})
+    def run_managed_scan(self, client, force=False, **options):
+        response = client.post(self.url + '/scan', json=dict(force=force, **options), headers={'X-Photo-Browser': '1'})
         self.assertEqual(response.status_code, 202, response.json)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -50,6 +50,129 @@ class ManagedDuplicatesTests(unittest.TestCase):
     def archive(self, client, job_id):
         return client.post(self.url + '/scan-archives', json={'job_id': job_id},
                            headers={'X-Photo-Browser': '1'})
+
+    def test_full_directory_without_sources_or_search_database(self):
+        client = self.app.test_client()
+        original = self.managed / 'old' / 'photo.PNG'
+        original.parent.mkdir()
+        other = self.managed / 'second.png'
+        for path in (original, other):
+            shutil.copy2(self.image, path)
+        (self.managed / 'different.png').write_bytes(b'x' * original.stat().st_size)
+        (self.managed / 'unique.jpg').write_bytes(b'abc')
+        (self.managed / '.trash').mkdir()
+        for path in (self.managed / '.trash' / 'trash.png', self.managed / 'video.mp4'):
+            shutil.copy2(original, path)
+        (self.managed / 'link.png').symlink_to(self.image)
+        (self.managed / 'outside').symlink_to(self.a, target_is_directory=True)
+
+        def scan(force=False):
+            with patch('managed_duplicates.exact_rows', side_effect=AssertionError('source lookup')):
+                return self.run_managed_scan(client, force, scope='managed')
+
+        first = scan()
+        self.assertEqual(first['status'], 'completed', first)
+        self.assertEqual((first['total'], first['processed'], first['hashed'], first['unique_size']), (4, 4, 3, 1))
+        result = client.get(self.url + '/scan-status', query_string={'result': first['job_id']}).json['result']
+        self.assertEqual(result['scope'], 'managed')
+        group, = result['groups']
+        self.assertEqual({row['path'] for row in group['copies']}, {str(original), str(other)})
+        self.assertFalse(any(row['ids'] for row in group['copies']))
+        self.assertEqual(result['folders'], [])
+        self.assertEqual(client.post(self.url + '/trash', json=dict(scope='managed', sha=group['sha'],
+                         copies=group['copies'][:1]), headers={'X-Photo-Browser': '1'}).status_code, 400)
+        self.assertTrue(original.exists() and other.exists())
+        text = next((self.db / 'managed-duplicate-history').glob('*.txt')).read_text(encoding='utf-8')
+        self.assertIn('managed 전체', text)
+        self.assertIn('동일 크기 없음', text)
+        self.assertIn('DB 연결 미확인', text)
+        self.assertFalse(SimilarPhotos(self.library).db.exists())
+
+        self.assertEqual(self.run_managed_scan(client)['total'], 0)
+        again = scan()
+        self.assertEqual((again['reused'], again['change']), (3, 'unchanged'))
+        forced = scan(True)
+        self.assertEqual((forced['hashed'], forced['reused'], forced['change']), (4, 0, 'unchanged'))
+        runs = client.get(self.url + '/scan-files').json['runs']
+        self.assertEqual([run['scope'] for run in runs], ['managed', 'managed', 'sources', 'managed'])
+        other.write_bytes(b'z' * original.stat().st_size)
+        updated = scan()
+        self.assertEqual((updated['groups'], updated['hashed'], updated['change']), (0, 1, 'changed'))
+
+    def test_full_directory_rechecks_registered_copies_for_trash_and_restore(self):
+        self.scan_both()
+        self.library.merge()
+        items = self.library.items()
+        keep = Path(self.library.managed_location(items[0])['path'])
+        remove = self.managed / 'backup' / keep.name
+        remove.parent.mkdir()
+        shutil.copy2(keep, remove)
+        self.library.managed_location(items[1])['path'] = str(remove)
+        self.library.commit(items)
+        client = self.app.test_client()
+
+        def post(endpoint, **data):
+            return client.post(self.url + endpoint, json=dict(scope='managed', **data),
+                               headers={'X-Photo-Browser': '1'})
+
+        with patch('managed_duplicates.exact_rows', side_effect=AssertionError('source lookup')):
+            scan = self.run_managed_scan(client, scope='managed')
+            result = client.get(self.url + '/scan-status', query_string={'result': scan['job_id']}).json['result']
+            group, = result['groups']
+            selected = [copy for copy in group['copies'] if copy['path'] == str(remove)]
+            self.assertEqual(post('/trash', copies=group['copies'], sha=group['sha']).status_code, 400)
+            pair = dict(remove_folder=str(remove.parent), keep_folder=str(keep.parent))
+            plan = post('/folder-preview', **pair)
+            self.assertEqual(plan.status_code, 200, plan.json)
+            self.assertEqual(plan.json['scope'], 'managed')
+            keep.write_bytes(b'x' * remove.stat().st_size)
+            self.assertEqual(post('/trash', copies=selected, sha=group['sha']).status_code, 400)
+            shutil.copy2(remove, keep)
+            entry = post('/trash', copies=selected, sha=group['sha'])
+            self.assertEqual(entry.status_code, 200, entry.json)
+            self.assertTrue(keep.exists())
+            self.assertFalse(remove.exists())
+            self.assertEqual(self.run_managed_scan(client, scope='managed')['total'], 1)
+            self.library.restore(entry.json['trash_id'])
+            job = post('/folder-trash', plan_id=plan.json['plan_id'], **pair)
+            self.assertEqual(job.status_code, 202)
+            for _ in range(500):
+                outcome = client.get('/api/jobs/' + job.json['job_id']).json
+                if outcome['status'] not in ('queued', 'running'):
+                    break
+                time.sleep(.01)
+            self.assertEqual(outcome['status'], 'completed', outcome)
+            self.assertFalse(remove.exists())
+            self.library.restore(outcome['result']['trash_id'])
+            self.assertEqual(keep.read_bytes(), remove.read_bytes())
+
+    def test_full_directory_reports_actual_duplicates_despite_catalog_mismatch(self):
+        self.library.scan('A')
+        path = Path(self.library.merge()['operations'][0]['destination'])
+        path.write_bytes(b'x' * path.stat().st_size)
+        other = path.with_name('another.png')
+        shutil.copy2(path, other)
+        client = self.app.test_client()
+        run = self.run_managed_scan(client, scope='managed')
+        result = client.get(self.url + '/scan-status', query_string={'result': run['job_id']}).json['result']
+        group, = result['groups']
+        self.assertEqual(group['sha'], digest(path))
+        self.assertTrue(all(not copy['ids'] for copy in group['copies']))
+        rows = self.files(client, run['job_id'])['files']
+        self.assertEqual({row['outcome'] for row in rows}, {'hash_mismatch', 'unverified'})
+
+    def test_scope_migration_preserves_source_runs_and_rejects_unknown_scope(self):
+        client = self.app.test_client()
+        with closing(sqlite3.connect(self.db / 'managed-duplicate-scan.sqlite')) as db:
+            db.executescript("""CREATE TABLE scan_runs(job_id TEXT PRIMARY KEY, started_at TEXT NOT NULL,
+                                status TEXT NOT NULL, count INTEGER NOT NULL);
+                                INSERT INTO scan_runs VALUES ('prior','2026-01-01','completed',0);
+                                CREATE TABLE scan_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);""")
+        self.assertEqual(client.get(self.url + '/scan-files').json['runs'][0]['scope'], 'sources')
+        self.assertEqual(self.run_managed_scan(client, scope='managed')['total'], 0)
+        self.assertEqual(client.get(self.url + '/scan-files').json['runs'][1]['scope'], 'sources')
+        self.assertEqual(client.post(self.url + '/scan', json=dict(scope='other'),
+                                    headers={'X-Photo-Browser': '1'}).status_code, 400)
 
     def test_text_archives_survive_cache_loss_and_repeat_export(self):
         keep, other = self.managed_pair()

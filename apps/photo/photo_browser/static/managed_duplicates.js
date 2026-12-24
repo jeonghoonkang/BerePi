@@ -1,6 +1,9 @@
 (() => {
   const missing = document.getElementById('managed-missing-search');
   const search = document.getElementById('managed-duplicates-search');
+  const allPhotos = document.getElementById('managed-duplicates-all');
+  const scopeLabel = scope => scope === 'managed' ? 'managed 전체' : '소스 간 동일 사진';
+  let resultScope = 'sources';
   const panel = document.getElementById('managed-duplicates-panel');
   const force = document.getElementById('managed-duplicates-force');
   const history = document.getElementById('managed-duplicates-history');
@@ -43,7 +46,7 @@
   }
 
   function busy(value) {
-    folders.inert = results.inert = missing.disabled = search.disabled = force.disabled = value;
+    folders.inert = results.inert = missing.disabled = search.disabled = allPhotos.disabled = force.disabled = value;
   }
 
   function element(tag, text) {
@@ -90,7 +93,8 @@
     const count = total == null ? '검사 대상 집계 중' :
       `확인 ${scan.processed.toLocaleString()}/${total.toLocaleString()}개` +
       (scan.status === 'completed' ? '' : ` (${percent}%)`);
-    return [scanStates[scan.status], count, `해시 계산 ${scan.hashed.toLocaleString()}개`,
+    return [scopeLabel(scan.scope), scanStates[scan.status], count,
+      scan.unique_size ? `크기 고유 ${scan.unique_size.toLocaleString()}개` : '', `해시 계산 ${scan.hashed.toLocaleString()}개`,
       `재사용 ${scan.reused.toLocaleString()}개`, scan.excluded ? `제외 ${scan.excluded.toLocaleString()}개` : '',
       scan.failed ? `오류 ${scan.failed.toLocaleString()}개` : '',
       change[scan.change], `${(scan.elapsed_ms / 1000).toLocaleString(undefined, {maximumFractionDigits: 2})}초`,
@@ -99,7 +103,8 @@
   }
 
   function fileRow(file) {
-    const outcome = {matched: 'DB 일치', hash_mismatch: '제외 · 해시 불일치', size_mismatch: '제외 · 크기 불일치',
+    const outcome = {matched: 'DB 일치', hash_mismatch: 'DB 해시 불일치', size_mismatch: 'DB 크기 불일치',
+      unique_size: '동일 크기 없음', unverified: 'DB 연결 미확인',
       unavailable: '제외 · 파일 없음 또는 부적합한 경로', failed: '검사 오류'};
     const method = {hashed: '해시 계산', reused: '해시 재사용'};
     const row = document.createElement('li');
@@ -118,10 +123,11 @@
     summary.append(line);
     detail.append(summary,
       element('div', '검사 시각 ' + new Date(file.checked_at).toLocaleString() +
-        ' · DB 크기 ' + file.expected_size.toLocaleString() + '바이트'),
-      element('div', 'DB 항목 ID ' + file.ids.join(', ')),
-      element('div', 'DB SHA-256 ' + file.expected_sha),
-      element('div', '확인 SHA-256 ' + (file.sha || '확인 불가')));
+        (file.size == null ? '' : ' · 검사 크기 ' + file.size.toLocaleString() + '바이트') +
+        (file.expected_size == null ? '' : ' · DB 크기 ' + file.expected_size.toLocaleString() + '바이트')),
+      element('div', 'DB 항목 ID ' + (file.ids.join(', ') || '미확인')),
+      element('div', 'DB SHA-256 ' + (file.expected_sha || '미확인')),
+      element('div', '확인 SHA-256 ' + (file.sha || (file.outcome === 'unique_size' ? '계산 생략' : '확인 불가'))));
     if (file.error) detail.append(element('div', file.error));
     row.append(detail);
     return row;
@@ -191,7 +197,7 @@
         runChoice.replaceChildren();
         for (const run of runs) {
           const option = element('option', new Date(run.started_at).toLocaleString() + ' · ' +
-            scanStates[run.status] + ' · ' + run.count.toLocaleString() + '개');
+            scopeLabel(run.scope) + ' · ' + scanStates[run.status] + ' · ' + run.count.toLocaleString() + '개');
           option.value = run.job_id;
           runChoice.append(option);
         }
@@ -254,11 +260,21 @@
       });
       const record = await api('/scan-status?result=' + encodeURIComponent(jobId));
       const {groups, folders, managed_root} = record.result;
+      resultScope = record.result.scope || 'sources';
       showHistory(record);
       renderFolders(folders, managed_root);
       results.replaceChildren();
-      for (const group of groups) results.append(render(group));
-      status.textContent = prefix + (groups.length ? '동일 사진 ' + groups.length.toLocaleString() + '개 그룹' :
+      let offset = 0;
+      const more = element('button', '다음 중복 그룹 보기');
+      function nextGroups() {
+        const batch = groups.slice(offset, offset + 100);
+        offset += batch.length;
+        for (const group of batch) results.append(render(group));
+        if (offset < groups.length) results.append(more);
+      }
+      more.onclick = () => { more.remove(); nextGroups(); };
+      nextGroups();
+      status.textContent = prefix + scopeLabel(resultScope) + ' · ' + managed_root + ' · ' + (groups.length ? '동일 사진 ' + groups.length.toLocaleString() + '개 그룹' :
         '현재 검사 대상에서 관리 사본이 여러 경로에 있는 동일 사진을 찾지 못했습니다.');
     } finally {
       progressBar.hidden = true;
@@ -288,7 +304,7 @@
       busy(true);
       try {
         const job = await api('/folder-trash', {
-          remove_folder: plan.remove_folder, keep_folder: plan.keep_folder, plan_id: plan.plan_id
+          scope: plan.scope, remove_folder: plan.remove_folder, keep_folder: plan.keep_folder, plan_id: plan.plan_id
         });
         const entry = await waitForJob(job.job_id, progress => {
           status.textContent = progress?.total ? `휴지통으로 이동 중 ${progress.processed}/${progress.total}` :
@@ -316,7 +332,7 @@
     busy(true);
     try {
       status.textContent = '선택한 경로의 중복 사본을 확인하고 있습니다…';
-      renderPlan(await api('/folder-preview', {remove_folder: option.remove_folder, keep_folder: option.keep_folder}));
+      renderPlan(await api('/folder-preview', {scope: resultScope, remove_folder: option.remove_folder, keep_folder: option.keep_folder}));
       status.textContent = '일괄 이동 미리보기를 확인하세요.';
     } catch (err) {
       status.textContent = err.message;
@@ -334,14 +350,20 @@
     remove.textContent = '선택한 사본 휴지통으로 이동';
     remove.disabled = true;
     const chosen = new Set();
+    const eligible = group.copies.filter(copy => copy.ids.length).length;
     for (const copy of group.copies) {
+      if (!copy.ids.length) {
+        box.append(element('p', copy.path + ' · DB 미등록 또는 일치 확인 불가 · 조회 전용'));
+        continue;
+      }
       const label = document.createElement('label');
       const check = document.createElement('input');
       check.type = 'checkbox';
+      check.disabled = eligible < 2;
       check.onchange = () => {
         if (check.checked) chosen.add(copy);
         else chosen.delete(copy);
-        remove.disabled = !chosen.size || chosen.size === group.copies.length;
+        remove.disabled = !chosen.size || chosen.size === eligible;
       };
       label.append(check, ' ' + copy.path + ' · DB 항목 ' + copy.ids.length + '개 ');
       const link = document.createElement('a');
@@ -358,7 +380,7 @@
           '\n선택한 관리 사본과 연결된 DB 항목을 휴지통으로 이동할까요? 소스 원본은 유지됩니다.')) return;
       busy(true);
       try {
-        const entry = await api('/trash', {sha: group.sha, copies});
+        const entry = await api('/trash', {scope: resultScope, sha: group.sha, copies});
         await load(entry.moved + '개 사본을 휴지통으로 이동했습니다. ');
       } catch (err) {
         status.textContent = err.message;
@@ -366,17 +388,18 @@
         busy(false);
       }
     };
-    box.append(remove);
+    if (eligible > 1) box.append(remove);
+    else box.append(element('p', '휴지통 이동에는 DB와 일치하는 사본이 두 장 이상 필요합니다.'));
     return box;
   }
 
-  async function load(prefix = '', full = false) {
+  async function load(prefix = '', full = false, scope = resultScope) {
     busy(true);
     renderFolders([]);
     results.replaceChildren();
-    status.textContent = prefix + '관리 사본의 내용을 확인하고 있습니다…';
+    status.textContent = prefix + scopeLabel(scope) + ' · 관리 사본의 내용을 확인하고 있습니다…';
     try {
-      const job = await api('/scan', {force: full});
+      const job = await api('/scan', {force: full, scope});
       await showScan(job.job_id, prefix);
     } catch (err) {
       status.textContent = prefix + err.message;
@@ -445,7 +468,8 @@
       busy(false);
     }
   };
-  search.onclick = () => load('', force.checked);
+  search.onclick = () => load('', force.checked, 'sources');
+  allPhotos.onclick = () => load('', force.checked, 'managed');
   new MutationObserver(restoreHistory).observe(panel, {attributes: true, attributeFilter: ['hidden']});
   restoreHistory();
 })();
