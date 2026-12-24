@@ -1,0 +1,24 @@
+<section id="merge-review" class="source-row" aria-labelledby="review-heading">
+  <div class="tools">
+    <h4 id="review-heading">병합 후 중복 검사와 원본 대조</h4>
+    <button type="button" id="review-refresh">최신 검사 불러오기</button>
+  </div>
+  <p id="review-status" role="status">병합을 마치면 관리 폴더 전체에서 동일한 사진·동영상을 찾습니다. 중복이 없으면 바로 소스와 대조합니다.</p>
+  <p id="review-scope"></p>
+  <div id="review-progress" hidden><progress max="100" aria-label="병합 후 검사 진행률"></progress><p></p></div>
+  <div id="review-choice" hidden>
+    <p>어떤 관리 사본을 휴지통으로 옮길까요? 선택하지 않은 파일은 이번 삭제에서 제외하고 그대로 둡니다. 그룹마다 검증된 사본을 하나 이상 남겨야 합니다.</p>
+    <p>선택한 경로에 연결된 DB 항목도 휴지통으로 이동합니다. 소스 원본은 유지되며 휴지통 탭에서 복원할 수 있습니다. DB 미등록·불일치 등 안전하게 분리할 수 없는 사본은 조회만 가능합니다.</p>
+    <div class="tools">
+      <button id="review-keep">모두 삭제에서 제외하고 대조</button>
+      <button id="review-trash" disabled>선택 사본 휴지통 이동 후 대조</button>
+      <span id="review-selection" role="status"></span>
+    </div>
+  </div>
+  <p id="review-warning" class="scan-warning" role="alert"></p>
+  <div id="review-views" class="tools"></div>
+  <div id="review-rows"></div>
+  <div id="review-pages" class="tools" hidden>
+    <button id="review-prev">이전</button><span id="review-page"></span><button id="review-next">다음</button>
+  </div>
+</section>

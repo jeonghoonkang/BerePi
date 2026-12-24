@@ -18,7 +18,7 @@ MIB = 1024 * 1024
 RECORD_ESTIMATE = 16384
 
 
-def local_media_files(library, source, check=None):
+def local_media_files(library, source, check=None, *, on_excluded=None):
     """Share source traversal rules between scanning and startup inventory."""
     root = library.local(source['root'])
     managed = library.local(library.config()['managed_root'])
@@ -41,6 +41,9 @@ def local_media_files(library, source, check=None):
                 resolved = library.local(path)
                 if not any(resolved.is_relative_to(folder) for folder in excluded):
                     yield resolved.as_uri(), {'path': str(resolved)}
+            elif on_excluded:
+                reason = '심볼릭 링크' if path.is_symlink() else '메타데이터 파일' if name.startswith('._') else '지원하지 않는 확장자'
+                on_excluded(str(path), reason)
         if not source.get('recursive', True):
             directories.clear()
 

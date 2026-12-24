@@ -31,6 +31,8 @@ def register_library(app, boundary, db):
     register_tree(app, library)
     from source_folders import SourceFolders
     source_folders = SourceFolders(library)
+    from merge_review import MergeReview
+    review = MergeReview(library)
     from access_control import register_access
     register_access(app, library.db)
     from retention import register_retention
@@ -129,7 +131,7 @@ def register_library(app, boundary, db):
 
     tracked_jobs = {'source_folder_sync', 'scan', 'merge', 'merge_preview', 'category_merge',
                     'category_merge_preview', 'category_merge_undo', 'location_scan', 'source_compare',
-                    'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup', 'managed_duplicate_scan'}
+                    'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup', 'managed_duplicate_scan', 'merge_review'}
     progress_jobs = tracked_jobs | {'download', 'duplicate_trash', 'duplicate_restore'}
 
     def launch(function, kind='verify', source_id=None, job_id=None, *, similar_resume=None):
@@ -140,7 +142,7 @@ def register_library(app, boundary, db):
                 raise ValueError('서버 재시작 또는 종료 중입니다. 새 작업을 시작할 수 없습니다.')
             active = [j for j in jobs.values() if j['status'] in {'queued', 'running', 'stopping'}]
             exclusive = {'source_path_repair', 'source_folder_sync', 'source_rename', 'source_update', 'source_cleanup', 'category_merge', 'category_merge_preview', 'category_merge_undo', 'location_scan', 'duplicate_db_preview', 'duplicate_db_cleanup', 'duplicate_db_undo', 'similar_scan'}
-            exclusive.update({'duplicate_trash', 'duplicate_restore', 'similar_remove', 'similar_restore',
+            exclusive.update({'merge_review', 'duplicate_trash', 'duplicate_restore', 'similar_remove', 'similar_restore',
                               'similar_cleanup', 'managed_duplicate_scan'})
             if (kind in exclusive and active) or any(j.get('kind') in exclusive for j in active):
                 raise ValueError('실행 중인 작업이 있습니다. 작업이 완료되거나 중지된 뒤 다시 시도하세요.')
@@ -403,7 +405,10 @@ def register_library(app, boundary, db):
     @app.post('/api/source-folders/sync')
     def sync_source_folders():
         path = str(source_folders.directory(body().get('root')))
-        return launch(lambda progress, stopped: source_folders.sync(path, progress, stopped), 'source_folder_sync')
+        def sync(progress, stopped):
+            result = source_folders.sync(path, progress, stopped)
+            return review.after_merge(result, progress, stopped, folders=True)
+        return launch(sync, 'source_folder_sync')
 
     @app.post('/api/sources/rename')
     def rename_source():
@@ -480,7 +485,7 @@ def register_library(app, boundary, db):
     def stop_scan(job_id):
         with guard:
             job = jobs.get(job_id)
-            if not job or job.get('kind') not in {'source_folder_sync', 'scan', 'merge', 'category_merge', 'location_scan', 'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup'}:
+            if not job or job.get('kind') not in {'source_folder_sync', 'scan', 'merge', 'merge_review', 'category_merge', 'location_scan', 'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup'}:
                 raise ValueError('중지할 스캔 또는 병합 작업이 없습니다.')
             if job['status'] in {'queued', 'running', 'stopping'}:
                 job['status'] = 'stopping'
@@ -701,7 +706,26 @@ def register_library(app, boundary, db):
             if source_id is not None and source_id != saved_source:
                 raise ValueError('이어하기는 기존 병합의 소스 범위를 변경할 수 없습니다.')
             source_id = saved_source
-        return launch(lambda progress, stopped: library.merge(values, False, progress, stopped, resume, source_id=source_id), 'merge', source_id)
+        def run_merge(progress, stopped):
+            result = library.merge(values, False, progress, stopped, resume, source_id=source_id)
+            return review.after_merge(result, progress, stopped)
+        return launch(run_merge, 'merge', source_id)
+
+    @app.get('/api/merge-review')
+    def merge_review():
+        return jsonify(review.page(request.args.get('view', 'groups'), int(request.args.get('offset', 0))))
+
+    @app.post('/api/merge-review/<token>')
+    def decide_merge_review(token):
+        data = body()
+        action, paths = data.get('action'), data.get('paths', [])
+        if (action not in ('exclude', 'trash') or not isinstance(paths, list)
+                or any(not isinstance(p, str) or not p for p in paths)
+                or len(set(paths)) != len(paths)
+                or (action == 'trash' and (not paths or data.get('confirm_trash') is not True))
+                or (action == 'exclude' and paths)):
+            raise ValueError('삭제할 관리 경로와 명시적 확인 또는 전체 삭제 제외를 선택하세요.')
+        return launch(lambda progress, stopped: review.decide(token, action, paths, progress, stopped), 'merge_review')
 
     @app.get('/api/merge-reports')
     def merge_reports():

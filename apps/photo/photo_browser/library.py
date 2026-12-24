@@ -1585,7 +1585,7 @@ class Library:
                 remember(self.db, 'merge_preview', source_id, report, plan_id=report['plan_id'])
         return report
 
-    def trash(self, ids, *, duplicates_only=False, progress=None, validated_selection=None):
+    def trash(self, ids, *, duplicates_only=False, progress=None, validated_selection=None, before_move=None):
         ids = set(ids)
         with self.writing():
             items = self.items()
@@ -1615,6 +1615,8 @@ class Library:
                 if not path.is_relative_to(root) or path.is_relative_to(root / '.trash'):
                     raise ValueError('관리 디렉토리 밖의 파일은 삭제할 수 없습니다.')
                 if not path.exists():
+                    if before_move:
+                        raise ValueError(f'선택한 사본이 사라졌습니다. {path}')
                     continue
                 target = root / '.trash' / entry['trash_id'] / path.relative_to(root)
                 if not target.resolve().is_relative_to(root / '.trash'):
@@ -1627,6 +1629,8 @@ class Library:
             try:
                 for position, move in enumerate(entry['moves'], 1):
                     path, target = Path(move['original']), Path(move['trash'])
+                    if before_move:
+                        before_move(path, target)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(path, target)
                     move['moved'] = True

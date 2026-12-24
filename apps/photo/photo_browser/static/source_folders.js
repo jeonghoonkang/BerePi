@@ -85,6 +85,7 @@
       do {
         status = await api(`api/jobs/${encodeURIComponent(jobId)}`);
         const progress = status.progress || {};
+        window.photoBrowserMergeReview?.showProgress(progress);
         el('source-folder-status').textContent = `${progress.folder_source_id || '대기'} · ` +
           `${progress.folder_processed || 0}/${progress.folder_total || 0}개 소스 · ` +
           `${progress.phase || status.status} · ${progress.processed || 0}/${progress.total || 0}개 파일`;
@@ -92,13 +93,15 @@
       } while (active.includes(status.status));
       const result = status.result;
       if (!result) throw new Error(status.error || '결과를 확인할 수 없습니다. 전체 작업 내역을 확인하세요.');
+      if (result.post_merge) await window.photoBrowserMergeReview?.load();
       await refresh(result.root);
       const sources = result.registration?.items || [];
       if (sources.length) await window.photoBrowserSourceUpdated(sources[0].source);
       const name = {completed: '스캔·병합 완료', stopped: '안전하게 중지됨', paused_low_space: '공간 부족으로 중지됨',
         blocked_low_space: '공간 부족으로 병합하지 못했습니다', failed: '오류가 있어 일부 소스를 완료하지 못했습니다'};
       el('source-folder-status').textContent = `${name[result.status] || result.status} · ${result.items.length}개 소스 처리 · 오류 ${result.error_count || 0}건. ` +
-        '추가 파일을 넣은 뒤 같은 버튼으로 다시 실행할 수 있습니다.' +
+        (result.post_merge?.stage === 'awaiting_choice' ? '월별 병합 복사 아래에서 중복 처리 방법을 선택하세요.' :
+          result.post_merge ? '월별 병합 복사 아래에서 원본 대조 결과를 확인하세요.' : '추가 파일을 넣은 뒤 같은 버튼으로 다시 실행할 수 있습니다.') +
         result.items.filter(item => item.error).map(item => `\n${item.source_id}: ${item.error}`).join('');
     } catch (error) { el('source-folder-status').textContent = error.message; }
     finally { jobId = null; lock(false); }

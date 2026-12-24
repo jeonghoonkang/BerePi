@@ -56,7 +56,7 @@ def scan_scope(data):
     return scope
 
 
-def catalog_copies(library, items, root, keys=None, only_sha=None, tick=None):
+def catalog_copies(library, items, root, keys=None, only_sha=None, tick=None, *, media_types=('image',)):
     """Only paths safe for the existing whole-record trash transaction."""
     copies = {}
     blocked = set()
@@ -74,7 +74,7 @@ def catalog_copies(library, items, root, keys=None, only_sha=None, tick=None):
         # The trash transaction acts on whole records. Only offer a path if
         # every reference can be moved together without affecting other copies.
         if (len(paths) != 1 or (keys is not None and key not in keys)
-                or (only_sha is not None and key[0] != only_sha) or item['media_type'] != 'image'
+                or (only_sha is not None and key[0] != only_sha) or item['media_type'] not in media_types
                 or not key[0] or key[1] is None
                 or item['lifecycle']['status'] != 'active'):
             blocked.update(paths)
@@ -113,8 +113,8 @@ def photo_path(root, path):
             and path.suffix.lower() in IMAGE_EXTENSIONS)
 
 
-def managed_inventory(root, tick):
-    """Walk the actual directory, including images absent from the catalog."""
+def managed_inventory(root, tick, *, extensions=IMAGE_EXTENSIONS, skip_metadata=False):
+    """Walk the actual directory, including media absent from the catalog."""
     sizes = {}
     pending = [root]
     while pending:
@@ -127,7 +127,8 @@ def managed_inventory(root, tick):
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name != '.trash':
                         pending.append(Path(entry.path))
-                elif entry.is_file(follow_symlinks=False) and photo_path(root, Path(entry.path)):
+                elif (entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in extensions
+                      and (not skip_metadata or not entry.name.startswith('._'))):
                     sizes[entry.path] = entry.stat(follow_symlinks=False).st_size
     return sizes
 

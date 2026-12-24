@@ -9,6 +9,7 @@ from library import atomic_json, now, read_json, uid
 
 JOBS = {
     'scan': ('sources', '소스 스캔'), 'merge': ('sources', '병합'),
+    'merge_review': ('sources', '병합 후 중복 처리·원본 대조'),
     'merge_preview': ('sources', '병합 미리보기'), 'source_folder_sync': ('sources', '폴더 동기화'),
     'source_rename': ('sources', '소스 ID 변경'), 'source_update': ('sources', '소스 분류 변경'),
     'source_path_check': ('source-health', '경로 점검'), 'source_path_find': ('source-health', '경로 검색'),

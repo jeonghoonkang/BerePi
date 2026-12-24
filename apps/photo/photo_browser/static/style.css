@@ -102,3 +102,13 @@ body{overflow-wrap:anywhere}.tools>*{min-width:0}.source-row{min-width:0}input,s
 @container (max-width:40rem){
   .managed-file-line>span:not(:first-child){display:block;width:100%;text-align:left}
 }
+
+#merge-review h4{margin:0}#review-status{color:#a4efc5;font-weight:bold}
+#merge-review small,#review-scope{display:block;color:#b5c4d6;margin:5px 0;line-height:1.55;white-space:pre-wrap}
+#review-progress progress{width:100%;accent-color:#a4efc5}
+#review-views{gap:4px}#review-views [aria-pressed=true]{background:#a4efc5;color:#10261b}
+#review-rows{max-height:32rem;overflow:auto}.review-row{padding:14px 6px;border-bottom:1px solid #394555}
+.review-row label{display:flex;align-items:baseline;gap:10px;margin:10px 0}.review-row input{accent-color:#ffbc96}
+#review-trash{color:#ffb5ac}#review-choice{border-left:3px solid #ffd38a;padding-left:16px}
+#review-status.review-problem{color:#ffbc96}
+#merge-review{overflow-wrap:anywhere}#review-choice[hidden],#review-pages[hidden]{display:none}

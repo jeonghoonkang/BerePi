@@ -25,6 +25,7 @@
   }
   el('merge-source').onchange = () => selectMergeSource(el('merge-source').value);
   function jobLabel(status) {
+    if (status.kind === 'merge_review') return '병합 후 중복 처리·원본 대조';
     if (status.kind === 'source_folder_sync') return '하위 폴더 새 파일 스캔·병합';
     if (status.kind?.startsWith('duplicate_db_')) return '중복 DB 항목 정리';
     if (status.kind === 'similar_remove') return '유사 사진 원본 삭제';
@@ -51,6 +52,8 @@
   const safe = fn => async (...args) => { try { await fn(...args); } catch (error) { notify(error.message); } };
   function make(tag, text, className) { const node = document.createElement(tag); if (text) node.textContent = text; if (className) node.className = className; return node; }
   function action(text, fn) { const node = make('button', text); node.type = 'button'; node.onclick = safe(fn); return node; }
+  const review = window.createMergeReview({api, job, el, make, action, safe});
+  window.photoBrowserMergeReview = review;
   function fileURL(mediaId, download = false, managed = managedOnly) {
     const params = new URLSearchParams();
     if (download) params.set('download', '1');
@@ -73,7 +76,7 @@
     document.querySelectorAll('.panel').forEach(panel => { panel.hidden = panel.id !== id; });
     document.querySelectorAll('[data-tab]').forEach(button => { button.setAttribute('aria-pressed', button.dataset.tab === id); });
   }
-  document.querySelectorAll('[data-tab]').forEach(button => { button.onclick = safe(async () => { tab(button.dataset.tab); if (['library-panel', 'managed-panel'].includes(button.dataset.tab)) { await facets(); offset = null; await load(); } if (button.dataset.tab === 'sources-panel') await loadMergeReports(); if (button.dataset.tab === 'trash-panel') await loadTrash(); if (button.dataset.tab === 'duplicates-panel') await loadDuplicates(); }); });
+  document.querySelectorAll('[data-tab]').forEach(button => { button.onclick = safe(async () => { tab(button.dataset.tab); if (['library-panel', 'managed-panel'].includes(button.dataset.tab)) { await facets(); offset = null; await load(); } if (button.dataset.tab === 'sources-panel') { await loadMergeReports(); await review.load(); } if (button.dataset.tab === 'trash-panel') await loadTrash(); if (button.dataset.tab === 'duplicates-panel') await loadDuplicates(); }); });
   function selection() { el('selection-count').textContent = `${chosen.size}개 선택`; }
   async function facets() {
     const values = await api('api/facets');
@@ -472,6 +475,13 @@
       else { const link = make('a', '선택 파일 ZIP 다운로드'); link.href = `api/downloads/${encodeURIComponent(status.result.download_id)}`; link.download = ''; link.target = '_blank'; link.rel = 'noopener'; card.reports.append(link); }
     }
     const summary = jobSummary(status);
+    const post = status.result?.post_merge;
+    if (post) {
+      if (post.stage === 'awaiting_choice') summary.push('병합 직후 중복 ' + post.group_count + '그룹 발견 · 병합 후 검사에서 처리 방법 선택');
+      else if (post.counts) summary.push('원본 대조 ' + post.counts.checked + '개 · 다른 경로 보존 ' + post.counts.alternate +
+        '개 · 누락 ' + post.counts.missing + '개 · 오류 ' + post.counts.error + '건 · 삭제 제외 ' + (post.excluded_copies || 0) + '개');
+      else summary.push(post.error || '원본 대조 미완료');
+    }
     card.changes.hidden = !summary.length;
     card.changesList.replaceChildren(...summary.map(line => make('li', line)));
     card.title.textContent = `${status.kind === 'source_rename' ? '소스 ID 변경 · ' + status.source_id : jobLabel(status)} · ${stateNames[status.status] || status.status}`;
@@ -479,15 +489,20 @@
       card.title.textContent += ` · ${status.status === 'completed' ? '완료' : '종료'}: ${window.photoBrowserJobRecords.formatTime(status.finished_at)}`;
     }
     card.text.textContent = status.kind === 'source_folder_sync' ? `하위 소스 ${p?.folder_source_id || ''} · ${p?.folder_processed ?? p?.items?.length ?? 0}/${p?.folder_total ?? p?.registration?.items?.length ?? 0}개 · ${p?.phase || ''} · ${p?.processed || 0}/${p?.total || 0}개 파일` : ['merge', 'merge_preview'].includes(status.kind) ? mergeProgress(p) : status.kind === 'download' ? `ZIP 준비: ${p?.processed ?? p?.file_count ?? 0}/${p?.total ?? p?.file_count ?? 0}개` : status.kind === 'scan' ? progressText(p) : '결과는 아래 작업 결과에 표시합니다.';
-    card.bar.hidden = !['scan', 'merge', 'merge_preview', 'download'].includes(status.kind);
-    if (status.kind === 'download' && status.result?.download_id) card.bar.value = 100;
+    if (review.phases[p?.phase]) {
+      card.text.textContent = review.phases[p.phase] + ' · ' + (p.processed || 0) + (p.total ? ' / ' + p.total : '') + '개';
+      if (activeStates.includes(status.status)) review.showProgress(p);
+    }
+    card.bar.hidden = !['merge_review', 'scan', 'merge', 'merge_preview', 'download'].includes(status.kind);
+    if (review.phases[p?.phase] && p.total) card.bar.value = p.processed * 100 / p.total;
+    else if (status.kind === 'download' && status.result?.download_id) card.bar.value = 100;
     else if (p?.inventory_complete || (['merge', 'merge_preview', 'download'].includes(status.kind) && p?.total !== undefined)) card.bar.value = p?.percent ?? 0; else card.bar.removeAttribute('value');
     card.file.textContent = jobFileText(status, p);
     card.file.style.whiteSpace = 'pre-wrap';
     const disk = p?.disk;
     const spaceText = p?.disk_space ? `신규 복사 ${(p.disk_space.copy_bytes / 1073741824).toFixed(2)} GiB · DB 예상 증가 ${(p.disk_space.db_estimated_bytes / 1073741824).toFixed(2)} GiB\n` + p.disk_space.volumes.map(v => `${v.path}: 여유 ${(v.free_bytes / 1073741824).toFixed(2)} GiB / 필요 ${(v.required_bytes / 1073741824).toFixed(2)} GiB (여유 기준 포함)`).join('\n') : '';
     card.warning.textContent = [spaceText, p?.warning || status.result?.warning || status.warning || status.error, disk ? `DB 여유 ${(disk.free_bytes / 1048576).toFixed(0)} MiB / 예상 필요 ${(disk.required_bytes / 1048576).toFixed(0)} MiB` : ''].filter(Boolean).join('\n');
-    card.stop.hidden = !['source_folder_sync', 'scan', 'merge'].includes(status.kind) || !activeStates.includes(status.status);
+    card.stop.hidden = !['merge_review', 'source_folder_sync', 'scan', 'merge'].includes(status.kind) || !activeStates.includes(status.status);
     card.stop.disabled = status.status === 'stopping';
     card.mergeId = p?.merge_id;
     card.resume.hidden = status.kind !== 'merge' || !card.mergeId || !['stopped', 'interrupted', 'failed'].includes(status.status);
@@ -506,6 +521,11 @@
         }
         if (activeStates.includes(status.status)) await new Promise(resolve => setTimeout(resolve, 1000));
       } while (activeStates.includes(status.status));
+      if (status.result?.post_merge || status.kind === 'merge_review') {
+        await review.load();
+        const problem = status.error || status.result?.post_merge?.error;
+        if (problem) el('review-warning').textContent = problem;
+      }
       el('job-result').textContent = JSON.stringify(status.result || status.error || status.warning, null, 2);
       if (status.result?.settings) {
         el('merge-settings').textContent = '병합에 적용된 설정 · 경로 확인\n' + JSON.stringify({
@@ -523,7 +543,9 @@
       if (status.result?.history_scope) await loadJobs();
       if (status.kind === 'merge') await loadMergeReports();
       if (!el('library-panel').hidden || !el('managed-panel').hidden) { await facets(); await load(); }
-      notify(warning || (status.status === 'stopped' ? '작업을 중지하고 저장했습니다. 이어하기로 재개할 수 있습니다.' : '작업이 완료되었습니다. 결과의 오류 항목도 확인하세요.'));
+      const post = status.result?.post_merge;
+      notify(post ? (post.stage === 'awaiting_choice' ? '관리 폴더 안에 중복이 있습니다. 병합 후 검사에서 처리 방법을 선택하세요.' :
+        post.ok ? '병합 후 원본 대조를 마쳤습니다.' : '병합 후 검사에서 누락·오류 또는 중단 내용을 확인하세요.') : warning || (status.status === 'stopped' ? '작업을 중지하고 저장했습니다. 이어하기로 재개할 수 있습니다.' : '작업이 완료되었습니다. 결과의 오류 항목도 확인하세요.'));
     })();
     watchers.set(id, watching);
     watching.finally(() => watchers.delete(id)).catch(() => {});
@@ -731,7 +753,7 @@
   });
   el('merge-run').onclick = safe(async () => {
     const scope = mergeScopeData();
-    if (confirm(`${scope.source_id ? '소스 ' + scope.source_id + '의 스캔된 활성 파일만' : '전체 소스의 활성 파일 (기존 소스 포함)을'} 월별 관리 디렉토리에 병합 복사합니까?`))
+    if (confirm(`${scope.source_id ? '소스 ' + scope.source_id + '의 스캔된 활성 파일만' : '전체 소스의 활성 파일 (기존 소스 포함)을'} 월별 관리 디렉토리에 병합 복사합니까?\n이후 관리 폴더 전체의 중복과 원본을 대조합니다. 새 검사로 이전 검사 목록을 교체합니다. 중복 삭제는 별도 확인을 받습니다.`))
       await job('api/merge', {preview: false, ...scope});
   });
   el('verify-selected').onclick = safe(() => job('api/verify', {ids: selected(), full: true}));
@@ -901,6 +923,6 @@
     await loadConfig();
     if (!jobsPage && !sourcesOnly) { await facets(); await load(); }
     await loadJobs();
-    if (!jobsPage) await loadMergeReports();
+    if (!jobsPage) { await loadMergeReports(); await review.load(); }
   })();
 })();
