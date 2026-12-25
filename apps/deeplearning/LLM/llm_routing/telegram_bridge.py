@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from telegram_history import TelegramHistory
 from attachment_inputs import MAX_BYTES
-from memory_commands import is_memory_command, RECALL_COMMANDS
+from memory_commands import is_memory_command, RECALL_COMMANDS, REMEMBER_COMMAND
 
 OCR_WAIT_SECONDS = 60
 OCR_CHOICES = {"ocr 실행": True, "네": True, "예": True, "yes": True,
@@ -699,6 +699,8 @@ class TelegramBridge:
     def _acknowledge_memory(self, config: dict[str, Any], message: dict[str, Any], history_id: str, text: str) -> None:
         response = ('기억 내용을 확인 중입니다. 잠시 기다려 주세요. 확인 후 다시 회신하겠습니다.'
                     if text in RECALL_COMMANDS else
+                    '기억하겠습니다. 저장 중이니 잠시 기다려 주세요. 완료 후 다시 회신하겠습니다.'
+                    if REMEMBER_COMMAND.fullmatch(text) else
                     '기억 명령을 접수했습니다. 처리 중이니 잠시 기다려 주세요. 결과는 완료 후 다시 회신하겠습니다.')
         self._update_message(history_id, acknowledgement=response, acknowledgement_status='pending',
                              acknowledgement_error='')

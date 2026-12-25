@@ -282,6 +282,8 @@ class TelegramBridgeTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.poll(self.update(command, index))
                 self.assertEqual(len(self.sent), index * 2)
+                if command.startswith('기억해'):
+                    self.assertIn('기억하겠습니다', self.sent[-2]['text'])
                 if '기억내용' in command or '기억 내용' in command:
                     self.assertIn('기억 내용을 확인 중입니다', self.sent[-2]['text'])
                 self.assertIn('라우터 IP:', self.sent[-2]['text'])
