@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import datetime as dt
 import email.utils
 import html
@@ -40,6 +41,7 @@ from telegram_bridge import TelegramBridge
 from server_restart import RestartManager
 from types import SimpleNamespace
 from attachment_inputs import prepare_attachments
+from pdf_summary import plan_pdf_summary, summarize_pdf
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -1950,7 +1952,7 @@ def dispatch_prompt_to_target(
     )
     if wait_timeout < backend_timeout:
         raise ValueError("request_timeout must be greater than or equal to timeout.")
-    job_payload = dict(payload)
+    job_payload = copy.copy(payload)
     job_payload["timeout"] = backend_timeout
     job_payload["request_timeout"] = wait_timeout
     job = PromptJob(target=target, payload=job_payload, client=client)
@@ -2067,6 +2069,11 @@ def route_prompt(
         if local["memory"].get("requires_summary"):
             return summarize_memory_response(handler, payload, local, selected_target)
         return local
+    pdf_plan = plan_pdf_summary(payload)
+    if pdf_plan:
+        result = summarize_pdf(payload, pdf_plan, lambda chunk: route_prompt(handler, chunk, selected_target))
+        result.update(dispatch_count_fields(result['llm_dispatch_count']))
+        return result
     payload = with_memory_context(payload, MEMORY_DB_PATH)
     initial_target = selected_target or choose_target(payload)
     candidates = (
@@ -3609,7 +3616,7 @@ INDEX_HTML = """<!doctype html>
       <p>사용자 등록 전 질문은 등록 안내를 회신합니다. 허용되지 않은 채팅과 봇을 호출하지 않은 그룹 메시지는 웹에 제외 사유를 표시합니다.</p>
       <p>LLM 오류는 같은 채팅으로 회신합니다. Telegram 연결·전송 장애로 회신이 불가능하면 웹 오류와 전송 상태를 확인하세요.</p>
       <p>같은 토큰을 사용하는 기존 봇 프로세스는 중지해야 합니다. webhook이 있으면 연결 확인에 표시되며 자동으로 해제하지 않습니다.</p>
-      <p>지원 입력: 텍스트·기억 명령·PDF·HWPX·이미지·UTF-8 텍스트 파일. 파일 전송 후 <code>OCR 실행</code> 또는 <code>아니오</code>로 답하세요. 60초 동안 응답이 없으면 OCR 지시 없이 원래 요청을 처리합니다. <code>취소</code>로 파일 요청을 취소할 수 있습니다. 파일은 최대 20 MiB, PDF는 최대 20페이지입니다. 봇의 <code>/id</code>에 표시되는 기억 ID를 기억 탭에 입력하면 같은 목록을 볼 수 있습니다.</p>
+      <p>지원 입력: 텍스트·기억 명령·PDF·HWPX·이미지·UTF-8 텍스트 파일. 파일 전송 후 <code>OCR 실행</code> 또는 <code>아니오</code>로 답하세요. 60초 동안 응답이 없으면 OCR 지시 없이 원래 요청을 처리합니다. <code>취소</code>로 파일 요청을 취소할 수 있습니다. 파일은 최대 20 MiB, PDF가 20페이지를 넘으면 자동 분할 후 전체를 요약합니다. 봇의 <code>/id</code>에 표시되는 기억 ID를 기억 탭에 입력하면 같은 목록을 볼 수 있습니다.</p>
     </div>
   </section>
   <section id="ocr">

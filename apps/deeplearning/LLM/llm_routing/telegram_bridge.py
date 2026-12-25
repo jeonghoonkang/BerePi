@@ -610,7 +610,7 @@ class TelegramBridge:
             f'파일: {name}\nOCR을 실행할까요? \'OCR 실행\' 또는 \'아니오\'로 회신해 주세요.\n'
             'OCR 실행: 이미지·PDF의 글자를 읽는 지시를 추가합니다.\n'
             '아니오 또는 60초 동안 응답 없음: OCR 지시 없이 원래 요청과 파일을 처리합니다.\n'
-            '취소: 파일 요청을 취소합니다. PDF는 최대 20페이지, 파일은 최대 20 MiB입니다.')
+            '취소: 파일 요청을 취소합니다. 파일은 최대 20 MiB이며, PDF가 20페이지를 넘으면 자동 분할 후 전체를 요약합니다.')
         pending = self._pending_reply(message, history_id, response)
         pending['final_status'] = 'awaiting_ocr'
         return pending
