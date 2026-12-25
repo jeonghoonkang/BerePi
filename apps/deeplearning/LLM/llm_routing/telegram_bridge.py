@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+from telegram_history import TelegramHistory
 
 
 class TelegramAPIError(RuntimeError):
@@ -80,7 +81,8 @@ def split_reply(text: str, limit: int = 3800) -> list[str]:
 
 class TelegramBridge:
     def __init__(self, config_path: Path, state_path: Path,
-                 route: Callable[[dict[str, Any]], dict[str, Any]]):
+                 route: Callable[[dict[str, Any]], dict[str, Any]], *,
+                 history_path: Path | None = None, identity: Callable[[], dict[str, Any]] | None = None):
         self.config_path, self.state_path, self.route = config_path, state_path, route
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -88,6 +90,12 @@ class TelegramBridge:
         self._thread: threading.Thread | None = None
         self._bot_token, self._username = '', ''
         self._bot_id = ''
+        self._bot_name = ''
+        self.history = TelegramHistory(history_path or state_path.with_name(state_path.stem + '.messages.json'), atomic_json)
+        self._identity = identity or (lambda: {'ip': os.getenv('LLM_ROUTING_TELEGRAM_REPLY_IP') or '확인 불가', 'port': 0})
+        self._identity_cache: dict[str, Any] = {}
+        self._identity_checked = 0.0
+        self._history_reconciled_bot = ''
         self._runtime = {'status': 'disabled', 'last_error': '', 'received': 0, 'replied': 0,
                          'rejected': 0, 'last_activity': '', 'bot_username': ''}
 
@@ -106,21 +114,36 @@ class TelegramBridge:
                 raise ValueError('저장된 요청 제한 시간은 10~1800초여야 합니다.')
             return config
 
-    def safe_error(self, error: BaseException, token: str = '') -> str:
-        message = str(error)
+    def redact(self, message: str, token: str = '') -> str:
         for secret in (token, self._bot_token):
             if secret:
                 message = message.replace(secret, '[redacted]')
-        return re.sub(r'\b\d+:[A-Za-z0-9_-]{20,}', '[redacted]', message)[:600]
+        return re.sub(r'\b\d+:[A-Za-z0-9_-]{20,}', '[redacted]', message)
+
+    def safe_error(self, error: BaseException, token: str = '') -> str:
+        return self.redact(str(error) or type(error).__name__, token)[:600]
+
+    def router_identity(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._identity_cache or time.monotonic() - self._identity_checked > 60:
+                try:
+                    self._identity_cache = self._identity()
+                except OSError:
+                    self._identity_cache = {'ip': '확인 불가', 'port': 0}
+                self._identity_checked = time.monotonic()
+            return dict(self._identity_cache)
 
     def status(self) -> dict[str, Any]:
         config = self.settings()
+        identity = self.router_identity()
         with self._lock:
             return {key: config[key] for key in ('enabled', 'allowed_user_ids', 'allowed_chat_ids',
                      'target_id', 'model', 'request_timeout')} | {
                 'token_configured': bool(config['bot_token']),
                 'id_only': not bool(config['allowed_user_ids']),
                 'running': bool(self._thread and self._thread.is_alive() and config['enabled']),
+                'router_ip': identity.get('ip', '확인 불가'), 'router_port': identity.get('port', 0),
+                'history_revision': self.history.revision,
                 **self._runtime,
             }
 
@@ -179,7 +202,7 @@ class TelegramBridge:
         bot = self.api(config['bot_token'], 'getMe')
         webhook = self.api(config['bot_token'], 'getWebhookInfo')
         with self._lock:
-            self._runtime.update(bot_username=bot.get('username', ''), last_error='')
+            self._runtime.update(bot_username=bot.get('username', ''), bot_name=bot.get('first_name', ''), last_error='')
         return {'ok': True, 'bot_username': bot.get('username', ''), 'bot_id': bot.get('id'),
                 'webhook_configured': bool(webhook.get('url')),
                 'message': '연결 성공. 기존 webhook을 해제한 뒤 시작하세요.' if webhook.get('url') else '연결 성공'}
@@ -252,8 +275,12 @@ class TelegramBridge:
         if self._bot_token != token:
             bot = self.api(token, 'getMe')
             self._bot_token, self._bot_id, self._username = token, str(bot['id']), bot.get('username', '')
-            self._set_runtime(bot_username=self._username)
+            self._bot_name = bot.get('first_name') or self._username
+            self._set_runtime(bot_username=self._username, bot_name=self._bot_name)
         state = self._state(self._bot_id)
+        if self._history_reconciled_bot != self._bot_id:
+            self.history.interrupt_unfinished(self._bot_id, (state.get('pending') or {}).get('history_id', ''))
+            self._history_reconciled_bot = self._bot_id
         if state.get('pending'):
             self._deliver(config, state)
             return
@@ -282,9 +309,16 @@ class TelegramBridge:
         current = self.settings()
         if ((pending.get('authorized_request') and pending.get('user_id') not in current['allowed_user_ids'])
                 or (current['allowed_chat_ids'] and str(pending['chat_id']) not in current['allowed_chat_ids'])):
+            self._update_message(pending.get('history_id', ''), status='rejected', delivery_status='cancelled',
+                                 delivery_error='허용 목록이 변경되어 전송하지 않았습니다.')
             state['pending'] = None
             atomic_json(self.state_path, state)
             return
+        if not pending.get('formatted'):
+            pending['parts'] = self._reply_parts(''.join(pending['parts'][pending['next']:]))
+            pending['next'] = 0
+            pending['formatted'] = True
+            atomic_json(self.state_path, state)
         payload = {'chat_id': pending['chat_id'], 'text': pending['parts'][pending['next']],
                    'link_preview_options': {'is_disabled': True}}
         if pending.get('thread_id'):
@@ -294,6 +328,10 @@ class TelegramBridge:
         try:
             self.api(config['bot_token'], 'sendMessage', payload)
         except TelegramAPIError as exc:
+            error = self.safe_error(exc, config['bot_token'])
+            self._update_message(pending.get('history_id', ''), delivery_status='retrying' if exc.code not in {400, 403} else 'failed',
+                                 delivery_error=error)
+            self._set_runtime(last_error=error)
             if exc.code not in {400, 403}:
                 raise
             # A blocked bot / deleted chat must not stall every other conversation.
@@ -302,27 +340,99 @@ class TelegramBridge:
             self._set_runtime(status='error', last_error=self.safe_error(exc, config['bot_token']))
             return
         pending['next'] += 1
+        complete = pending['next'] >= len(pending['parts'])
+        self._update_message(pending.get('history_id', ''),
+                             status=pending.get('final_status', 'error' if pending.get('error') else 'replied') if (complete or pending.get('error')) else 'replying',
+                             delivery_status='sent' if complete else 'partial', delivery_error='')
         if pending['next'] >= len(pending['parts']):
             state['pending'] = None
         atomic_json(self.state_path, state)
         with self._lock:
             self._runtime['replied'] += 1
-            self._runtime.update(status='polling', last_error='')
+            self._runtime.update(status='polling', last_error=pending.get('error', ''))
+
+    def _update_message(self, history_id: str, **fields: Any) -> None:
+        fields = {key: self.redact(value)[:8000] if isinstance(value, str) else value
+                  for key, value in fields.items()}
+        self.history.update(history_id, **fields)
+
+    def _record_message(self, update: dict[str, Any]) -> str:
+        message = update.get('message') or {}
+        user, chat = message.get('from') or {}, message.get('chat') or {}
+        if not user.get('id') or not chat.get('id'):
+            return ''
+        history_id = f"{self._bot_id}:{update['update_id']}"
+        attachments = [key for key in ('photo', 'document', 'audio', 'voice', 'video', 'sticker') if message.get(key)]
+        text = str(message.get('text') or message.get('caption') or
+                   ('[첨부: ' + ', '.join(attachments) + ']' if attachments else '[텍스트 없음]'))
+        self.history.record({
+            'id': history_id, 'update_id': update['update_id'], 'message_id': message.get('message_id'),
+            'received_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'user_id': str(user['id']), 'user_name': self.redact(str(user.get('username') or
+                ' '.join(str(user.get(key) or '') for key in ('first_name', 'last_name')).strip() or user['id']))[:200],
+            'chat_id': str(chat['id']), 'chat_title': self.redact(str(chat.get('title') or chat.get('type') or ''))[:200],
+            'thread_id': message.get('message_thread_id', 0), 'bot_username': self._username,
+            'bot_name': self.redact(self._bot_name), 'text': self.redact(text)[:8000],
+            'text_truncated': len(text) > 8000, 'status': 'received', 'response': '', 'error': '',
+            'delivery_status': '', 'delivery_error': '',
+        })
+        return history_id
+
+    def _reply_parts(self, response: str, metadata: dict[str, Any] | None = None) -> list[str]:
+        metadata = metadata or {}
+        identity = self.router_identity()
+        def address(host: str, port: Any) -> str:
+            host = str(host)[:200]
+            if ':' in host and not host.startswith('['):
+                host = '[' + host + ']'
+            return f'{host}:{port}' if port else host
+        router = address(str(identity.get('ip') or '확인 불가'), identity.get('port'))
+        username = self._username or self._runtime.get('bot_username') or ''
+        name = self._bot_name or self._runtime.get('bot_name') or ''
+        bot = (f'{name[:100]} (@{username})' if name and name != username else f'@{username}') if username else (name[:100] or '이름 확인 전')
+        lines = [f'라우터 IP: {router}', f'봇: {bot}']
+        if metadata.get('target_host'):
+            lines.append('LLM 주소: ' + address(metadata['target_host'], metadata.get('target_port')))
+        header = self.redact('\n'.join(lines))
+        budget = 3800 - len(header.encode('utf-16-le')) // 2 - 40
+        chunks = split_reply(self.redact(response), max(128, budget))
+        return [header + (f' [{i}/{len(chunks)}]' if len(chunks) > 1 else '') + '\n\n' + chunk
+                for i, chunk in enumerate(chunks, 1)]
+
+    def _pending_reply(self, message: dict[str, Any], history_id: str, response: str, *,
+                       error: str = '', authorized_request: bool = True,
+                       metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        identity = self.router_identity()
+        metadata = metadata or {}
+        self._update_message(history_id, response=response, response_truncated=len(response) > 8000,
+            status='error' if error else 'reply_pending', error=error, delivery_status='pending',
+            router_ip=identity.get('ip', ''), router_port=identity.get('port', 0),
+            target_host=metadata.get('target_host', ''), target_port=metadata.get('target_port', 0),
+            model=metadata.get('model', ''))
+        return {'chat_id': message['chat']['id'], 'thread_id': message.get('message_thread_id'),
+                'reply_to': message.get('message_id'), 'user_id': str(message['from']['id']),
+                'authorized_request': authorized_request, 'history_id': history_id, 'error': self.redact(error),
+                'final_status': 'error' if error else 'replied',
+                'formatted': True, 'parts': self._reply_parts(response, metadata), 'next': 0}
 
     def process_update(self, config: dict[str, Any], update: dict[str, Any]) -> dict[str, Any] | None:
         message = update.get('message') or {}
         user, chat = message.get('from') or {}, message.get('chat') or {}
+        history_id = self._record_message(update)
         if not user.get('id') or not chat.get('id') or user.get('is_bot'):
+            self._update_message(history_id, status='ignored', error='봇 또는 발신자 정보 없는 메시지')
             return None
         user_id, chat_id = str(user['id']), str(chat['id'])
         if config['allowed_chat_ids'] and chat_id not in config['allowed_chat_ids']:
+            self._update_message(history_id, status='rejected', error='허용되지 않은 채팅입니다.')
+            with self._lock:
+                self._runtime['rejected'] += 1
             return None
-        text = str(message.get('text') or '').strip()
-        if not text:
-            return None
+        text = str(message.get('text') or message.get('caption') or '').strip()
         if text.startswith('/') and '@' in text.split()[0]:
             command_name, addressed_to = text.split()[0].split('@', 1)
             if addressed_to.lower() != self._username.lower():
+                self._update_message(history_id, status='ignored', error='다른 봇에 보낸 명령입니다.')
                 return None
             text = command_name + text[len(text.split()[0]):]
             addressed_command = True
@@ -335,6 +445,7 @@ class TelegramBridge:
             elif addressed_command:
                 pass
             elif str((message.get('reply_to_message') or {}).get('from', {}).get('id', '')) != self._bot_id:
+                self._update_message(history_id, status='ignored', error='그룹에서 봇 멘션 또는 답장으로 요청하세요.')
                 return None
         command, _, argument = text.partition(' ')
         command = command.lower()
@@ -342,36 +453,56 @@ class TelegramBridge:
         if command in {'/id', '/start', '/help'}:
             response = (f'Telegram 사용자 ID: {user_id}\n채팅 ID: {chat_id}\n기억 ID: {owner}\n\n'
                         '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
+                        '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
                         '질문을 입력하거나 /ask 질문을 보내세요.\n'
                         '기억해 내용 · 기억내용 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
-        elif user_id not in config['allowed_user_ids']:
+            return self._pending_reply(message, history_id, response, authorized_request=False)
+        if user_id not in config['allowed_user_ids']:
             with self._lock:
                 self._runtime['rejected'] += 1
-            return None
-        else:
-            if command == '/ask':
-                text = argument.strip()
-            elif command.startswith('/'):
-                return {'chat_id': chat['id'], 'thread_id': message.get('message_thread_id'),
-                        'parts': ['/ask 질문 또는 일반 텍스트를 보내세요. 사용법: /help'], 'next': 0}
-            if not text:
-                return None
-            self._set_runtime(status='generating', last_activity=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-            with self._lock:
-                self._runtime['received'] += 1
-            payload = {'prompt': text, 'user_id': owner, 'client_id': owner,
-                       'timeout': config['request_timeout']}
-            if config['target_id']:
-                payload['target_id'] = config['target_id']
-            if config['model']:
-                payload['model'] = config['model']
-            try:
-                result = self.route(payload)
-                response = str(result.get('response') or '응답 내용이 없습니다.')
-            except Exception as exc:
-                response = 'LLM 요청을 처리하지 못했습니다: ' + self.safe_error(exc, config['bot_token'])
-                self._set_runtime(last_error=self.safe_error(exc, config['bot_token']))
-        return {'chat_id': chat['id'], 'thread_id': message.get('message_thread_id'),
-                'reply_to': message.get('message_id'), 'user_id': user_id,
-                'authorized_request': command not in {'/id', '/start', '/help'},
-                'parts': split_reply(response), 'next': 0}
+            error = f'허용되지 않은 사용자입니다. 사용자 ID {user_id}를 웹 텔레그램 탭의 허용 목록에 등록하세요.'
+            pending = self._pending_reply(message, history_id, '요청 오류: ' + error,
+                                          error=error, authorized_request=False)
+            self._update_message(history_id, status='rejected')
+            pending['final_status'] = 'rejected'
+            return pending
+        if not message.get('text'):
+            error = '현재 텍스트 메시지를 지원합니다. 첨부 대신 질문을 텍스트로 보내세요.'
+            return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
+        if command == '/ask':
+            text = argument.strip()
+        elif command.startswith('/'):
+            error = '알 수 없는 명령입니다. /ask 질문 또는 일반 텍스트를 보내세요. 사용법: /help'
+            return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
+        if not text:
+            error = '/ask 뒤에 질문 내용을 입력하세요.'
+            return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
+        self._set_runtime(status='generating', last_activity=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        self._update_message(history_id, status='processing')
+        with self._lock:
+            self._runtime['received'] += 1
+        payload = {'prompt': text, 'user_id': owner, 'client_id': owner, 'timeout': config['request_timeout']}
+        if config['target_id']:
+            payload['target_id'] = config['target_id']
+        if config['model']:
+            payload['model'] = config['model']
+        metadata: dict[str, Any] = {}
+        error = ''
+        try:
+            result = self.route(payload)
+            if not isinstance(result, dict):
+                raise RuntimeError('LLM 응답 형식이 올바르지 않습니다.')
+            metadata = result
+            if result.get('ok') is False or (result.get('error') and not result.get('response')):
+                raise RuntimeError(str(result.get('error') or 'LLM 요청 실패'))
+            response = str(result.get('response') or '')
+            if not response.strip():
+                raise RuntimeError('LLM이 빈 응답을 반환했습니다.')
+        except Exception as exc:
+            error = self.safe_error(exc, config['bot_token'])
+            response = 'LLM 요청을 처리하지 못했습니다: ' + error
+            target = getattr(exc, 'target', None)
+            if target is not None:
+                metadata = {'target_host': target.host, 'target_port': target.port, 'model': target.model}
+            self._set_runtime(last_error=error)
+        return self._pending_reply(message, history_id, response, error=error, metadata=metadata)

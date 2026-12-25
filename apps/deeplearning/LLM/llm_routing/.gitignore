@@ -16,4 +16,6 @@ reliable_layer/data/
 telegram_settings.json
 telegram_state.json
 telegram_state.json.poll.lock
+telegram_messages.json
+telegram_state.messages.json
 .telegram-*

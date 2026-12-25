@@ -2032,6 +2032,14 @@ def get_restart_manager() -> RestartManager:
         return RESTART_MANAGER
 
 
+def telegram_router_identity() -> dict[str, Any]:
+    address = os.getenv("LLM_ROUTING_TELEGRAM_REPLY_IP", "").strip()
+    if not address:
+        network = local_network_info()
+        address = network.get("primary_ip") or next(iter(network.get("ipv4_addresses") or []), "")
+    return {"ip": address or (HOST if HOST not in {"0.0.0.0", "::", ""} else "확인 불가"), "port": PORT}
+
+
 def get_telegram_bridge() -> TelegramBridge:
     global TELEGRAM_BRIDGE
     with STATE_LOCK:
@@ -2040,6 +2048,8 @@ def get_telegram_bridge() -> TelegramBridge:
                 Path(os.getenv("LLM_ROUTING_TELEGRAM_CONFIG", APP_DIR / "telegram_settings.json")),
                 Path(os.getenv("LLM_ROUTING_TELEGRAM_STATE", APP_DIR / "telegram_state.json")),
                 lambda payload: route_prompt(SimpleNamespace(headers={}, client_address=("telegram", 0)), payload),
+                history_path=Path(os.getenv("LLM_ROUTING_TELEGRAM_HISTORY", APP_DIR / "telegram_messages.json")),
+                identity=telegram_router_identity,
             )
         return TELEGRAM_BRIDGE
 
@@ -3271,6 +3281,7 @@ INDEX_HTML = """<!doctype html>
     #memory .test-toolbar input { flex:1; min-width:180px; width:auto; }
     #memory_result { min-height:0; max-height:320px; }
     #memory_result:empty { display:none; }
+    .telegram-message-content { max-height:240px; overflow:auto; margin:8px 0; }
     .test-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:12px; }
     .test-output { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; margin-top:12px; }
     .response-media { display:block; margin:12px 0; }
@@ -3550,13 +3561,31 @@ INDEX_HTML = """<!doctype html>
       <h3 style="margin-top:0">연결 상태</h3>
       <div id="telegram_runtime" class="history-paths">설정 불러오는 중...</div>
       <div id="telegram_error" class="model-status" role="alert"></div>
+      <a id="telegram_bot_link" target="_blank" rel="noopener noreferrer" hidden>텔레그램에서 봇 열기</a>
     </div>
     <div class="panel" style="margin-top:14px">
-      <h3 style="margin-top:0">사용 순서</h3>
-      <ol><li>BotFather에서 만든 봇 토큰을 저장하고 수신을 시작합니다.</li>
-        <li>봇에게 <code>/id</code>를 보내 받은 사용자 ID를 허용 목록에 저장합니다. 목록이 비어 있으면 ID·사용법 안내만 회신합니다.</li>
-        <li>질문을 보내거나 <code>/ask 질문</code>으로 요청합니다. 그룹에서는 <code>@봇이름 질문</code> 또는 <code>/ask@봇이름 질문</code>을 사용합니다.</li>
+      <h3 style="margin-top:0">수신 메시지와 회신</h3>
+      <div class="history-page-toolbar">
+        <button id="telegram_history_prev" onclick="loadTelegramMessages(telegramHistoryPage - 1)" disabled>이전</button>
+        <span id="telegram_history_page">1 / 1 페이지</span>
+        <button id="telegram_history_next" onclick="loadTelegramMessages(telegramHistoryPage + 1)" disabled>다음</button>
+        <button onclick="loadTelegramMessages(telegramHistoryPage)">수신 내역 새로고침</button>
+        <span id="telegram_history_count" class="model-status">수신 내역 확인 중...</span>
+      </div>
+      <p class="model-status">최근 100건을 최대 2MiB로 보관합니다. 수신 내용·처리 결과·오류를 5초마다 갱신합니다.</p>
+      <div id="telegram_messages" class="history-items" style="margin-top:12px"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h3 style="margin-top:0">Telegram에서 테스트하기</h3>
+      <ol><li>BotFather에서 만든 봇 토큰을 저장하고 <strong>저장된 토큰 연결 확인</strong> → <strong>수신 시작</strong>을 누릅니다.</li>
+        <li>위의 <strong>텔레그램에서 봇 열기</strong> 링크로 봇을 열고 <code>/id</code>를 보냅니다. 회신된 사용자 ID를 이 페이지의 허용 사용자 목록에 넣고 <strong>저장·적용</strong>합니다.</li>
+        <li>봇에게 <code>/ask 다른 내용 없이 ok만 회신해 주세요</code>를 보내세요. 아래 형식의 회신과 이 페이지의 수신·회신 내역을 확인합니다.</li>
+        <li>그룹에서는 <code id="telegram_group_example">@봇이름 질문</code>으로 요청합니다.</li>
+        <li>오류 회신을 테스트하려면 <code>/unknown</code>을 보내세요. LLM 호출 없이 입력 오류를 회신하고 웹에도 표시합니다.</li>
         <li>기억 삭제는 미리보기에 표시된 <code>기억킬 확인 확인코드</code>를 보내 승인합니다.</li></ol>
+      <p>회신 형식 예시</p><pre id="telegram_reply_example">라우터 IP: 서버 IP:포트\n봇: @봇이름\nLLM 주소: 선택된 모델 서버\n\nok</pre>
+      <p>사용자 등록 전 질문은 등록 안내를 회신합니다. 허용되지 않은 채팅과 봇을 호출하지 않은 그룹 메시지는 웹에 제외 사유를 표시합니다.</p>
+      <p>LLM 오류는 같은 채팅으로 회신합니다. Telegram 연결·전송 장애로 회신이 불가능하면 웹 오류와 전송 상태를 확인하세요.</p>
       <p>같은 토큰을 사용하는 기존 봇 프로세스는 중지해야 합니다. webhook이 있으면 연결 확인에 표시되며 자동으로 해제하지 않습니다.</p>
       <p>지원 입력: 텍스트와 기억 명령. 봇의 <code>/id</code>에 표시되는 기억 ID를 기억 탭에 입력하면 같은 목록을 볼 수 있습니다.</p>
     </div>
@@ -3882,6 +3911,9 @@ async function restartRouter() {
 let telegramBusy = false;
 let telegramRefreshTimer = null;
 let telegramSettingsSequence = 0;
+let telegramHistoryPage = 1;
+let telegramHistorySequence = 0;
+let telegramHistoryRevision = '';
 function renderTelegramStatus(data) {
   const names = {disabled:'중지', starting:'시작 중', polling:'수신 대기', generating:'LLM 응답 생성 중', error:'오류'};
   document.getElementById('telegram_runtime').textContent =
@@ -3889,7 +3921,51 @@ function renderTelegramStatus(data) {
     `프롬프트 처리 ${data.received || 0}건 · 메시지 전송 ${data.replied || 0}건 · 차단 ${data.rejected || 0}건\\n` +
     `${data.id_only ? '허용 사용자 ID 미등록: /id와 사용법 안내만 회신합니다.' : '허용 사용자에게 프롬프트 회신'}\\n` +
     `최근 처리: ${data.last_activity || '-'}`;
+  document.getElementById('telegram_runtime').textContent += `\\n라우터 IP: ${data.router_ip || '확인 불가'}${data.router_port ? ':' + data.router_port : ''}`;
   document.getElementById('telegram_error').textContent = data.last_error || '';
+  const username = data.bot_username || '';
+  const link = document.getElementById('telegram_bot_link');
+  link.hidden = !/^[A-Za-z0-9_]+$/.test(username);
+  if (!link.hidden) {
+    link.href = `https://t.me/${username}`;
+    link.textContent = `텔레그램에서 @${username} 열기`;
+  }
+  document.getElementById('telegram_group_example').textContent = `@${username || '봇이름'} 질문`;
+  document.getElementById('telegram_reply_example').textContent =
+    `라우터 IP: ${data.router_ip || '서버 IP'}${data.router_port ? ':' + data.router_port : ''}\\n봇: @${username || '봇이름'}\\nLLM 주소: 선택된 모델 서버\\n\\nok`;
+}
+function renderTelegramMessages(data) {
+  telegramHistoryPage = Number(data.page || 1);
+  telegramHistoryRevision = data.revision || '';
+  document.getElementById('telegram_history_page').textContent = `${telegramHistoryPage} / ${data.total_pages || 1} 페이지`;
+  document.getElementById('telegram_history_prev').disabled = telegramHistoryPage <= 1;
+  document.getElementById('telegram_history_next').disabled = telegramHistoryPage >= Number(data.total_pages || 1);
+  document.getElementById('telegram_history_count').textContent = `수신 ${data.total_count || 0}건 · 최근 최대 ${data.limit || 100}건 · ${Number(data.file_bytes || 0).toLocaleString()} B`;
+  const states = {received:'수신', processing:'처리 중', reply_pending:'회신 대기', replying:'분할 회신 중', replied:'회신 완료', error:'오류', rejected:'허용 안 됨', ignored:'처리 제외'};
+  const delivery = {pending:'전송 대기', partial:'일부 전송', sent:'전송 완료', retrying:'전송 재시도', failed:'전송 실패', cancelled:'전송 취소', interrupted:'처리 중단'};
+  document.getElementById('telegram_messages').innerHTML = (data.items || []).map(item =>
+    `<article class="history-item"><div class="history-item-header">
+      <strong>${esc(states[item.status] || item.status)}</strong><span>${esc(delivery[item.delivery_status] || '')}</span>
+      <span>${esc(new Date(item.received_at).toLocaleString())}</span>
+      <span>${esc(item.user_name || item.user_id)} (${esc(item.user_id)})</span>
+      <span>채팅 ${esc(item.chat_id)} · 토픽 ${esc(item.thread_id || 0)}</span>
+      <span>봇 @${esc(item.bot_username || '-')}</span></div>
+      <div class="history-content telegram-message-content">${esc(item.text || '')}</div>
+      ${item.response ? `<details><summary>회신 보기${item.response_truncated ? ' (일부 미리보기)' : ''}</summary><div class="history-content telegram-message-content">${esc(item.response)}</div></details>` : ''}
+      ${item.error ? `<div class="error">처리 오류: ${esc(item.error)}</div>` : ''}
+      ${item.delivery_error ? `<div class="error">전송 오류: ${esc(item.delivery_error)}</div>` : ''}
+    </article>`).join('') || '<div class="model-status">아직 수신된 메시지가 없습니다. 봇에게 /id 또는 테스트 문장을 보내세요.</div>';
+}
+async function loadTelegramMessages(page = 1) {
+  telegramHistoryPage = Math.max(1, Number(page || 1));
+  const sequence = ++telegramHistorySequence;
+  try {
+    const data = await api(`/api/telegram/messages?page=${telegramHistoryPage}`);
+    if (sequence === telegramHistorySequence) renderTelegramMessages(data);
+  } catch (err) {
+    if (sequence === telegramHistorySequence)
+      document.getElementById('telegram_history_count').textContent = `수신 내역 조회 실패: ${err.message || err}`;
+  }
 }
 function applyTelegramSettings(data) {
   document.getElementById('telegram_enabled').checked = Boolean(data.enabled);
@@ -3909,7 +3985,11 @@ function applyTelegramSettings(data) {
   renderTelegramStatus(data);
 }
 async function refreshTelegramStatus() {
-  try { renderTelegramStatus(await api('/api/telegram')); }
+  try {
+    const data = await api('/api/telegram');
+    renderTelegramStatus(data);
+    if (data.history_revision && data.history_revision !== telegramHistoryRevision) await loadTelegramMessages(telegramHistoryPage);
+  }
   catch (err) { document.getElementById('telegram_error').textContent = err.message || String(err); }
 }
 async function loadTelegramSettings() {
@@ -3917,7 +3997,10 @@ async function loadTelegramSettings() {
   const sequence = ++telegramSettingsSequence;
   try {
     const data = await api('/api/telegram');
-    if (sequence === telegramSettingsSequence) applyTelegramSettings(data);
+    if (sequence === telegramSettingsSequence) {
+      applyTelegramSettings(data);
+      await loadTelegramMessages(1);
+    }
     if (!telegramRefreshTimer) telegramRefreshTimer = window.setInterval(() => {
       if (document.getElementById('telegram').classList.contains('active') && !telegramBusy) refreshTelegramStatus();
     }, 5000);
@@ -5444,6 +5527,16 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 return
             try:
                 self.write_json({"ok": True, **get_telegram_bridge().status()})
+            except (ValueError, OSError) as exc:
+                self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        if request_path == "/api/telegram/messages":
+            if not self.require_auth():
+                return
+            try:
+                query = urllib.parse.parse_qs(parsed_path.query)
+                page = int((query.get("page") or ["1"])[0])
+                self.write_json(get_telegram_bridge().history.page(page))
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return

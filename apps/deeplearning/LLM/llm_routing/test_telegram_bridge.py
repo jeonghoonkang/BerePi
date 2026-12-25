@@ -19,7 +19,8 @@ class TelegramBridgeTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.route = Mock(return_value={'response': '회신입니다.'})
-        self.bridge = TelegramBridge(root / 'settings.json', root / 'state.json', self.route)
+        self.bridge = TelegramBridge(root / 'settings.json', root / 'state.json', self.route,
+            identity=lambda: {'ip': '192.0.2.10', 'port': 4004})
         self.config = self.bridge.save({'enabled': True, 'bot_token': TOKEN, 'allowed_user_ids': '42'})
         self.updates = []
         self.sent = []
@@ -27,7 +28,7 @@ class TelegramBridgeTests(unittest.TestCase):
 
     def fake_api(self, token, method, payload=None, timeout=15):
         if method == 'getMe':
-            return {'id': 123456, 'username': 'router_bot'}
+            return {'id': 123456, 'username': 'router_bot', 'first_name': 'BerePi Router'}
         if method == 'getWebhookInfo':
             return {'url': ''}
         if method == 'getUpdates':
@@ -51,7 +52,9 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertEqual(payload['prompt'], '질문입니다.')
         self.assertEqual(payload['user_id'], 'telegram:123456:42:42:0')
         self.assertEqual(self.sent[0]['chat_id'], 42)
-        self.assertEqual(self.sent[0]['text'], '회신입니다.')
+        self.assertEqual(self.sent[0]['text'].split('\n\n', 1)[1], '회신입니다.')
+        self.assertIn('라우터 IP: 192.0.2.10:4004', self.sent[0]['text'])
+        self.assertIn('봇: BerePi Router (@router_bot)', self.sent[0]['text'])
         self.assertEqual(self.sent[0]['reply_parameters']['message_id'], 1)
         self.assertEqual(read_json(self.bridge.state_path)['offset'], 2)
         self.bridge.poll_once()  # Same update returned again, already claimed.
@@ -62,14 +65,14 @@ class TelegramBridgeTests(unittest.TestCase):
         self.bridge.save({'allowed_user_ids': []})
         self.poll(self.update())
         self.route.assert_not_called()
-        self.assertEqual(self.sent, [])
+        self.assertIn('허용되지 않은 사용자', self.sent[0]['text'])
         self.poll(self.update('/id', 2))
         self.route.assert_not_called()
-        self.assertIn('사용자 ID: 42', self.sent[0]['text'])
-        self.assertIn('기억 ID: telegram:123456:42:42:0', self.sent[0]['text'])
+        self.assertIn('사용자 ID: 42', self.sent[1]['text'])
+        self.assertIn('기억 ID: telegram:123456:42:42:0', self.sent[1]['text'])
         self.bridge.save({'allowed_chat_ids': [-100]})
         self.poll(self.update('/id', 3))
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.sent), 2)
 
     def test_group_mentions_topics_and_other_bots_are_isolated(self):
         self.poll(self.update('일반 대화', 1, chat=-100, kind='supergroup'))
@@ -92,7 +95,8 @@ class TelegramBridgeTests(unittest.TestCase):
         self.poll(self.update())
         while read_json(self.bridge.state_path)['pending']:
             self.bridge.poll_once()
-        self.assertEqual(''.join(message['text'] for message in self.sent), response)
+        self.assertEqual(''.join(message['text'].split('\n\n', 1)[1] for message in self.sent), response)
+        self.assertTrue(all('192.0.2.10:4004' in message['text'] and '@router_bot' in message['text'] for message in self.sent))
         self.assertTrue(all(len(message['text'].encode('utf-16-le')) // 2 <= 3800 for message in self.sent))
         self.assertEqual(self.route.call_count, 1)
 
@@ -108,7 +112,7 @@ class TelegramBridgeTests(unittest.TestCase):
         restarted.api = Mock(side_effect=self.fake_api)
         restarted.poll_once()
         restarted.route.assert_not_called()
-        self.assertEqual(self.sent[0]['text'], '회신입니다.')
+        self.assertEqual(self.sent[0]['text'].split('\n\n', 1)[1], '회신입니다.')
         self.assertIsNone(read_json(self.bridge.state_path)['pending'])
 
     def test_stop_during_generation_defers_reply_and_reenable_reuses_outbox(self):
@@ -121,7 +125,7 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertIsNotNone(read_json(self.bridge.state_path)['pending'])
         self.bridge.save({'enabled': True})
         self.bridge.poll_once()
-        self.assertEqual(self.sent[0]['text'], '생성된 답변')
+        self.assertEqual(self.sent[0]['text'].split('\n\n', 1)[1], '생성된 답변')
         self.assertEqual(self.route.call_count, 1)
 
     def test_revoked_user_does_not_receive_pending_private_response(self):
@@ -199,6 +203,71 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertEqual(raised.exception.retry_after, 3)
         self.assertEqual(raised.exception.code, 429)
 
+    def test_receipt_is_visible_during_generation_and_reply_records_backend_identity(self):
+        def route(payload):
+            item = self.bridge.history.page()['items'][0]
+            self.assertEqual(item['status'], 'processing')
+            self.assertEqual(item['text'], '질문입니다.')
+            return {'response': '결과입니다.', 'target_host': '198.51.100.20', 'target_port': 26000, 'model': 'qwen'}
+        self.route.side_effect = route
+        self.poll(self.update())
+        item = self.bridge.history.page()['items'][0]
+        self.assertEqual(item['status'], 'replied')
+        self.assertEqual(item['delivery_status'], 'sent')
+        self.assertEqual(item['response'], '결과입니다.')
+        self.assertEqual(item['model'], 'qwen')
+        self.assertIn('LLM 주소: 198.51.100.20:26000', self.sent[0]['text'])
+        self.assertEqual(item['router_ip'], '192.0.2.10')
+
+    def test_llm_error_is_replied_and_recorded_without_token_exposure(self):
+        self.route.side_effect = TimeoutError('timed out ' + TOKEN)
+        self.poll(self.update())
+        item = self.bridge.history.page()['items'][0]
+        self.assertEqual(item['status'], 'error')
+        self.assertEqual(item['delivery_status'], 'sent')
+        self.assertIn('timed out', self.sent[0]['text'])
+        self.assertIn('@router_bot', self.sent[0]['text'])
+        self.assertNotIn(TOKEN, json.dumps(item))
+        self.assertNotIn(TOKEN, self.sent[0]['text'])
+        self.assertIn('timed out', self.bridge.status()['last_error'])
+
+    def test_error_result_empty_response_and_input_errors_get_error_replies(self):
+        for index, result in enumerate(({'ok': False, 'error': 'backend failed'}, {'response': ''}), 1):
+            self.route.return_value = result
+            self.poll(self.update(update_id=index))
+            self.assertIn('LLM 요청을 처리하지 못했습니다', self.sent[-1]['text'])
+        self.route.reset_mock()
+        for index, command in enumerate(('/unknown', '/ask'), 3):
+            self.poll(self.update(command, index))
+            self.assertIn('입력 오류', self.sent[-1]['text'])
+        self.route.assert_not_called()
+
+    def test_delivery_errors_are_visible_and_retry_result_survives_restart(self):
+        normal_api = self.fake_api
+        def fail(token, method, payload=None, timeout=15):
+            if method == 'sendMessage':
+                raise TelegramAPIError('temporary failure', code=429)
+            return normal_api(token, method, payload, timeout)
+        self.bridge.api.side_effect = fail
+        with self.assertRaises(TelegramAPIError):
+            self.poll(self.update())
+        self.assertEqual(self.bridge.history.page()['items'][0]['delivery_status'], 'retrying')
+        restarted = TelegramBridge(self.bridge.config_path, self.bridge.state_path, Mock())
+        restarted.api = Mock(side_effect=normal_api)
+        restarted.poll_once()
+        self.assertEqual(restarted.history.page()['items'][0]['delivery_status'], 'sent')
+        restarted.route.assert_not_called()
+
+    def test_unaddressed_and_disallowed_messages_have_explanations_in_web_history(self):
+        self.poll(self.update('일반 대화', 1, chat=-100, kind='supergroup'))
+        self.assertEqual(self.bridge.history.page()['items'][0]['status'], 'ignored')
+        self.bridge.save({'allowed_chat_ids': [-200]})
+        self.poll(self.update(update_id=2))
+        item = self.bridge.history.page()['items'][0]
+        self.assertEqual(item['status'], 'rejected')
+        self.assertIn('허용되지 않은 채팅', item['error'])
+        self.assertEqual(self.sent, [])
+
     def test_native_memory_save_preview_and_explicit_confirmation(self):
         memory_path = Path(self.temp.name) / 'memory.sqlite3'
         def route(payload):
@@ -229,7 +298,7 @@ class TelegramEndpointTests(unittest.TestCase):
 
     def test_admin_auth_required_for_status_settings_and_connection_test(self):
         with patch.object(routing, 'get_telegram_bridge') as get:
-            for path, method in [('/api/telegram', 'do_GET'), ('/api/telegram/settings', 'do_POST'), ('/api/telegram/test', 'do_POST')]:
+            for path, method in [('/api/telegram', 'do_GET'), ('/api/telegram/messages?page=1', 'do_GET'), ('/api/telegram/settings', 'do_POST'), ('/api/telegram/test', 'do_POST')]:
                 handler = self.handler(path)
                 handler.require_auth.return_value = False
                 getattr(handler, method)()
@@ -246,6 +315,16 @@ class TelegramEndpointTests(unittest.TestCase):
         bridge.save.assert_called_once_with({'enabled': False})
         bridge.start.assert_called_once()
         handler.write_json.assert_called_once_with({'ok': True, 'enabled': False})
+
+    def test_message_endpoint_returns_history_and_ip_override_is_used(self):
+        bridge = Mock()
+        bridge.history.page.return_value = {'ok': True, 'items': [], 'page': 2}
+        handler = self.handler('/api/telegram/messages?page=2')
+        with patch.object(routing, 'get_telegram_bridge', return_value=bridge):
+            handler.do_GET()
+        bridge.history.page.assert_called_once_with(2)
+        with patch.dict(os.environ, {'LLM_ROUTING_TELEGRAM_REPLY_IP': '203.0.113.7'}), patch.object(routing, 'PORT', 4004):
+            self.assertEqual(routing.telegram_router_identity(), {'ip': '203.0.113.7', 'port': 4004})
 
 
 if __name__ == '__main__':

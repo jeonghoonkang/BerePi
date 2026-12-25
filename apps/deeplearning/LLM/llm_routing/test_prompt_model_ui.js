@@ -345,6 +345,53 @@ test('telegram network errors leave configuration editable and allow a later ret
   assert.equal(retried,true);
 });
 
+test('telegram receipt history renders escaped input, responses and delivery errors', () => {
+  const h=setup();
+  h.context.renderTelegramMessages({page:2,total_pages:3,total_count:70,limit:100,revision:'r2',file_bytes:1200,
+    items:[{id:'1',status:'error',delivery_status:'failed',received_at:'2026-12-05T01:00:00Z',
+      user_name:'tester',user_id:'42',chat_id:'42',thread_id:0,bot_username:'router_bot',
+      text:'<img src=x onerror=alert(1)>',response:'<script>bad()</script>',error:'timeout',delivery_error:'bot blocked'}]});
+  assert.equal(h.get('telegram_history_prev').disabled,false);
+  assert.equal(h.get('telegram_history_next').disabled,false);
+  assert.match(h.get('telegram_history_page').textContent,/2 \/ 3/);
+  const rendered=h.get('telegram_messages').innerHTML;
+  assert.match(rendered,/&lt;img/);
+  assert.match(rendered,/&lt;script/);
+  assert.doesNotMatch(rendered,/<script>/);
+  assert.match(rendered,/전송 실패/);
+  assert.match(rendered,/bot blocked/);
+  assert.match(rendered,/timeout/);
+});
+
+test('telegram status refresh reloads changed messages on the currently selected page', async () => {
+  const h=setup();
+  h.context.renderTelegramMessages({page:2,total_pages:3,revision:'old',items:[]});
+  const paths=[];
+  h.context.api=async path => {
+    paths.push(path);
+    if (path==='/api/telegram') return {status:'polling',history_revision:'new',bot_username:'router_bot',router_ip:'192.0.2.10',router_port:4004};
+    return {page:2,total_pages:3,revision:'new',items:[],total_count:55};
+  };
+  await h.context.refreshTelegramStatus();
+  assert.deepEqual(paths,['/api/telegram','/api/telegram/messages?page=2']);
+  assert.equal(h.get('telegram_bot_link').href,'https://t.me/router_bot');
+  assert.equal(h.get('telegram_bot_link').hidden,false);
+  assert.match(h.get('telegram_runtime').textContent,/192.0.2.10:4004/);
+  assert.match(h.get('telegram_reply_example').textContent,/@router_bot/);
+  assert.match(html,/Telegram에서 테스트하기/);
+  assert.match(html,/\/ask 다른 내용 없이 ok만 회신해 주세요/);
+  assert.match(html,/\/unknown/);
+});
+
+test('telegram history failure is visible and an unsafe bot link is hidden', async () => {
+  const h=setup();
+  h.context.api=async () => {throw new Error('history offline');};
+  await h.context.loadTelegramMessages(1);
+  assert.match(h.get('telegram_history_count').textContent,/history offline/);
+  h.context.renderTelegramStatus({bot_username:'javascript:alert(1)'});
+  assert.equal(h.get('telegram_bot_link').hidden,true);
+});
+
 test('restart button waits for a new server instance before reloading the page', async () => {
   const h=setup();
   assert.match(html,/<button id="restart_router"[^>]*onclick="restartRouter\(\)"/);
