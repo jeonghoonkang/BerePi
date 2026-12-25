@@ -32,10 +32,17 @@ from cloud_bedrock import BedrockClient
 from cloud_gcp import GoogleAIStudioClient
 from image_generation import ImageGenerationClient
 from connection_status import probe_target, summarize_candidates
+from memory_commands import (
+    handle_memory_command, with_memory_context, memory_summary_batches, memory_summary_payload,
+)
+from memory_management import memory_page, memory_action
 from concurrent.futures import ThreadPoolExecutor
 
 
 APP_DIR = Path(__file__).resolve().parent
+MEMORY_DB_PATH = Path(os.getenv(
+    "LLM_ROUTING_MEMORY_DB", APP_DIR / "reliable_layer" / "data" / "explicit_memory.sqlite3"
+))
 CONFIG_PATH = Path(os.getenv("LLM_ROUTING_CONFIG", APP_DIR / "llm_targets.json"))
 LOG_DIR = Path(os.getenv("LLM_ROUTING_LOG_DIR", APP_DIR / "logs"))
 ACCESS_LOG_PATH = Path(os.getenv("LLM_ROUTING_ACCESS_LOG", LOG_DIR / "access.jsonl"))
@@ -1320,6 +1327,14 @@ def build_backend_payload(target: LLMTarget, request_payload: dict[str, Any]) ->
     if isinstance(payload.get("images"), list):
         payload["images"] = [str(image).split(",", 1)[1] if str(image).startswith("data:image/") and "," in str(image) else image for image in payload["images"]]
     payload["prompt"] = prompt
+    messages = request_payload.get("messages")
+    if isinstance(messages, list):
+        systems = [str(m.get("content") or "") for m in messages
+                   if isinstance(m, dict) and m.get("role") == "system"]
+        if systems:
+            payload["system"] = "\n\n".join([str(payload.get("system") or ""), *systems]).strip()
+            payload["prompt"] = prompt_text({"messages": [m for m in messages
+                if not isinstance(m, dict) or m.get("role") != "system"]})
     # Ollama's /api/generate endpoint does not consume chat messages.  When a
     # caller supplies messages (for example, the prompt-test history UI),
     # prompt_text() has already converted them to a role-labelled transcript.
@@ -1339,6 +1354,7 @@ def build_backend_payload(target: LLMTarget, request_payload: dict[str, Any]) ->
     # Routing timeouts control this server and are not Ollama generation options.
     payload.pop("timeout", None)
     payload.pop("request_timeout", None)
+    payload.pop("use_memory", None)
     return f"{target.base_url}/api/generate", payload
 
 
@@ -1969,6 +1985,33 @@ def dispatch_prompt_to_target(
     return result
 
 
+def summarize_memory_response(
+    handler: BaseHTTPRequestHandler, payload: dict[str, Any], local: dict[str, Any],
+    selected_target: LLMTarget | None = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    summaries, total_dispatches = [], 0
+    result: dict[str, Any] = {}
+    batches = memory_summary_batches(local["memory"]["items"])
+    for batch in batches:
+        result = route_prompt(handler, memory_summary_payload(payload, batch), selected_target)
+        summary = str(result.get("response") or "").strip()
+        if not summary:
+            raise RuntimeError("LLM이 기억 요약을 반환하지 않았습니다. 저장된 원본은 유지됩니다.")
+        summaries.append(summary)
+        total_dispatches += int(result.get("llm_dispatch_count", 1))
+    result = dict(result)
+    result["response"] = "기억 요약입니다.\n\n" + "\n\n".join(
+        f"### 기억 묶음 {i}\n{summary}" if len(summaries) > 1 else summary
+        for i, summary in enumerate(summaries, 1)
+    )
+    result["memory"] = {**local["memory"], "requires_summary": False,
+                        "summarized": True, "summary_parts": len(batches)}
+    result.update(dispatch_count_fields(total_dispatches))
+    result["response_seconds"] = time.monotonic() - started
+    return result
+
+
 def route_prompt(
     handler: BaseHTTPRequestHandler,
     payload: dict[str, Any],
@@ -1977,6 +2020,12 @@ def route_prompt(
     if not prompt_text(payload).strip():
         raise ValueError("prompt or messages is required.")
 
+    local = handle_memory_command(payload, MEMORY_DB_PATH)
+    if local is not None:
+        if local["memory"].get("requires_summary"):
+            return summarize_memory_response(handler, payload, local, selected_target)
+        return local
+    payload = with_memory_context(payload, MEMORY_DB_PATH)
     initial_target = selected_target or choose_target(payload)
     candidates = (
         [initial_target]
@@ -2041,6 +2090,9 @@ def route_prompt(
 
 def route_bedrock_prompt(handler: BaseHTTPRequestHandler, payload: dict[str, Any]) -> dict[str, Any]:
     """Route only the dedicated Bedrock endpoint to AWS."""
+    local = handle_memory_command(payload, MEMORY_DB_PATH)
+    if local is not None and not local["memory"].get("requires_summary"):
+        return local
     settings = BedrockClient()
     target = LLMTarget(
         id="aws-bedrock-endpoint",
@@ -2060,6 +2112,9 @@ def route_bedrock_prompt(handler: BaseHTTPRequestHandler, payload: dict[str, Any
 
 def route_gcp_prompt(handler: BaseHTTPRequestHandler, payload: dict[str, Any]) -> dict[str, Any]:
     """Route only the dedicated GCP endpoint to Google AI Studio."""
+    local = handle_memory_command(payload, MEMORY_DB_PATH)
+    if local is not None and not local["memory"].get("requires_summary"):
+        return local
     target = google_ai_studio_target()
     request_payload = dict(payload)
     request_payload.pop("target_id", None)
@@ -2087,6 +2142,14 @@ def gcp_status_payload() -> dict[str, Any]:
 def compare_prompt(handler: BaseHTTPRequestHandler, payload: dict[str, Any]) -> dict[str, Any]:
     if not prompt_text(payload).strip():
         raise ValueError("prompt or messages is required.")
+    local = handle_memory_command(payload, MEMORY_DB_PATH)
+    if local is not None:
+        if local["memory"].get("requires_summary"):
+            local = summarize_memory_response(handler, payload, local)
+        return {"ok": True, "target_count": 1, "results": [local],
+                "response_seconds": local.get("response_seconds", 0.0),
+                **dispatch_count_fields(int(local.get("llm_dispatch_count", 0)))}
+    payload = with_memory_context(payload, MEMORY_DB_PATH)
     targets = [target for target in load_targets() if target.enabled]
     if not targets:
         raise ValueError("No enabled LLM targets are configured.")
@@ -2240,6 +2303,7 @@ def openai_chat_response(data: dict[str, Any]) -> dict[str, Any]:
             }
         ],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        **({"memory": data["memory"]} if "memory" in data else {}),
         **dispatch_count_fields(int(data.get("llm_dispatch_count") or 0)),
         "llm_dispatch_model_number": data.get("llm_dispatch_model_number"),
         "llm_dispatch_target": data.get("llm_dispatch_target"),
@@ -3118,7 +3182,7 @@ INDEX_HTML = """<!doctype html>
     header { display:flex; justify-content:space-between; gap:20px; align-items:flex-start; border-bottom:1px solid var(--line); padding-bottom:18px; }
     h1 { margin:0 0 6px; font-size:28px; letter-spacing:0; }
     p { margin:0; color:var(--muted); }
-    nav { display:flex; gap:8px; margin-top:20px; border-bottom:1px solid var(--line); }
+    nav { display:flex; flex-wrap:wrap; gap:8px; margin-top:20px; border-bottom:1px solid var(--line); }
     nav button { border:0; border-bottom:3px solid transparent; background:#fff; padding:12px 14px; cursor:pointer; font-weight:700; }
     nav button.active { border-color:var(--accent); color:var(--accent); }
     section { display:none; padding-top:18px; }
@@ -3169,6 +3233,10 @@ INDEX_HTML = """<!doctype html>
     .history-role.user { background:#ccfbf1; color:#115e59; }
     .history-role.assistant { background:#dbeafe; color:#1e40af; }
     .history-content { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.55; }
+    #memory label { display:block; margin:10px 0 6px; }
+    #memory .test-toolbar input { flex:1; min-width:180px; width:auto; }
+    #memory_result { min-height:0; max-height:320px; }
+    #memory_result:empty { display:none; }
     .test-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:12px; }
     .test-output { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; margin-top:12px; }
     .response-media { display:block; margin:12px 0; }
@@ -3240,6 +3308,7 @@ INDEX_HTML = """<!doctype html>
     <button data-tab="local">로컬머신</button>
     <button data-tab="test">프롬프트 테스트</button>
     <button data-tab="history">히스토리</button>
+    <button data-tab="memory">기억</button>
     <button data-tab="ocr">이미지 OCR</button>
     <button data-tab="imagegen">이미지 생성</button>
     <button data-tab="gcp">GCP 테스트</button>
@@ -3317,6 +3386,9 @@ INDEX_HTML = """<!doctype html>
       <div id="test_model_status" class="model-status" role="status"></div>
       <textarea id="test_prompt" placeholder="전송할 prompt">다른 내용 없이 ok 만 회신</textarea>
       <div id="test_paste_zone" class="clipboard-image-drop" tabindex="0">클릭 후 Ctrl+V / Cmd+V로 캡처 이미지를 붙여넣으세요. 프롬프트 입력란에서도 붙여넣을 수 있습니다.</div>
+      <label for="test_memory_user_id">기억 ID (같은 ID로 저장한 할 일을 조회합니다)</label>
+      <input id="test_memory_user_id" placeholder="비워 두면 이 브라우저의 기억 ID를 자동 생성합니다">
+      <small>기억해 내일 보고서 제출 · 기억내용 (요약) · 기억킬 보고서 (삭제 전 확인). 기억은 서버에 저장되어 재시작 후에도 유지됩니다.</small>
       <label for="test_files">PDF·이미지·텍스트 첨부 (최대 10개, PDF 외 합계 20 MiB)</label>
       <input id="test_files" type="file" multiple accept=".pdf,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/*,.txt,.md,.csv,.json,.log,.py,.js,.yaml,.yml">
       <button type="button" onclick="readPromptClipboard()">클립보드 이미지 가져오기</button>
@@ -3378,6 +3450,40 @@ INDEX_HTML = """<!doctype html>
       <div id="history_file_paths" class="history-paths">히스토리 파일 경로 확인 중...</div>
     </div>
     <div id="history_items" class="history-items" style="margin-top:14px"></div>
+  </section>
+  <section id="memory">
+    <div class="panel">
+      <h2 style="margin-top:0">기억 관리</h2>
+      <label for="memory_owner">기억 ID</label>
+      <input id="memory_owner" placeholder="프롬프트 테스트와 같은 기억 ID" onchange="changeMemoryOwner()">
+      <p class="model-status">기억해로 저장한 내용을 관리합니다. 대화 히스토리와 별도로 유지됩니다.</p>
+      <label for="memory_content">기억할 내용</label>
+      <textarea id="memory_content" placeholder="예: 내일 오전 10시 보고서 제출"></textarea>
+      <div class="test-toolbar">
+        <button class="primary memory-write" onclick="runMemoryAction('remember')">기억해 · 저장</button>
+        <button class="memory-write" onclick="runMemoryAction('summary')">기억내용 · 요약</button>
+        <button onclick="loadMemoryPage(memoryPage)">새로고침</button>
+      </div>
+      <label for="memory_delete_query">삭제할 기억에 포함된 문구</label>
+      <div class="test-toolbar">
+        <input id="memory_delete_query" placeholder="예: 보고서">
+        <button class="memory-write" onclick="runMemoryAction('delete_preview')">기억킬 · 찾아서 삭제</button>
+      </div>
+      <small>삭제 대상을 먼저 보여주고 확인을 받습니다. 전체 항목을 선택하려면 ‘전체’를 입력하세요.</small>
+      <div id="memory_status" class="model-status" role="status" aria-live="polite">기억 탭을 열면 목록을 불러옵니다.</div>
+      <div id="memory_result" class="response-box markdown-view" style="margin-top:12px"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <div class="history-page-toolbar">
+        <button id="memory_prev" onclick="loadMemoryPage(memoryPage - 1)" disabled>이전</button>
+        <span id="memory_page_info" class="history-page-info">1 / 1 페이지</span>
+        <button id="memory_next" onclick="loadMemoryPage(memoryPage + 1)" disabled>다음</button>
+        <span id="memory_count_info" class="model-status">저장된 기억 확인 중...</span>
+      </div>
+      <div id="memory_storage_info" class="history-paths"></div>
+      <details style="margin-top:10px"><summary>저장 파일별 용량</summary><div id="memory_files" class="history-paths"></div></details>
+    </div>
+    <div id="memory_items" class="history-items" style="margin-top:14px"></div>
   </section>
   <section id="ocr">
     <div class="panel">
@@ -3520,6 +3626,7 @@ for (const btn of document.querySelectorAll('nav button')) {
     document.getElementById(btn.dataset.tab).classList.add('active');
     if (btn.dataset.tab === 'imagegen') loadImageSettings();
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
+    if (btn.dataset.tab === 'memory') openMemoryTab();
   };
 }
 function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -3653,6 +3760,104 @@ async function copyMarkdown(id) {
 function setAnswer(text) {
   setMarkdownContent('test_answer', text);
 }
+let memoryPage = 1;
+let memoryTotalPages = 1;
+let memoryRequestSequence = 0;
+let memoryBusy = false;
+function memoryOwnerId(inputId = 'test_memory_user_id') {
+  let owner = document.getElementById(inputId).value.trim() || localStorage.getItem('llmRoutingMemoryUserId');
+  if (!owner) owner = `browser-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  localStorage.setItem('llmRoutingMemoryUserId', owner);
+  document.getElementById('test_memory_user_id').value = owner;
+  document.getElementById('memory_owner').value = owner;
+  return owner;
+}
+function openMemoryTab() {
+  document.getElementById('memory_owner').value =
+    document.getElementById('test_memory_user_id').value.trim() || localStorage.getItem('llmRoutingMemoryUserId') || '';
+  changeMemoryOwner();
+}
+function changeMemoryOwner() {
+  if (memoryBusy) return;
+  memoryOwnerId('memory_owner');
+  setMarkdownContent('memory_result', '');
+  document.getElementById('memory_items').innerHTML = '';
+  document.getElementById('memory_status').textContent = '기억을 불러옵니다.';
+  return loadMemoryPage(1);
+}
+function memorySize(bytes) {
+  return Number(bytes) === 0 ? '0 B' : `${(Number(bytes) / 1024 / 1024).toFixed(3)} MiB (${Number(bytes).toLocaleString()} B)`;
+}
+function renderMemoryPage(data) {
+  memoryPage = Number(data.page || 1);
+  memoryTotalPages = Number(data.total_pages || 1);
+  document.getElementById('memory_prev').disabled = memoryPage <= 1;
+  document.getElementById('memory_next').disabled = memoryPage >= memoryTotalPages;
+  document.getElementById('memory_page_info').textContent = `${memoryPage} / ${memoryTotalPages} 페이지`;
+  document.getElementById('memory_count_info').textContent = `저장 ${data.total_count || 0}개 · 페이지당 ${data.page_size || 25}개`;
+  const files = data.files || [];
+  document.getElementById('memory_storage_info').textContent =
+    `공유 저장소 전체: ${files.length}개 파일 · ${memorySize(data.total_bytes || 0)} · 파일당 최대 ${memorySize(data.max_file_bytes || 2097152)} · 빈 파일 ${files.filter(file => file.bytes === 0).length}개`;
+  document.getElementById('memory_files').textContent = files.map(file => `${file.name}: ${memorySize(file.bytes)}`).join('\\n');
+  document.getElementById('memory_items').innerHTML = (data.items || []).map(item =>
+    `<article class="history-item"><div class="history-item-header">
+      <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
+      <button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>삭제</button>
+    </div><div class="history-content">${esc(item.content)}</div></article>`).join('') ||
+    '<div class="panel model-status">저장된 기억이 없습니다.</div>';
+}
+async function loadMemoryPage(page = 1) {
+  const owner = memoryOwnerId('memory_owner');
+  const sequence = ++memoryRequestSequence;
+  document.getElementById('memory_count_info').textContent = '기억 불러오는 중...';
+  try {
+    const data = await api(`/api/memories?user_id=${encodeURIComponent(owner)}&page=${Math.max(1, Number(page || 1))}`);
+    if (sequence !== memoryRequestSequence || document.getElementById('memory_owner').value.trim() !== owner) return;
+    renderMemoryPage(data);
+  } catch (err) {
+    if (sequence === memoryRequestSequence && document.getElementById('memory_owner').value.trim() === owner)
+      document.getElementById('memory_count_info').textContent = `기억 조회 실패: ${err.message || err}`;
+  }
+}
+function setMemoryBusy(busy) {
+  memoryBusy = busy;
+  document.getElementById('memory_owner').disabled = busy;
+  document.querySelectorAll('#memory .memory-write').forEach(button => { button.disabled = busy; });
+}
+async function runMemoryAction(action, memoryId = '') {
+  if (memoryBusy) return;
+  const owner = memoryOwnerId('memory_owner');
+  const content = document.getElementById('memory_content').value.trim();
+  const query = document.getElementById('memory_delete_query').value.trim();
+  if (action === 'remember' && !content) { document.getElementById('memory_status').textContent = '기억할 내용을 입력하세요.'; return; }
+  if (action === 'delete_preview' && !memoryId && !query) { document.getElementById('memory_status').textContent = '삭제할 문구를 입력하세요.'; return; }
+  setMemoryBusy(true);
+  document.getElementById('memory_status').textContent = action === 'summary' ? '기억 요약 중...' : '처리 중...';
+  const post = body => api('/api/memories', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({user_id:owner, ...body})});
+  try {
+    let data = await post({action, content, query, memory_id:memoryId});
+    if (data.memory?.confirmation_required) {
+      setMarkdownContent('memory_result', data.response);
+      const approved = window.confirm(`${data.response}\\n\\n확인: 위 기억 삭제 / 취소: 삭제하지 않음`);
+      data = await post({action:approved ? 'delete_confirm' : 'delete_cancel', token:data.memory.confirmation_token});
+    }
+    if (document.getElementById('memory_owner').value.trim() === owner) {
+      setMarkdownContent('memory_result', data.response || '완료했습니다.');
+      document.getElementById('memory_status').textContent = '완료';
+      if (action === 'remember' && document.getElementById('memory_content').value.trim() === content)
+        document.getElementById('memory_content').value = '';
+      await loadMemoryPage(action === 'remember' ? 1 : memoryPage);
+    }
+  } catch (err) {
+    document.getElementById('memory_status').textContent = `처리 실패: ${err.message || err}`;
+  } finally {
+    setMemoryBusy(false);
+  }
+}
+document.getElementById('memory_items').addEventListener('click', event => {
+  const button = event.target.closest('[data-memory-delete]');
+  if (button) runMemoryAction('delete_preview', button.dataset.memoryDelete);
+});
 function loadPromptHistoryEnabled() {
   try {
     return sessionStorage.getItem('llmRoutingRememberPromptHistory') === 'true';
@@ -3835,6 +4040,9 @@ async function promptTestPayload(clientId) {
   if (!prompt.trim() && images.length) prompt = '첨부 이미지를 설명해 주세요.';
   if (!prompt.trim() && promptAttachments.some(item => isPdf(item.file))) prompt = '첨부 문서를 설명해 주세요.';
   const payload = {client_id: clientId};
+  // Persist the memory owner across tabs, reloads and server restarts.
+  // Keep UI memories separate from other browsers using the same admin login.
+  payload.user_id = memoryOwnerId();
   if (images.length) payload.images = images;
   if (!promptHistoryEnabled() || !prompt.trim()) {
     payload.prompt = prompt;
@@ -4578,7 +4786,8 @@ async function sendPrompt() {
   try {
     const modelSelect = document.getElementById('test_model');
     const gcpTargetId = (state.google_ai_studio || {}).target_id;
-    if (requestTargetId && requestTargetId !== gcpTargetId && (modelSelect.disabled || !modelSelect.value)) {
+    const memoryCommand = /^(?:(?:기억해|기억킬)(?:[\\s:：,]|$)|기억\\s?내용$)/u.test(prompt.trim());
+    if (!memoryCommand && requestTargetId && requestTargetId !== gcpTargetId && (modelSelect.disabled || !modelSelect.value)) {
       throw new Error('모델 목록 조회 완료 후 사용할 모델을 선택하세요. 조회 실패 시 모델 목록을 새로고침하세요.');
     }
     const selectedModel = requestTargetId ? modelSelect.value : '';
@@ -4596,7 +4805,16 @@ async function sendPrompt() {
   setAnswer('');
   document.getElementById('test_result').textContent = 'Running...';
   try {
-    const data = await sendPromptPages('/api/generate', payload);
+    let data = await sendPromptPages('/api/generate', payload);
+    if (data.memory?.confirmation_required) {
+      setAnswer(data.response || '삭제 대상을 확인해 주세요.');
+      const approved = window.confirm(`${data.response}\n\n확인: 위 기억 삭제 / 취소: 삭제하지 않음`);
+      data = await api('/api/generate', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({user_id:payload.user_id, client_id:payload.client_id,
+          prompt:`기억킬 ${approved ? '확인' : '취소'} ${data.memory.confirmation_token}`})
+      });
+    }
     const elapsedSeconds = (performance.now() - startedAt) / 1000;
     document.getElementById('test_status').textContent = '완료';
     document.getElementById('test_elapsed').textContent = `${elapsedSeconds.toFixed(2)}s`;
@@ -4883,6 +5101,15 @@ class RoutingHandler(BaseHTTPRequestHandler):
     def write_prompt_sse(self, payload: dict[str, Any], openai_compatible: bool = False) -> None:
         if not prompt_text(payload).strip():
             raise ValueError("prompt or messages is required.")
+        local = handle_memory_command(payload, MEMORY_DB_PATH)
+        if local is not None and not local["memory"].get("requires_summary"):
+            self.start_sse()
+            try:
+                self.write_sse_event("response", openai_chat_response(local) if openai_compatible else local)
+                self.write_sse_event("done", {"ok": True})
+            finally:
+                self.close_connection = True
+            return
         target = choose_target(payload)
         dispatch_metadata = dispatch_target_fields(target)
         dispatch_info = dispatch_info_fields(target, dispatch_metadata)
@@ -5009,6 +5236,19 @@ class RoutingHandler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
             return
+        if request_path == "/api/memories":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed_path.query)
+            try:
+                owner = str((query.get("user_id") or query.get("client_id") or [""])[0]).strip()
+                page = int((query.get("page") or ["1"])[0])
+                self.write_json(memory_page(MEMORY_DB_PATH, owner, page))
+            except (TypeError, ValueError) as exc:
+                self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
         if self.path == "/api/prompt-test-history":
             if not self.require_auth():
                 return
@@ -5110,6 +5350,15 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(openai_chat_response(route_prompt(self, payload)))
                 return
             if not self.require_auth():
+                return
+            if request_path == "/api/memories":
+                if payload.get("action") == "summary":
+                    owner = str(payload.get("user_id") or payload.get("client_id") or "").strip()
+                    if not owner:
+                        raise ValueError("기억 ID가 필요합니다.")
+                    self.write_json(route_prompt(self, {"user_id": owner, "client_id": "memory-ui", "prompt": "기억내용"}))
+                else:
+                    self.write_json(memory_action(MEMORY_DB_PATH, payload))
                 return
             if self.path == "/api/connection-status":
                 self.write_json(connection_status_payload(payload))

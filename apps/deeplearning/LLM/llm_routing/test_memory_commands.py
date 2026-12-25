@@ -1,0 +1,213 @@
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import server_routing as routing
+from memory_commands import handle_memory_command, with_memory_context, memory_summary_batches
+from reliable_layer.memory import ExplicitMemoryStore
+
+
+class MemoryCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "memory.sqlite3"
+        self.owner = {"user_id": "person-1"}
+
+    def command(self, text, **kwargs):
+        return handle_memory_command({**self.owner, "prompt": text, **kwargs}, self.path)
+
+    def test_save_reopen_recall_all_and_isolate_users(self):
+        for index in range(25):
+            self.command(f"기억해 할 일 {index}")
+        # A new store instance reads the same disk database, beyond the context limit.
+        self.assertEqual(len(ExplicitMemoryStore(self.path).list_for_user("person-1", None)), 25)
+        result = self.command("기억내용")
+        self.assertEqual(result["memory"]["count"], 25)
+        self.assertEqual(result["memory"]["items"][0]["content"], "할 일 0")
+        self.assertEqual(result["memory"]["items"][-1]["content"], "할 일 24")
+        self.assertEqual(self.command("기억내용", user_id="person-2")["memory"]["count"], 0)
+
+    def test_explicit_prefix_only_and_empty_validation(self):
+        for text in ("기억해줘 내일 출근", "왜 기억해 라고 하나요?", "기억내용을 설명해줘"):
+            self.assertIsNone(self.command(text))
+        with self.assertRaises(ValueError):
+            self.command("기억해:")
+        with self.assertRaises(ValueError):
+            handle_memory_command({"prompt": "기억내용"}, self.path)
+        self.assertFalse(self.path.exists())
+        self.command("기억해:\n보고서 제출\n회의 준비")
+        self.assertIn("보고서 제출\n   회의 준비", self.command("기억내용")["response"])
+
+    def test_history_does_not_replay_old_commands_and_multimodal_latest_user_works(self):
+        payload = {**self.owner, "messages": [
+            {"role": "user", "content": "기억해 예전 할 일"},
+            {"role": "assistant", "content": "저장했습니다"},
+            {"role": "user", "content": "일반 질문"},
+        ]}
+        self.assertIsNone(handle_memory_command(payload, self.path))
+        self.assertFalse(self.path.exists())
+        payload["messages"].append({"role": "user", "content": [
+            {"type": "text", "text": "기억해 새 할 일"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]})
+        handle_memory_command(payload, self.path)
+        self.assertEqual(self.command("기억내용")["memory"]["count"], 1)
+
+    def test_context_is_bounded_keeps_history_images_and_does_not_mutate(self):
+        self.command("기억해 " + "가" * 100)
+        payload = {**self.owner, "messages": [
+            {"role": "system", "content": "기존 시스템 지시"},
+            {"role": "user", "content": [{"type": "text", "text": "오늘 할 일은?"}]},
+        ], "images": ["data:image/png;base64,AA=="]}
+        original = copy.deepcopy(payload)
+        prepared = with_memory_context(payload, self.path, max_chars=10)
+        self.assertIn('"' + "가" * 10 + '"', prepared["messages"][0]["content"])
+        self.assertNotIn("가" * 11, prepared["messages"][0]["content"])
+        self.assertEqual(prepared["messages"][1:], payload["messages"])
+        self.assertEqual(prepared["images"], payload["images"])
+        self.assertEqual(payload, original)
+        for kind in ("openai", "vllm", "ollama"):
+            target = routing.LLMTarget(id="test", name="test", host="localhost", port=1, api_type=kind)
+            _, backend = routing.build_backend_payload(target, prepared)
+            if kind == "ollama":
+                self.assertIn("참고 데이터", backend["system"])
+                self.assertIn("오늘 할 일은?", backend["prompt"])
+                self.assertNotIn("참고 데이터", backend["prompt"])
+            else:
+                self.assertEqual(backend["messages"][0]["role"], "system")
+        disabled = {**self.owner, "prompt": "질문", "use_memory": False}
+        self.assertEqual(with_memory_context(disabled, self.path), disabled)
+        self.assertEqual(with_memory_context({"prompt": "질문"}, self.path), {"prompt": "질문"})
+
+    def test_commands_need_no_backend_and_compare_does_not_save_per_target(self):
+        with patch.object(routing, "MEMORY_DB_PATH", self.path), patch.object(routing, "choose_target") as choose:
+            result = routing.route_prompt(Mock(), {**self.owner, "prompt": "기억해 내일 회의"})
+            self.assertEqual(result["llm_dispatch_count"], 0)
+            choose.assert_not_called()
+            routing.compare_prompt(Mock(), {**self.owner, "prompt": "기억해 다음 주 제출"})
+            recalled = self.command("기억내용")
+            self.assertEqual(recalled["memory"]["count"], 2)
+            self.assertEqual(routing.route_bedrock_prompt(Mock(), {"user_id": "empty", "prompt": "기억내용"})["memory"]["count"], 0)
+            self.assertEqual(routing.route_gcp_prompt(Mock(), {"user_id": "empty", "prompt": "기억내용"})["memory"]["count"], 0)
+            openai = routing.openai_chat_response(recalled)
+            self.assertEqual(openai["memory"]["count"], 2)
+            self.assertIn("내일 회의", openai["choices"][0]["message"]["content"])
+
+    def test_normal_route_injects_memory_once_and_preserves_request(self):
+        self.command("기억해 금요일 보고서 제출")
+        payload = {**self.owner, "prompt": "무엇을 준비할까요?"}
+        original = copy.deepcopy(payload)
+        target = routing.LLMTarget(id="test", name="test", host="localhost", port=1)
+        with (patch.object(routing, "MEMORY_DB_PATH", self.path),
+              patch.object(routing, "choose_target", return_value=target),
+              patch.object(routing, "prompt_failover_targets", return_value=[target]),
+              patch.object(routing, "dispatch_prompt_to_target", return_value={"response": "준비"}) as send):
+            routing.route_prompt(Mock(), payload)
+        sent = send.call_args.args[1]
+        self.assertEqual(sent["messages"][-1]["content"], payload["prompt"])
+        self.assertIn("금요일 보고서 제출", sent["messages"][0]["content"])
+        self.assertEqual(payload, original)
+
+    def test_streaming_memory_returns_saved_response_without_target_selection(self):
+        handler = routing.RoutingHandler.__new__(routing.RoutingHandler)
+        with (patch.object(routing, "MEMORY_DB_PATH", self.path),
+              patch.object(routing, "choose_target") as choose,
+              patch.object(handler, "start_sse"),
+              patch.object(handler, "write_sse_event") as event):
+            handler.write_prompt_sse({**self.owner, "prompt": "기억해 테스트"}, openai_compatible=True)
+        choose.assert_not_called()
+        self.assertEqual(event.call_args_list[0].args[0], "response")
+        self.assertTrue(event.call_args_list[0].args[1]["memory"]["persisted"])
+        self.assertEqual(event.call_args_list[-1].args, ("done", {"ok": True}))
+
+    def test_deletion_requires_confirmation_and_keeps_new_matches_and_other_users(self):
+        self.command("기억해 보고서 제출")
+        self.command("기억해 회의 준비")
+        self.command("기억해 보고서 제출", user_id="other")
+        preview = self.command("기억킬 보고서")["memory"]
+        token = preview["confirmation_token"]
+        self.assertTrue(preview["confirmation_required"])
+        self.assertEqual(self.command("기억내용")["memory"]["count"], 2)
+        with self.assertRaises(ValueError):
+            self.command(f"기억킬 확인 {token}", user_id="other")
+        self.command("기억해 보고서 추가")
+        # A fresh store after preview proves confirmation survives server restart.
+        self.assertEqual(ExplicitMemoryStore(self.path).confirm_deletion("person-1", token), 1)
+        remaining = [item["content"] for item in self.command("기억내용")["memory"]["items"]]
+        self.assertEqual(remaining, ["회의 준비", "보고서 추가"])
+        self.assertEqual(self.command("기억내용", user_id="other")["memory"]["count"], 1)
+        with self.assertRaises(ValueError):
+            self.command(f"기억킬 확인 {token}")
+
+    def test_deletion_cancel_expiry_and_stale_snapshot_preserve_memories(self):
+        self.command("기억해 회의 준비")
+        token = self.command("기억킬 전체")["memory"]["confirmation_token"]
+        self.assertEqual(self.command(f"기억킬 취소 {token}")["memory"]["action"], "delete_cancelled")
+        with self.assertRaises(ValueError):
+            self.command(f"기억킬 확인 {token}")
+        token = self.command("기억킬 전체")["memory"]["confirmation_token"]
+        store = ExplicitMemoryStore(self.path)
+        import time
+        with patch("reliable_layer.memory.time.time", return_value=time.time() + 601):
+            with self.assertRaises(ValueError):
+                self.command(f"기억킬 확인 {token}")
+        token = self.command("기억킬 전체")["memory"]["confirmation_token"]
+        store.clear_user("person-1")
+        store.remember("person-1", "수정된 회의 준비")
+        with self.assertRaises(ValueError):
+            self.command(f"기억킬 확인 {token}")
+        self.assertEqual(self.command("기억내용")["memory"]["count"], 1)
+
+    def test_deletion_missing_description_and_no_matches_never_delete(self):
+        self.command("기억해 회의 준비")
+        for command in ("기억킬", "기억킬 확인", "기억킬 확인 invalid"):
+            with self.assertRaises(ValueError):
+                self.command(command)
+        result = self.command("기억킬 없는 내용")["memory"]
+        self.assertFalse(result["confirmation_required"])
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(self.command("기억내용")["memory"]["count"], 1)
+
+    def test_summary_uses_all_saved_text_without_history_or_attachments(self):
+        self.command("기억해 " + "가" * 9000 + "끝표시")
+        self.command("기억해 내일 10시 회의")
+        original = {**self.owner, "prompt": "기억내용", "images": ["private-image"],
+                    "messages": [{"role": "user", "content": "불필요한 과거 대화"}]}
+        target = routing.LLMTarget(id="test", name="test", host="localhost", port=1)
+        before = self.command("기억내용")["memory"]["items"]
+        with (patch.object(routing, "MEMORY_DB_PATH", self.path),
+              patch.object(routing, "choose_target", return_value=target),
+              patch.object(routing, "prompt_failover_targets", return_value=[target]),
+              patch.object(routing, "dispatch_prompt_to_target", return_value={"response": "요약 결과", "llm_dispatch_count": 1}) as send):
+            result = routing.route_prompt(Mock(), original)
+        self.assertEqual(send.call_count, 2)
+        sent = [call.args[1] for call in send.call_args_list]
+        self.assertTrue(all(p["use_memory"] is False and "images" not in p for p in sent))
+        self.assertTrue(all("불필요한 과거 대화" not in str(p) for p in sent))
+        self.assertIn("끝표시", str(sent))
+        self.assertIn("내일 10시 회의", str(sent))
+        self.assertEqual(result["llm_dispatch_count"], 2)
+        self.assertTrue(result["memory"]["summarized"])
+        self.assertIn("요약 결과", result["response"])
+        self.assertEqual(self.command("기억내용")["memory"]["items"], before)
+        chunks = memory_summary_batches(before)
+        self.assertTrue(all(len(chunk) <= 8000 for chunk in chunks))
+        self.assertIn("가" * 9000 + "끝표시", "".join(chunks))
+
+    def test_summary_failure_does_not_modify_saved_memories(self):
+        self.command("기억해 회의 준비")
+        target = routing.LLMTarget(id="test", name="test", host="localhost", port=1)
+        with (patch.object(routing, "MEMORY_DB_PATH", self.path),
+              patch.object(routing, "choose_target", return_value=target),
+              patch.object(routing, "prompt_failover_targets", return_value=[target]),
+              patch.object(routing, "dispatch_prompt_to_target", side_effect=RuntimeError("offline"))):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                routing.route_prompt(Mock(), {**self.owner, "prompt": "기억내용"})
+        self.assertEqual(self.command("기억내용")["memory"]["count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

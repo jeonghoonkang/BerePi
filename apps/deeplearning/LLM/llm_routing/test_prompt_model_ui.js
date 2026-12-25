@@ -21,7 +21,7 @@ function setup() {
   ];
   const context = vm.createContext({
     document: {getElementById(id) {
-      return elements[id] ||= {value:'', textContent:'', innerHTML:'', disabled:false, checked:id === 'image_continue', options:[{textContent:'Mac'}], selectedIndex:0, focus() {}};
+      return elements[id] ||= {value:'', textContent:'', innerHTML:'', disabled:false, checked:id === 'image_continue', options:[{textContent:'Mac'}], selectedIndex:0, focus() {}, addEventListener() {}};
     }, querySelectorAll:() => []},
     localStorage: {getItem:key => saved.get(key) || null, setItem:(key,value) => saved.set(key,value), removeItem:key => saved.delete(key)},
     state: {targets}, esc:String, testModelLookupKey:null, testModelLookupSequence:0,
@@ -36,10 +36,13 @@ function setup() {
     },
     performance:{now:() => 0}, window:{setInterval:() => 1, clearInterval:() => {}},
     setAnswer:() => {}, promptResponseDetails:() => '', selectedTargetLabel:() => '',
+    setMarkdownContent:(id, text) => { context.document.getElementById(id).textContent=text; },
     rememberPromptExchange:async () => {}, refresh:async () => {},
   });
   vm.runInContext(require('node:fs').readFileSync(require.resolve('./pdf_prompt.js'), 'utf8'), context);
   for (const [start,end] of [
+    ['function esc(', 'function inlineMarkdown('],
+    ['let memoryPage = 1;', 'function loadPromptHistoryEnabled('],
     ['async function loadPromptTestModels(', 'function renderAutoTargetRows('],
     ['async function promptTestPayload(', 'async function rememberPromptExchange('],
     ['async function sendPrompt(', 'function selectedTargetLabel('],
@@ -116,6 +119,145 @@ test('selected model, typed prompt and clipboard image travel in one request', a
   h.get('test_prompt').value='';
   const imageOnly=await h.context.promptTestPayload('web-ui');
   assert.equal(imageOnly.prompt,'첨부 이미지를 설명해 주세요.');
+});
+
+test('memory owner persists across UI routes and accepts a chosen ID', async () => {
+  const h=setup();
+  h.get('test_prompt').value='기억해 내일 회의';
+  const first=await h.context.promptTestPayload('web-ui');
+  assert.match(first.user_id,/^browser-/);
+  h.get('test_memory_user_id').value='';
+  const second=await h.context.promptTestPayload('web-ui-compare');
+  assert.equal(second.user_id,first.user_id);
+  h.get('test_memory_user_id').value='my-todos';
+  const chosen=await h.context.promptTestPayload('web-ui');
+  assert.equal(chosen.user_id,'my-todos');
+  assert.equal(h.saved.get('llmRoutingMemoryUserId'),'my-todos');
+});
+
+test('memory commands send even when the selected backend model is unavailable', async () => {
+  const h=setup();
+  h.get('test_target').value='mac';
+  h.get('test_model').disabled=true;
+  h.get('test_prompt').value='기억내용';
+  h.context.api=async (url,options) => {
+    h.calls.push({url,payload:JSON.parse(options.body)});
+    return {response:'기억한 할 일이 없습니다.',model:'routing-memory'};
+  };
+  await h.context.sendPrompt();
+  assert.equal(h.calls.at(-1).payload.prompt,'기억내용');
+  assert.equal(h.get('test_status').textContent,'완료');
+});
+
+test('memory deletion waits for the browser confirmation and sends approve or cancel', async () => {
+  for (const approved of [true,false]) {
+    const h=setup();
+    h.get('test_prompt').value='기억킬 보고서';
+    h.get('test_target').value='mac';
+    h.get('test_model').disabled=true;
+    let confirmed=false;
+    const token='a'.repeat(32);
+    h.context.window.confirm=message => {
+      assert.match(message,/보고서 제출/);
+      assert.equal(h.calls.length,1);
+      confirmed=true;
+      return approved;
+    };
+    h.context.api=async (url,options) => {
+      const payload=JSON.parse(options.body);
+      h.calls.push({url,payload});
+      if (h.calls.length===1) return {response:'보고서 제출을 삭제할까요?',
+        memory:{confirmation_required:true,confirmation_token:token}};
+      assert.equal(confirmed,true);
+      assert.equal(payload.prompt,`기억킬 ${approved ? '확인' : '취소'} ${token}`);
+      assert.equal(payload.user_id,h.calls[0].payload.user_id);
+      assert.equal(payload.images,undefined);
+      return {response:approved ? '삭제했습니다.' : '취소했습니다.'};
+    };
+    await h.context.sendPrompt();
+    assert.equal(h.calls.length,2);
+    assert.equal(h.get('test_status').textContent,'완료');
+  }
+});
+
+test('memory tab renders pagination, escaped content and zero-byte file usage', async () => {
+  const h=setup();
+  assert.match(html,/data-tab="memory">기억<\/button>/);
+  h.get('memory_owner').value='my id/&';
+  h.context.api=async url => {
+    assert.match(url,/user_id=my%20id%2F%26/);
+    return {page:1,total_pages:2,total_count:26,page_size:25,max_file_bytes:2097152,total_bytes:1000,
+      files:[{name:'memory.sqlite3',bytes:1000},{name:'memory.part-000001.sqlite3',bytes:0}],
+      items:[{id:'a'.repeat(32),number:26,created_at:1,content:'<img src=x onerror=alert(1)>'}]};
+  };
+  await h.context.loadMemoryPage();
+  assert.equal(h.get('memory_prev').disabled,true);
+  assert.equal(h.get('memory_next').disabled,false);
+  assert.match(h.get('memory_items').innerHTML,/&lt;img/);
+  assert.doesNotMatch(h.get('memory_items').innerHTML,/<img/);
+  assert.match(h.get('memory_storage_info').textContent,/빈 파일 1개/);
+  assert.match(h.get('memory_files').textContent,/part-000001.sqlite3: 0 B/);
+  assert.equal(h.get('test_memory_user_id').value,'my id/&');
+});
+
+test('memory tab saves into the shared owner and refreshes the first page', async () => {
+  const h=setup();
+  h.get('memory_owner').value='person';
+  h.get('memory_content').value='회의 준비';
+  h.context.api=async (url,options) => {
+    if (!options) return {page:1,total_pages:1,total_count:1,items:[],files:[]};
+    const payload=JSON.parse(options.body);
+    h.calls.push(payload);
+    return {response:'기억했습니다.'};
+  };
+  await h.context.runMemoryAction('remember');
+  assert.equal(h.calls[0].content,'회의 준비');
+  assert.equal(h.calls[0].user_id,'person');
+  assert.equal(h.get('memory_content').value,'');
+  assert.equal(h.get('memory_status').textContent,'완료');
+  assert.equal(h.get('memory_owner').disabled,false);
+});
+
+test('memory tab item deletion confirms exact preview before approve or cancel', async () => {
+  for (const approved of [true,false]) {
+    const h=setup();
+    h.get('memory_owner').value='person';
+    const token='a'.repeat(32);
+    h.context.window.confirm=text => {assert.match(text,/회의 준비/);assert.equal(h.calls.length,1);return approved;};
+    h.context.api=async (url,options) => {
+      if (!options) return {page:1,total_pages:1,total_count:0,items:[],files:[]};
+      const payload=JSON.parse(options.body);
+      h.calls.push(payload);
+      if (payload.action==='delete_preview') return {response:'회의 준비를 삭제할까요?',memory:{confirmation_required:true,confirmation_token:token}};
+      return {response:'처리했습니다.'};
+    };
+    await h.context.runMemoryAction('delete_preview','selected-id');
+    assert.equal(h.calls[0].memory_id,'selected-id');
+    assert.equal(h.calls[1].action,approved ? 'delete_confirm' : 'delete_cancel');
+    assert.equal(h.calls[1].token,token);
+    assert.equal(h.calls[1].user_id,'person');
+  }
+});
+
+test('memory tab ignores late lists for an old owner and recovers controls on errors', async () => {
+  const h=setup();
+  let resolveFirst;
+  h.context.api=async url => {
+    if (url.includes('user_id=first')) return new Promise(resolve => {resolveFirst=resolve;});
+    return {page:1,total_pages:1,total_count:1,items:[{id:'second-id',number:1,created_at:1,content:'second memory'}],files:[]};
+  };
+  h.get('memory_owner').value='first';
+  const first=h.context.loadMemoryPage();
+  h.get('memory_owner').value='second';
+  await h.context.loadMemoryPage();
+  resolveFirst({page:1,total_pages:1,total_count:99,items:[{content:'old owner memory'}],files:[]});
+  await first;
+  assert.match(h.get('memory_items').innerHTML,/second memory/);
+  assert.doesNotMatch(h.get('memory_items').innerHTML,/old owner/);
+  h.context.api=async () => {throw new Error('offline');};
+  await h.context.runMemoryAction('summary');
+  assert.match(h.get('memory_status').textContent,/offline/);
+  assert.equal(h.get('memory_owner').disabled,false);
 });
 
 test('image generation submits explicit dimensions and exposes authenticated JPG preview/download', async () => {

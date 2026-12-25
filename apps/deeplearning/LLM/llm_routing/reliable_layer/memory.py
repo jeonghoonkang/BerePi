@@ -1,34 +1,299 @@
 from __future__ import annotations
-import json, sqlite3, threading, time, uuid
+
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+MAX_MEMORY_FILE_BYTES = 2 * 1024 * 1024
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
 
 class ExplicitMemoryStore:
-    """User-scoped memory that writes only after explicit caller consent."""
-    def __init__(self, path: str | Path) -> None:
-        self.path, self._lock = Path(path), threading.RLock()
+    """User documents in bounded SQLite shards, with recoverable cross-file deletion."""
+
+    def __init__(self, path: str | Path, *, max_file_bytes: int = MAX_MEMORY_FILE_BYTES) -> None:
+        self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock, self._connect() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS explicit_memories (
-              id TEXT PRIMARY KEY, user_id TEXT NOT NULL, content TEXT NOT NULL,
-              metadata_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_memories_user ON explicit_memories(user_id, updated_at DESC)")
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=10); db.row_factory = sqlite3.Row; return db
+        self.max_file_bytes = (max_file_bytes // 4096) * 4096
+        if self.max_file_bytes < 65536:
+            raise ValueError("Memory file limit must be at least 64 KiB.")
+        self.chunk_bytes = min(256 * 1024, self.max_file_bytes // 4)
+        with _LOCKS_GUARD:
+            self._lock = _LOCKS.setdefault(str(self.path), threading.RLock())
+        with self._guard(recover=False):
+            self.path.touch(exist_ok=True)
+            if self.path.stat().st_size:
+                self._initialize_file(self.path)
+                self._migrate_legacy()
+                if self.path.stat().st_size > self.max_file_bytes:
+                    with self._connect(self.path, enforce_limit=False) as db:
+                        db.execute("VACUUM")
+                with self._connect(self.path):
+                    pass
+            self._recover_deletions()
+            self._compact_files()
+
+    @contextmanager
+    def _guard(self, *, recover: bool = True) -> Iterator[None]:
+        with self._lock, self.path.with_name(self.path.name + ".lock").open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if recover:
+                    self._recover_deletions()
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def _connect(self, path: Path, *, enforce_limit: bool = True) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            if enforce_limit:
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                pages = db.execute(f"PRAGMA max_page_count={self.max_file_bytes // page_size}").fetchone()[0]
+                if pages * page_size > self.max_file_bytes:
+                    raise ValueError(f"Memory file exceeds configured size: {path}")
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def _initialize_file(self, path: Path) -> None:
+        with self._connect(path, enforce_limit=False) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS memory_documents (
+                id TEXT NOT NULL, kind TEXT NOT NULL, user_id TEXT NOT NULL,
+                part INTEGER NOT NULL, parts INTEGER NOT NULL, payload BLOB NOT NULL,
+                PRIMARY KEY (kind, user_id, id, part))""")
+
+    def files(self) -> list[Path]:
+        pattern = re.compile(re.escape(self.path.stem) + r"\.part-(\d{6,})" + re.escape(self.path.suffix))
+        numbered = []
+        for path in self.path.parent.iterdir():
+            match = pattern.fullmatch(path.name)
+            if match:
+                numbered.append((int(match[1]), path))
+        return [self.path, *(path for _, path in sorted(numbered))]
+
+    def _next_file(self) -> Path:
+        last = self.files()[-1]
+        index = 1 if last == self.path else int(last.stem.rsplit("-", 1)[1]) + 1
+        path = self.path.with_name(f"{self.path.stem}.part-{index:06d}{self.path.suffix}")
+        self._initialize_file(path)
+        return path
+
+    def _write_document(self, kind: str, owner: str, doc_id: str, document: dict[str, Any],
+                        *, numbered_only: bool = False) -> None:
+        data = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        total = max(1, (len(data) + self.chunk_bytes - 1) // self.chunk_bytes)
+        candidates = [path for path in self.files() if not numbered_only or path != self.path]
+        for part in range(total):
+            payload = data[part * self.chunk_bytes:(part + 1) * self.chunk_bytes]
+            # Refill existing smaller/zero-byte files before allocating another number.
+            for path in candidates:
+                try:
+                    if not path.stat().st_size:
+                        self._initialize_file(path)
+                    with self._connect(path) as db:
+                        db.execute("INSERT INTO memory_documents VALUES (?, ?, ?, ?, ?, ?)",
+                                   (doc_id, kind, owner, part, total, payload))
+                    break
+                except sqlite3.DatabaseError as exc:
+                    if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+                        raise
+            else:
+                path = self._next_file()
+                candidates.append(path)
+                # A failure on a fresh file is not ordinary rotation (e.g. disk full).
+                with self._connect(path) as db:
+                    db.execute("INSERT INTO memory_documents VALUES (?, ?, ?, ?, ?, ?)",
+                               (doc_id, kind, owner, part, total, payload))
+
+    def _documents(self, kind: str, owner: str | None = None) -> list[tuple[str, str, dict[str, Any]]]:
+        groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        for path in self.files():
+            if not path.stat().st_size:
+                continue
+            with self._connect(path, enforce_limit=False) as db:
+                sql = "SELECT * FROM memory_documents WHERE kind=?"
+                args = (kind,) if owner is None else (kind, owner)
+                if owner is not None:
+                    sql += " AND user_id=?"
+                for row in db.execute(sql, args):
+                    groups.setdefault((row["user_id"], row["id"]), []).append(row)
+        documents = []
+        for (user_id, doc_id), rows in groups.items():
+            rows.sort(key=lambda row: row["part"])
+            total = rows[0]["parts"]
+            if len(rows) != total or any(row["part"] != i or row["parts"] != total for i, row in enumerate(rows)):
+                continue  # Interrupted appends must never expose partial memories or confirmations.
+            document = json.loads(b"".join(row["payload"] for row in rows).decode("utf-8"))
+            documents.append((user_id, doc_id, document))
+        return documents
+
+    def _remove_documents(self, owner: str, targets: list[tuple[str, str]], *, skip_root: bool = False) -> set[Path]:
+        changed = set()
+        for path in self.files():
+            if (skip_root and path == self.path) or not path.stat().st_size:
+                continue
+            with self._connect(path) as db:
+                db.executemany("DELETE FROM memory_documents WHERE user_id=? AND kind=? AND id=?",
+                               [(owner, kind, doc_id) for kind, doc_id in targets])
+                if db.total_changes:
+                    changed.add(path)
+        return changed
+
+    def _compact_files(self, paths: set[Path] | None = None, *, force: bool = False) -> None:
+        """Shrink each file in place; zero-byte placeholders retain their names/inodes."""
+        for path in self.files() if paths is None else sorted(paths):
+            if not path.stat().st_size:
+                continue
+            with self._connect(path) as db:
+                empty = db.execute("SELECT 1 FROM memory_documents LIMIT 1").fetchone() is None
+                free_pages = db.execute("PRAGMA freelist_count").fetchone()[0]
+                if not empty and (force or free_pages):
+                    db.execute("VACUUM")
+            if empty:
+                # SQLite cannot keep a valid database at zero bytes. Close it first;
+                # readers skip this placeholder, and the next write recreates its schema.
+                with path.open("r+b") as placeholder:
+                    placeholder.truncate(0)
+                    placeholder.flush()
+                    os.fsync(placeholder.fileno())
+
+    def _recover_deletions(self) -> None:
+        for owner, intent_id, intent in self._documents("deletion"):
+            changed = self._remove_documents(owner, intent["targets"])
+            changed.update(self._remove_documents(owner, [("deletion", intent_id)]))
+            self._compact_files(changed, force=True)
+
+    def _delete_documents(self, owner: str, targets: list[tuple[str, str]]) -> None:
+        if not targets:
+            return
+        intent_id = uuid.uuid4().hex
+        self._write_document("deletion", owner, intent_id, {"targets": targets})
+        self._recover_deletions()
+
+    def _migrate_legacy(self) -> None:
+        """Keep the original tables until every original row is durably copied."""
+        with self._connect(self.path, enforce_limit=False) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "explicit_memories" not in tables:
+            return
+        copied = {(owner, doc_id) for owner, doc_id, _ in self._documents("memory")}
+        with self._connect(self.path, enforce_limit=False) as db:
+            for row in db.execute("SELECT rowid AS legacy_order, * FROM explicit_memories"):
+                if (row["user_id"], row["id"]) in copied:
+                    continue
+                self._remove_documents(row["user_id"], [("memory", row["id"])], skip_root=True)
+                self._write_document("memory", row["user_id"], row["id"], {
+                    "content": row["content"], "metadata": json.loads(row["metadata_json"] or "{}"),
+                    "created_at": row["created_at"], "updated_at": row["updated_at"],
+                    "order": row["legacy_order"],
+                }, numbered_only=True)
+            if "memory_deletion_requests" in tables:
+                requests = {(owner, doc_id) for owner, doc_id, _ in self._documents("request")}
+                for row in db.execute("SELECT * FROM memory_deletion_requests"):
+                    if (row["user_id"], row["token"]) in requests:
+                        continue
+                    self._remove_documents(row["user_id"], [("request", row["token"])], skip_root=True)
+                    self._write_document("request", row["user_id"], row["token"], {
+                        "items": json.loads(row["snapshot_json"]), "expires_at": row["expires_at"],
+                    }, numbered_only=True)
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DROP TABLE explicit_memories")
+            db.execute("DROP TABLE IF EXISTS memory_deletion_requests")
+
     def remember(self, user_id: str, content: str, metadata: dict[str, Any] | None = None) -> str:
-        user_id, content = user_id.strip(), content.strip()
-        if not user_id: raise ValueError("user_id is required to save memory.")
-        if not content: raise ValueError("memory content is required.")
+        owner, content = user_id.strip(), content.strip()
+        if not owner or not content:
+            raise ValueError("user_id and memory content are required.")
         memory_id, now = uuid.uuid4().hex, time.time()
-        with self._lock, self._connect() as db:
-            db.execute("INSERT INTO explicit_memories VALUES (?, ?, ?, ?, ?, ?)", (memory_id, user_id, content, json.dumps(metadata or {}, ensure_ascii=False), now, now))
+        with self._guard():
+            self._write_document("memory", owner, memory_id, {
+                "content": content, "metadata": metadata or {}, "created_at": now,
+                "updated_at": now, "order": time.time_ns(),
+            })
         return memory_id
-    def list_for_user(self, user_id: str, limit: int = 20) -> list[dict[str, Any]]:
-        if not user_id.strip() or limit <= 0: return []
-        with self._lock, self._connect() as db:
-            rows = db.execute("SELECT * FROM explicit_memories WHERE user_id=? ORDER BY updated_at DESC LIMIT ?", (user_id.strip(), limit)).fetchall()
-        return [{"id": r["id"], "content": r["content"], "metadata": json.loads(r["metadata_json"] or "{}"), "created_at": r["created_at"], "updated_at": r["updated_at"]} for r in rows]
+
+    def _list_for_user(self, owner: str) -> list[dict[str, Any]]:
+        docs = self._documents("memory", owner)
+        docs.sort(key=lambda item: (item[2]["updated_at"], item[2].get("order", 0), item[1]), reverse=True)
+        return [{"id": doc_id, **{key: doc[key] for key in
+                 ("content", "metadata", "created_at", "updated_at")}} for _, doc_id, doc in docs]
+
+    def list_for_user(self, user_id: str, limit: int | None = 20) -> list[dict[str, Any]]:
+        if not user_id.strip() or (limit is not None and limit <= 0):
+            return []
+        with self._guard():
+            items = self._list_for_user(user_id.strip())
+            return items if limit is None else items[:limit]
+
     def delete(self, user_id: str, memory_id: str) -> bool:
-        with self._lock, self._connect() as db: return db.execute("DELETE FROM explicit_memories WHERE id=? AND user_id=?", (memory_id, user_id.strip())).rowcount > 0
+        with self._guard():
+            found = any(doc_id == memory_id for _, doc_id, _ in self._documents("memory", user_id.strip()))
+            if found:
+                self._delete_documents(user_id.strip(), [("memory", memory_id)])
+            return found
+
     def clear_user(self, user_id: str) -> int:
-        with self._lock, self._connect() as db: return db.execute("DELETE FROM explicit_memories WHERE user_id=?", (user_id.strip(),)).rowcount
+        with self._guard():
+            targets = [("memory", doc_id) for _, doc_id, _ in self._documents("memory", user_id.strip())]
+            self._delete_documents(user_id.strip(), targets)
+            return len(targets)
+
+    def snapshot_for_user(self, user_id: str) -> dict[str, Any]:
+        with self._guard():
+            return {
+                "items": self._list_for_user(user_id.strip()),
+                "files": [{"name": path.name, "bytes": path.stat().st_size} for path in self.files()],
+                "max_file_bytes": self.max_file_bytes,
+            }
+
+    def preview_deletion(self, user_id: str, description: str, *, memory_ids: list[str] | None = None) -> dict[str, Any]:
+        owner, description = user_id.strip(), description.strip()
+        if not owner or not description:
+            raise ValueError("기억 ID와 삭제할 내용이 필요합니다.")
+        def normalized(text: str) -> str:
+            return " ".join(text.casefold().split())
+        with self._guard():
+            expired = [("request", doc_id) for _, doc_id, doc in self._documents("request", owner)
+                       if doc["expires_at"] < time.time()]
+            self._delete_documents(owner, expired)
+            query = normalized(description)
+            selected = set(memory_ids) if memory_ids is not None else None
+            items = [{key: item[key] for key in ("id", "content", "updated_at")}
+                     for item in reversed(self._list_for_user(owner))
+                     if (selected is None or item["id"] in selected)
+                     and (query == "전체" or query in normalized(item["content"]))]
+            token = uuid.uuid4().hex if items else ""
+            if items:
+                self._write_document("request", owner, token, {"items": items, "expires_at": time.time() + 600})
+            return {"token": token, "items": items}
+
+    def confirm_deletion(self, user_id: str, token: str, *, cancel: bool = False) -> int:
+        owner = user_id.strip()
+        with self._guard():
+            request = next((doc for _, doc_id, doc in self._documents("request", owner) if doc_id == token), None)
+            if request is None or request["expires_at"] < time.time():
+                raise ValueError("삭제 확인 요청이 없거나 만료되었습니다. 기억킬로 대상을 다시 확인하세요.")
+            if cancel:
+                self._delete_documents(owner, [("request", token)])
+                return 0
+            items = {item["id"]: item for item in self._list_for_user(owner)}
+            for snapshot in request["items"]:
+                item = items.get(snapshot["id"])
+                if item is None or item["content"] != snapshot["content"] or item["updated_at"] != snapshot["updated_at"]:
+                    raise ValueError("확인 대기 중 기억이 변경되었습니다. 기억킬로 대상을 다시 확인하세요.")
+            targets = [("memory", item["id"]) for item in request["items"]] + [("request", token)]
+            self._delete_documents(owner, targets)
+            return len(request["items"])

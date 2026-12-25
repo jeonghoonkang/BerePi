@@ -12,3 +12,4 @@ cloud_gcp/gcp_settings.json
 cloud_gcp/service-account*.json
 image_generation_settings.json
 .image-settings-*
+reliable_layer/data/
