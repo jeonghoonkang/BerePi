@@ -10,7 +10,7 @@ from typing import Any
 from reliable_layer.memory import ExplicitMemoryStore
 
 REMEMBER_COMMAND = re.compile(r"기억해(?:[\s:：,]+(.*))?", re.DOTALL)
-FORGET_COMMAND = re.compile(r"기억킬(?:[\s:：,]+(.*))?", re.DOTALL)
+FORGET_COMMAND = re.compile(r"(?:기억킬|저장킬)(?:[\s:：,]+(.*))?", re.DOTALL)
 RAW_RECALL_COMMANDS = {"기억내용 원본", "기억 내용 원본"}
 RECALL_COMMANDS = {"기억내용", "기억 내용"} | RAW_RECALL_COMMANDS
 

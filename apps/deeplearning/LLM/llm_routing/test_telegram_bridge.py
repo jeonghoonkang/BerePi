@@ -269,10 +269,10 @@ class TelegramBridgeTests(unittest.TestCase):
 
     def test_memory_commands_send_notice_before_processing_and_final_result(self):
         commands = ('기억해 내일 회의', '기억해: 보고서 작성', '기억내용', '기억 내용',
-                    '기억내용 원본', '기억 내용 원본', '기억킬 회의', '기억킬 확인 ' + 'a' * 32, '기억킬 취소 ' + 'a' * 32,
+                    '기억내용 원본', '기억 내용 원본', '저장킬 회의', '저장킬 확인 ' + 'a' * 32, '기억킬 회의', '기억킬 확인 ' + 'a' * 32, '기억킬 취소 ' + 'a' * 32,
                     '/ask 기억내용')
         def route(payload):
-            self.assertIn('잠시 기다려 주세요', self.sent[-1]['text'])
+            self.assertTrue('잠시 기다려 주세요' in self.sent[-1]['text'] or '삭제 진행을 시작합니다' in self.sent[-1]['text'])
             item = self.bridge.history.page()['items'][0]
             self.assertEqual(item['acknowledgement_status'], 'sent')
             self.assertEqual(item['status'], 'processing')

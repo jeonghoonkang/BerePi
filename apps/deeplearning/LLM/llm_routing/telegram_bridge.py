@@ -702,6 +702,12 @@ class TelegramBridge:
                     '기억하겠습니다. 저장 중이니 잠시 기다려 주세요. 완료 후 다시 회신하겠습니다.'
                     if REMEMBER_COMMAND.fullmatch(text) else
                     '기억 명령을 접수했습니다. 처리 중이니 잠시 기다려 주세요. 결과는 완료 후 다시 회신하겠습니다.')
+        if text.startswith(('기억킬', '저장킬')):
+            response = '삭제 요청을 확인 중입니다. 잠시 기다려 주세요. 사용자 확인 후에만 삭제합니다.'
+            if re.match(r'^(?:기억킬|저장킬)[\s:：,]+확인\s', text):
+                response = '삭제 진행을 시작합니다. 확인 코드 검증 후 승인된 기억을 삭제하고 결과를 회신하겠습니다.'
+            elif re.match(r'^(?:기억킬|저장킬)[\s:：,]+취소\s', text):
+                response = '삭제 취소 요청을 처리 중입니다. 잠시 기다려 주세요.'
         self._update_message(history_id, acknowledgement=response, acknowledgement_status='pending',
                              acknowledgement_error='')
         payload = {'chat_id': message['chat']['id'], 'text': self._reply_parts(response)[0],
