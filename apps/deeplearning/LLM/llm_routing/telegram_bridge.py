@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from telegram_history import TelegramHistory
 from attachment_inputs import MAX_BYTES
-from memory_commands import is_memory_command
+from memory_commands import is_memory_command, RECALL_COMMANDS
 
 OCR_WAIT_SECONDS = 60
 OCR_CHOICES = {"ocr 실행": True, "네": True, "예": True, "yes": True,
@@ -696,8 +696,10 @@ class TelegramBridge:
             return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
         return self._generate(config, message, history_id, text)
 
-    def _acknowledge_memory(self, config: dict[str, Any], message: dict[str, Any], history_id: str) -> None:
-        response = '기억 명령을 접수했습니다. 처리 중이니 잠시 기다려 주세요. 결과는 완료 후 다시 회신하겠습니다.'
+    def _acknowledge_memory(self, config: dict[str, Any], message: dict[str, Any], history_id: str, text: str) -> None:
+        response = ('기억 내용을 확인 중입니다. 잠시 기다려 주세요. 확인 후 다시 회신하겠습니다.'
+                    if text in RECALL_COMMANDS else
+                    '기억 명령을 접수했습니다. 처리 중이니 잠시 기다려 주세요. 결과는 완료 후 다시 회신하겠습니다.')
         self._update_message(history_id, acknowledgement=response, acknowledgement_status='pending',
                              acknowledgement_error='')
         payload = {'chat_id': message['chat']['id'], 'text': self._reply_parts(response)[0],
@@ -733,7 +735,7 @@ class TelegramBridge:
         error = ''
         try:
             if is_memory_command(text):
-                self._acknowledge_memory(config, message, history_id)
+                self._acknowledge_memory(config, message, history_id, text)
                 current = self.settings()
                 if (not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids']
                         or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
