@@ -42,6 +42,7 @@ function setup() {
   vm.runInContext(require('node:fs').readFileSync(require.resolve('./pdf_prompt.js'), 'utf8'), context);
   for (const [start,end] of [
     ['function esc(', 'function inlineMarkdown('],
+    ['let telegramBusy = false;', 'let memoryPage = 1;'],
     ['let memoryPage = 1;', 'function loadPromptHistoryEnabled('],
     ['async function loadPromptTestModels(', 'function renderAutoTargetRows('],
     ['async function promptTestPayload(', 'async function rememberPromptExchange('],
@@ -285,6 +286,62 @@ test('memory tab ignores late lists for an old owner and recovers controls on er
   await h.context.runMemoryAction('summary');
   assert.match(h.get('memory_status').textContent,/offline/);
   assert.equal(h.get('memory_owner').disabled,false);
+});
+
+test('telegram tab loads masked settings and status refresh preserves unsaved form values', async () => {
+  const h=setup();
+  assert.match(html,/data-tab="telegram">텔레그램<\/button>/);
+  const data={enabled:true,token_configured:true,allowed_user_ids:['42'],allowed_chat_ids:['-100'],
+    target_id:'mac',model:'qwen',request_timeout:180,status:'polling',bot_username:'router_bot',id_only:false};
+  h.context.applyTelegramSettings(data);
+  assert.equal(h.get('telegram_token').value,'');
+  assert.equal(h.get('telegram_users').value,'42');
+  assert.equal(h.get('telegram_chats').value,'-100');
+  assert.equal(h.get('telegram_target').value,'mac');
+  assert.match(h.get('telegram_runtime').textContent,/수신 대기/);
+  h.get('telegram_token').value='unsaved-token';
+  h.get('telegram_model').value='unsaved-model';
+  h.context.api=async () => ({...data,status:'generating'});
+  await h.context.refreshTelegramStatus();
+  assert.equal(h.get('telegram_token').value,'unsaved-token');
+  assert.equal(h.get('telegram_model').value,'unsaved-model');
+  assert.match(h.get('telegram_runtime').textContent,/생성 중/);
+});
+
+test('telegram save, stop and read-only connection test use separate admin actions', async () => {
+  const h=setup();
+  h.get('telegram_token').value='123456:'+'A'.repeat(30);
+  h.get('telegram_users').value='42, 43';
+  h.get('telegram_target').value='mac';
+  h.context.api=async (url,options) => {
+    const payload=JSON.parse(options.body);
+    h.calls.push({url,payload});
+    return {enabled:payload.enabled || false,token_configured:true,allowed_user_ids:['42','43'],
+      allowed_chat_ids:[],target_id:'mac',status:'starting',message:'연결 성공'};
+  };
+  await h.context.saveTelegramSettings(true);
+  assert.equal(h.calls[0].url,'/api/telegram/settings');
+  assert.equal(h.calls[0].payload.enabled,true);
+  assert.equal(h.calls[0].payload.allowed_user_ids,'42, 43');
+  assert.equal(h.calls[0].payload.target_id,'mac');
+  assert.equal(h.get('telegram_token').value,'');
+  await h.context.stopTelegram();
+  assert.deepEqual(h.calls[1].payload,{enabled:false});
+  await h.context.testTelegramConnection();
+  assert.equal(h.calls[2].url,'/api/telegram/test');
+  assert.deepEqual(h.calls[2].payload,{});
+  assert.match(h.get('telegram_action_status').textContent,/연결 성공/);
+});
+
+test('telegram network errors leave configuration editable and allow a later retry', async () => {
+  const h=setup();
+  h.context.api=async () => {throw new Error('offline');};
+  await h.context.saveTelegramSettings(false);
+  assert.match(h.get('telegram_action_status').textContent,/offline/);
+  let retried=false;
+  h.context.api=async () => {retried=true;return {message:'연결 성공'};};
+  await h.context.testTelegramConnection();
+  assert.equal(retried,true);
 });
 
 test('image generation submits explicit dimensions and exposes authenticated JPG preview/download', async () => {

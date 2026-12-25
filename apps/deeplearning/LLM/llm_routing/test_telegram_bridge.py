@@ -1,0 +1,252 @@
+import json
+import os
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import Mock, patch
+import urllib.error
+
+from telegram_bridge import TelegramBridge, TelegramAPIError, read_json, split_reply
+import server_routing as routing
+
+TOKEN = '123456:' + 'A' * 30
+
+
+class TelegramBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.route = Mock(return_value={'response': '회신입니다.'})
+        self.bridge = TelegramBridge(root / 'settings.json', root / 'state.json', self.route)
+        self.config = self.bridge.save({'enabled': True, 'bot_token': TOKEN, 'allowed_user_ids': '42'})
+        self.updates = []
+        self.sent = []
+        self.bridge.api = Mock(side_effect=self.fake_api)
+
+    def fake_api(self, token, method, payload=None, timeout=15):
+        if method == 'getMe':
+            return {'id': 123456, 'username': 'router_bot'}
+        if method == 'getWebhookInfo':
+            return {'url': ''}
+        if method == 'getUpdates':
+            return self.updates
+        if method == 'sendMessage':
+            self.sent.append(payload)
+            return {'message_id': 10}
+        raise AssertionError(method)
+
+    def update(self, text='질문입니다.', update_id=1, user=42, chat=42, kind='private', **extras):
+        return {'update_id': update_id, 'message': {'message_id': update_id, 'text': text,
+            'from': {'id': user}, 'chat': {'id': chat, 'type': kind}, **extras}}
+
+    def poll(self, update):
+        self.updates = [update]
+        self.bridge.poll_once()
+
+    def test_prompt_dispatch_reply_and_durable_offset(self):
+        self.poll(self.update())
+        payload = self.route.call_args.args[0]
+        self.assertEqual(payload['prompt'], '질문입니다.')
+        self.assertEqual(payload['user_id'], 'telegram:123456:42:42:0')
+        self.assertEqual(self.sent[0]['chat_id'], 42)
+        self.assertEqual(self.sent[0]['text'], '회신입니다.')
+        self.assertEqual(self.sent[0]['reply_parameters']['message_id'], 1)
+        self.assertEqual(read_json(self.bridge.state_path)['offset'], 2)
+        self.bridge.poll_once()  # Same update returned again, already claimed.
+        self.assertEqual(self.route.call_count, 1)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_permissions_fail_closed_but_id_discovery_needs_no_llm(self):
+        self.bridge.save({'allowed_user_ids': []})
+        self.poll(self.update())
+        self.route.assert_not_called()
+        self.assertEqual(self.sent, [])
+        self.poll(self.update('/id', 2))
+        self.route.assert_not_called()
+        self.assertIn('사용자 ID: 42', self.sent[0]['text'])
+        self.assertIn('기억 ID: telegram:123456:42:42:0', self.sent[0]['text'])
+        self.bridge.save({'allowed_chat_ids': [-100]})
+        self.poll(self.update('/id', 3))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_group_mentions_topics_and_other_bots_are_isolated(self):
+        self.poll(self.update('일반 대화', 1, chat=-100, kind='supergroup'))
+        self.route.assert_not_called()
+        self.poll(self.update('/ask@other_bot 질문', 2, chat=-100, kind='supergroup'))
+        self.route.assert_not_called()
+        self.poll(self.update('/ask@router_bot 회의 요약', 3, chat=-100, kind='supergroup', message_thread_id=7))
+        payload = self.route.call_args.args[0]
+        self.assertEqual(payload['prompt'], '회의 요약')
+        self.assertEqual(payload['user_id'], 'telegram:123456:42:-100:7')
+        self.assertEqual(self.sent[0]['message_thread_id'], 7)
+        self.poll(self.update('@router_bot 안녕', 4, chat=-100, kind='supergroup'))
+        self.assertEqual(self.route.call_args.args[0]['prompt'], '안녕')
+        self.poll(self.update('/ask@router_bot 개인 질문', 5))
+        self.assertEqual(self.route.call_args.args[0]['prompt'], '개인 질문')
+
+    def test_long_emoji_reply_is_split_and_all_segments_are_preserved(self):
+        response = '한글🙂' * 3000
+        self.route.return_value = {'response': response}
+        self.poll(self.update())
+        while read_json(self.bridge.state_path)['pending']:
+            self.bridge.poll_once()
+        self.assertEqual(''.join(message['text'] for message in self.sent), response)
+        self.assertTrue(all(len(message['text'].encode('utf-16-le')) // 2 <= 3800 for message in self.sent))
+        self.assertEqual(self.route.call_count, 1)
+
+    def test_send_retry_after_restart_does_not_execute_prompt_again(self):
+        def fail_delivery(token, method, payload=None, timeout=15):
+            if method == 'sendMessage':
+                raise TelegramAPIError('rate limited', retry_after=2, code=429)
+            return self.fake_api(token, method, payload, timeout)
+        self.bridge.api.side_effect = fail_delivery
+        with self.assertRaises(TelegramAPIError):
+            self.poll(self.update('기억해 내일 회의'))
+        restarted = TelegramBridge(self.bridge.config_path, self.bridge.state_path, Mock())
+        restarted.api = Mock(side_effect=self.fake_api)
+        restarted.poll_once()
+        restarted.route.assert_not_called()
+        self.assertEqual(self.sent[0]['text'], '회신입니다.')
+        self.assertIsNone(read_json(self.bridge.state_path)['pending'])
+
+    def test_stop_during_generation_defers_reply_and_reenable_reuses_outbox(self):
+        def route(payload):
+            self.bridge.save({'enabled': False})
+            return {'response': '생성된 답변'}
+        self.route.side_effect = route
+        self.poll(self.update())
+        self.assertEqual(self.sent, [])
+        self.assertIsNotNone(read_json(self.bridge.state_path)['pending'])
+        self.bridge.save({'enabled': True})
+        self.bridge.poll_once()
+        self.assertEqual(self.sent[0]['text'], '생성된 답변')
+        self.assertEqual(self.route.call_count, 1)
+
+    def test_revoked_user_does_not_receive_pending_private_response(self):
+        self.route.side_effect = lambda payload: (self.bridge.save({'allowed_user_ids': []}) and {'response': 'private'})
+        self.poll(self.update())
+        self.assertEqual(self.sent, [])
+        self.assertIsNone(read_json(self.bridge.state_path)['pending'])
+
+    def test_permanent_send_failure_does_not_block_other_conversations(self):
+        def fail_delivery(token, method, payload=None, timeout=15):
+            if method == 'sendMessage':
+                raise TelegramAPIError('bot blocked', code=403)
+            return self.fake_api(token, method, payload, timeout)
+        self.bridge.api.side_effect = fail_delivery
+        self.poll(self.update())
+        self.assertIsNone(read_json(self.bridge.state_path)['pending'])
+        self.bridge.api.side_effect = self.fake_api
+        self.poll(self.update(update_id=2))
+        self.assertEqual(self.route.call_count, 2)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_token_hidden_permissions_private_and_blank_preserves_secret(self):
+        public = self.bridge.save({'bot_token': '', 'model': 'qwen'})
+        self.assertNotIn(TOKEN, json.dumps(public))
+        self.assertEqual(self.bridge.settings()['bot_token'], TOKEN)
+        self.assertEqual(os.stat(self.bridge.config_path).st_mode & 0o777, 0o600)
+        self.poll(self.update())
+        self.assertEqual(os.stat(self.bridge.state_path).st_mode & 0o777, 0o600)
+        with self.assertRaises(ValueError):
+            self.bridge.save({'allowed_user_ids': 'not-a-number'})
+        with self.assertRaises(ValueError):
+            self.bridge.save({'enabled': 'false'})
+        with self.assertRaises(ValueError):
+            self.bridge.save({'request_timeout': 0})
+
+    def test_connection_test_only_reads_bot_and_webhook_without_sending(self):
+        self.assertTrue(self.bridge.test_connection()['ok'])
+        methods = [call.args[1] for call in self.bridge.api.call_args_list]
+        self.assertEqual(methods, ['getMe', 'getWebhookInfo'])
+        self.assertEqual(self.sent, [])
+        self.route.assert_not_called()
+
+    def test_manual_string_allowlist_is_normalized_without_substring_authorization(self):
+        config = read_json(self.bridge.config_path)
+        config['allowed_user_ids'] = '142'
+        self.bridge.config_path.write_text(json.dumps(config))
+        self.poll(self.update(user=42))
+        self.route.assert_not_called()
+        self.assertEqual(self.bridge.settings()['allowed_user_ids'], ['142'])
+
+    def test_selected_model_and_target_are_forwarded_to_existing_router(self):
+        self.bridge.save({'target_id': 'mac', 'model': 'qwen'})
+        self.poll(self.update())
+        payload = self.route.call_args.args[0]
+        self.assertEqual(payload['target_id'], 'mac')
+        self.assertEqual(payload['model'], 'qwen')
+
+    def test_process_lease_rejects_duplicate_polling_worker(self):
+        import fcntl
+        with self.bridge.state_path.with_name(self.bridge.state_path.name + '.poll.lock').open('a+b') as lease:
+            fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.bridge._run()
+            fcntl.flock(lease.fileno(), fcntl.LOCK_UN)
+        self.bridge.api.assert_not_called()
+        self.assertIn('다른 라우터', self.bridge.status()['last_error'])
+
+    def test_http_error_never_exposes_token_and_preserves_retry_delay(self):
+        bridge = TelegramBridge(self.bridge.config_path, self.bridge.state_path, self.route)
+        error = urllib.error.HTTPError(f'https://api.telegram.org/bot{TOKEN}/sendMessage', 429, 'rate limited', {},
+            BytesIO(json.dumps({'description': 'token ' + TOKEN, 'parameters': {'retry_after': 3}}).encode()))
+        with patch('telegram_bridge.urllib.request.urlopen', side_effect=error):
+            with self.assertRaises(TelegramAPIError) as raised:
+                bridge.api(TOKEN, 'sendMessage', {})
+        self.assertNotIn(TOKEN, str(raised.exception))
+        self.assertEqual(raised.exception.retry_after, 3)
+        self.assertEqual(raised.exception.code, 429)
+
+    def test_native_memory_save_preview_and_explicit_confirmation(self):
+        memory_path = Path(self.temp.name) / 'memory.sqlite3'
+        def route(payload):
+            return routing.route_prompt(Mock(), payload)
+        self.bridge.route = route
+        with patch.object(routing, 'MEMORY_DB_PATH', memory_path):
+            self.poll(self.update('기억해 회의 준비'))
+            self.poll(self.update('기억킬 회의', 2))
+            from reliable_layer.memory import ExplicitMemoryStore
+            store = ExplicitMemoryStore(memory_path)
+            owner = 'telegram:123456:42:42:0'
+            self.assertEqual(len(store.list_for_user(owner)), 1)
+            preview_reply = self.sent[-1]['text']
+            import re
+            token = re.search(r'기억킬 확인 ([a-f0-9]{32})', preview_reply)[1]
+            self.poll(self.update('기억킬 확인 ' + token, 3))
+            self.assertEqual(store.list_for_user(owner), [])
+
+
+class TelegramEndpointTests(unittest.TestCase):
+    def handler(self, path, payload=None):
+        handler = routing.RoutingHandler.__new__(routing.RoutingHandler)
+        handler.path = path
+        handler.read_json = Mock(return_value=payload or {})
+        handler.require_auth = Mock(return_value=True)
+        handler.write_json = Mock()
+        return handler
+
+    def test_admin_auth_required_for_status_settings_and_connection_test(self):
+        with patch.object(routing, 'get_telegram_bridge') as get:
+            for path, method in [('/api/telegram', 'do_GET'), ('/api/telegram/settings', 'do_POST'), ('/api/telegram/test', 'do_POST')]:
+                handler = self.handler(path)
+                handler.require_auth.return_value = False
+                getattr(handler, method)()
+            get.assert_not_called()
+
+    def test_can_stop_even_if_selected_target_has_been_deleted(self):
+        bridge = Mock()
+        bridge.settings.return_value = {'target_id': 'removed', 'enabled': True}
+        bridge.save.return_value = {'enabled': False}
+        handler = self.handler('/api/telegram/settings', {'enabled': False})
+        with patch.object(routing, 'get_telegram_bridge', return_value=bridge), patch.object(routing, 'target_by_id') as target:
+            handler.do_POST()
+        target.assert_not_called()
+        bridge.save.assert_called_once_with({'enabled': False})
+        bridge.start.assert_called_once()
+        handler.write_json.assert_called_once_with({'ok': True, 'enabled': False})
+
+
+if __name__ == '__main__':
+    unittest.main()

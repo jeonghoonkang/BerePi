@@ -13,3 +13,7 @@ cloud_gcp/service-account*.json
 image_generation_settings.json
 .image-settings-*
 reliable_layer/data/
+telegram_settings.json
+telegram_state.json
+telegram_state.json.poll.lock
+.telegram-*

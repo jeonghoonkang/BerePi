@@ -36,6 +36,8 @@ from memory_commands import (
     handle_memory_command, with_memory_context, memory_summary_batches, memory_summary_payload,
 )
 from memory_management import memory_page, memory_action
+from telegram_bridge import TelegramBridge
+from types import SimpleNamespace
 from attachment_inputs import prepare_attachments
 from concurrent.futures import ThreadPoolExecutor
 
@@ -81,6 +83,7 @@ SESSION_COOKIE_NAME = "llm_routing_session"
 SESSION_TTL_SECONDS = int(os.getenv("LLM_ROUTING_SESSION_TTL_SECONDS", "28800"))
 STARTED_AT = time.time()
 STATE_LOCK = threading.RLock()
+TELEGRAM_BRIDGE: TelegramBridge | None = None
 TARGET_CURSOR = 0
 CLIENT_STATS: dict[str, dict[str, Any]] = {}
 TARGET_RUNTIME: dict[str, dict[str, Any]] = {}
@@ -2018,6 +2021,18 @@ def summarize_memory_response(
     return result
 
 
+def get_telegram_bridge() -> TelegramBridge:
+    global TELEGRAM_BRIDGE
+    with STATE_LOCK:
+        if TELEGRAM_BRIDGE is None:
+            TELEGRAM_BRIDGE = TelegramBridge(
+                Path(os.getenv("LLM_ROUTING_TELEGRAM_CONFIG", APP_DIR / "telegram_settings.json")),
+                Path(os.getenv("LLM_ROUTING_TELEGRAM_STATE", APP_DIR / "telegram_state.json")),
+                lambda payload: route_prompt(SimpleNamespace(headers={}, client_address=("telegram", 0)), payload),
+            )
+        return TELEGRAM_BRIDGE
+
+
 def route_prompt(
     handler: BaseHTTPRequestHandler,
     payload: dict[str, Any],
@@ -3315,6 +3330,7 @@ INDEX_HTML = """<!doctype html>
     <button data-tab="test">프롬프트 테스트</button>
     <button data-tab="history">히스토리</button>
     <button data-tab="memory">기억</button>
+    <button data-tab="telegram">텔레그램</button>
     <button data-tab="ocr">이미지 OCR</button>
     <button data-tab="imagegen">이미지 생성</button>
     <button data-tab="gcp">GCP 테스트</button>
@@ -3491,6 +3507,45 @@ INDEX_HTML = """<!doctype html>
     </div>
     <div id="memory_items" class="history-items" style="margin-top:14px"></div>
   </section>
+  <section id="telegram">
+    <div class="panel">
+      <h2 style="margin-top:0">텔레그램 프롬프트</h2>
+      <p>봇에 텍스트를 보내면 선택한 LLM의 응답을 같은 채팅으로 회신합니다. 기억해·기억내용·기억킬 명령도 사용할 수 있습니다.</p>
+      <label class="check-row"><input id="telegram_enabled" type="checkbox"> 텔레그램 수신 사용</label>
+      <label for="telegram_token">BotFather 봇 토큰</label>
+      <input id="telegram_token" type="password" autocomplete="new-password" placeholder="비워 두면 저장된 토큰 유지">
+      <div id="telegram_token_status" class="model-status"></div>
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-top:12px">
+        <label>허용 사용자 ID<textarea id="telegram_users" placeholder="123456789, 987654321"></textarea></label>
+        <label>허용 채팅 ID (비워 두면 모든 채팅)<textarea id="telegram_chats" placeholder="개인 채팅 ID 또는 -100으로 시작하는 그룹 ID"></textarea></label>
+        <label>라우팅 대상<select id="telegram_target"><option value="">자동 선택</option></select></label>
+        <label>모델 (비워 두면 서버 기본값)<input id="telegram_model" placeholder="서버에 설치된 모델 이름"></label>
+        <label>LLM 요청 제한 시간 (초)<input id="telegram_timeout" type="number" min="10" max="1800" value="180"></label>
+      </div>
+      <div class="test-toolbar">
+        <button class="primary telegram-write" onclick="saveTelegramSettings()">저장·적용</button>
+        <button class="telegram-write" onclick="saveTelegramSettings(true)">수신 시작</button>
+        <button class="telegram-write" onclick="stopTelegram()">수신 중지</button>
+        <button class="telegram-write" onclick="testTelegramConnection()">저장된 토큰 연결 확인</button>
+        <button onclick="loadTelegramSettings()">설정 새로고침</button>
+      </div>
+      <div id="telegram_action_status" class="model-status" role="status" aria-live="polite"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h3 style="margin-top:0">연결 상태</h3>
+      <div id="telegram_runtime" class="history-paths">설정 불러오는 중...</div>
+      <div id="telegram_error" class="model-status" role="alert"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h3 style="margin-top:0">사용 순서</h3>
+      <ol><li>BotFather에서 만든 봇 토큰을 저장하고 수신을 시작합니다.</li>
+        <li>봇에게 <code>/id</code>를 보내 받은 사용자 ID를 허용 목록에 저장합니다. 목록이 비어 있으면 ID·사용법 안내만 회신합니다.</li>
+        <li>질문을 보내거나 <code>/ask 질문</code>으로 요청합니다. 그룹에서는 <code>@봇이름 질문</code> 또는 <code>/ask@봇이름 질문</code>을 사용합니다.</li>
+        <li>기억 삭제는 미리보기에 표시된 <code>기억킬 확인 확인코드</code>를 보내 승인합니다.</li></ol>
+      <p>같은 토큰을 사용하는 기존 봇 프로세스는 중지해야 합니다. webhook이 있으면 연결 확인에 표시되며 자동으로 해제하지 않습니다.</p>
+      <p>지원 입력: 텍스트와 기억 명령. 봇의 <code>/id</code>에 표시되는 기억 ID를 기억 탭에 입력하면 같은 목록을 볼 수 있습니다.</p>
+    </div>
+  </section>
   <section id="ocr">
     <div class="panel">
       <h2 style="margin-top:0">이미지 OCR</h2>
@@ -3633,6 +3688,7 @@ for (const btn of document.querySelectorAll('nav button')) {
     if (btn.dataset.tab === 'imagegen') loadImageSettings();
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
     if (btn.dataset.tab === 'memory') openMemoryTab();
+    if (btn.dataset.tab === 'telegram') loadTelegramSettings();
   };
 }
 function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -3766,6 +3822,81 @@ async function copyMarkdown(id) {
 function setAnswer(text) {
   setMarkdownContent('test_answer', text);
 }
+let telegramBusy = false;
+let telegramRefreshTimer = null;
+let telegramSettingsSequence = 0;
+function renderTelegramStatus(data) {
+  const names = {disabled:'중지', starting:'시작 중', polling:'수신 대기', generating:'LLM 응답 생성 중', error:'오류'};
+  document.getElementById('telegram_runtime').textContent =
+    `${names[data.status] || data.status || '중지'} · 봇 ${data.bot_username ? '@' + data.bot_username : '-'}\\n` +
+    `프롬프트 처리 ${data.received || 0}건 · 메시지 전송 ${data.replied || 0}건 · 차단 ${data.rejected || 0}건\\n` +
+    `${data.id_only ? '허용 사용자 ID 미등록: /id와 사용법 안내만 회신합니다.' : '허용 사용자에게 프롬프트 회신'}\\n` +
+    `최근 처리: ${data.last_activity || '-'}`;
+  document.getElementById('telegram_error').textContent = data.last_error || '';
+}
+function applyTelegramSettings(data) {
+  document.getElementById('telegram_enabled').checked = Boolean(data.enabled);
+  document.getElementById('telegram_token').value = '';
+  document.getElementById('telegram_token_status').textContent = data.token_configured ? '토큰 저장됨 · 토큰은 화면에 다시 표시하지 않습니다.' : '토큰을 저장하세요.';
+  document.getElementById('telegram_users').value = (data.allowed_user_ids || []).join('\\n');
+  document.getElementById('telegram_chats').value = (data.allowed_chat_ids || []).join('\\n');
+  const targets = (state.targets || []).filter(target => target.enabled !== false);
+  const select = document.getElementById('telegram_target');
+  select.innerHTML = '<option value="">자동 선택</option>' + targets.map(target =>
+    `<option value="${esc(target.id)}">${esc(target.name || target.id)} · ${esc(target.model || '기본 모델')}</option>`).join('');
+  if (data.target_id && !targets.some(target => target.id === data.target_id))
+    select.innerHTML += `<option value="${esc(data.target_id)}">${esc(data.target_id)} · 등록 상태 확인 필요</option>`;
+  select.value = data.target_id || '';
+  document.getElementById('telegram_model').value = data.model || '';
+  document.getElementById('telegram_timeout').value = data.request_timeout || 180;
+  renderTelegramStatus(data);
+}
+async function refreshTelegramStatus() {
+  try { renderTelegramStatus(await api('/api/telegram')); }
+  catch (err) { document.getElementById('telegram_error').textContent = err.message || String(err); }
+}
+async function loadTelegramSettings() {
+  if (telegramBusy) return;
+  const sequence = ++telegramSettingsSequence;
+  try {
+    const data = await api('/api/telegram');
+    if (sequence === telegramSettingsSequence) applyTelegramSettings(data);
+    if (!telegramRefreshTimer) telegramRefreshTimer = window.setInterval(() => {
+      if (document.getElementById('telegram').classList.contains('active') && !telegramBusy) refreshTelegramStatus();
+    }, 5000);
+  } catch (err) { document.getElementById('telegram_action_status').textContent = err.message || String(err); }
+}
+async function telegramAction(path, payload) {
+  if (telegramBusy) return;
+  telegramBusy = true;
+  ++telegramSettingsSequence;
+  document.querySelectorAll('#telegram .telegram-write').forEach(button => {button.disabled = true;});
+  document.getElementById('telegram_action_status').textContent = '처리 중...';
+  try {
+    const data = await api(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    if (path.endsWith('/settings')) applyTelegramSettings(data);
+    document.getElementById('telegram_action_status').textContent = data.message || '설정을 적용했습니다.';
+  } catch (err) {
+    document.getElementById('telegram_action_status').textContent = `처리 실패: ${err.message || err}`;
+  } finally {
+    telegramBusy = false;
+    document.querySelectorAll('#telegram .telegram-write').forEach(button => {button.disabled = false;});
+  }
+}
+async function saveTelegramSettings(enabled) {
+  const payload = {
+    enabled:typeof enabled === 'boolean' ? enabled : document.getElementById('telegram_enabled').checked,
+    bot_token:document.getElementById('telegram_token').value.trim(),
+    allowed_user_ids:document.getElementById('telegram_users').value,
+    allowed_chat_ids:document.getElementById('telegram_chats').value,
+    target_id:document.getElementById('telegram_target').value,
+    model:document.getElementById('telegram_model').value.trim(),
+    request_timeout:Number(document.getElementById('telegram_timeout').value || 180),
+  };
+  return telegramAction('/api/telegram/settings', payload);
+}
+function stopTelegram() { return telegramAction('/api/telegram/settings', {enabled:false}); }
+function testTelegramConnection() { return telegramAction('/api/telegram/test', {}); }
 let memoryPage = 1;
 let memoryTotalPages = 1;
 let memoryRequestSequence = 0;
@@ -5246,6 +5377,14 @@ class RoutingHandler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
             return
+        if request_path == "/api/telegram":
+            if not self.require_auth():
+                return
+            try:
+                self.write_json({"ok": True, **get_telegram_bridge().status()})
+            except (ValueError, OSError) as exc:
+                self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
         if request_path == "/api/memories":
             if not self.require_auth():
                 return
@@ -5360,6 +5499,20 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(openai_chat_response(route_prompt(self, payload)))
                 return
             if not self.require_auth():
+                return
+            if request_path == "/api/telegram/settings":
+                bridge = get_telegram_bridge()
+                target_id = str(payload.get("target_id", bridge.settings()["target_id"]) or "")
+                if target_id and payload.get("enabled", bridge.settings()["enabled"]):
+                    target = target_by_id(target_id)
+                    if target is None or not target.enabled:
+                        raise ValueError("사용할 수 있는 Telegram 라우팅 대상을 선택하세요.")
+                result = bridge.save(payload)
+                bridge.start()
+                self.write_json({"ok": True, **result})
+                return
+            if request_path == "/api/telegram/test":
+                self.write_json(get_telegram_bridge().test_connection())
                 return
             if request_path == "/api/memories":
                 if payload.get("action") == "summary":
@@ -5548,6 +5701,7 @@ def main() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     start_webdav_reporter()
     httpd = ThreadingHTTPServer((args.host, args.port), RoutingHandler)
+    get_telegram_bridge().start()
     sync_ollama_proxy_servers()
     print(f"LLM Routing listening on http://{args.host}:{args.port}", flush=True)
     try:
@@ -5555,6 +5709,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("Stopping LLM Routing", flush=True)
     finally:
+        get_telegram_bridge().stop()
         with STATE_LOCK:
             proxy_servers = [server for server, _, _ in PROXY_SERVERS.values()]
             PROXY_SERVERS.clear()
