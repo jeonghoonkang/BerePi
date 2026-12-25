@@ -1,0 +1,204 @@
+# Photo Browser 개인 사용 라이선스
+
+버전 1.0 · 2026년 12월 25일
+
+Copyright © 2026 Jeonghoon Kang. All rights reserved.
+
+## 1. 적용 범위
+
+이 라이선스는 이 파일과 함께 배포되는 Photo Browser의 소스 코드, 실행 파일,
+웹 화면 구성 요소, 스크립트 및 문서(이하 “소프트웨어”)에 적용됩니다.
+BerePi 저장소의 `apps/photo/photo_browser/`에서는 권리자가 이 조건으로
+이용을 허락할 권한이 있는 부분에 한해 이 라이선스가 저장소 최상위 라이선스에
+우선하여 독립적으로 적용됩니다. BerePi의 다른 디렉터리에는 적용되지 않습니다.
+이전 배포본과 다른 권리자의 기여분에 관한 권리는 제5조에 따릅니다.
+
+## 2. 무료 개인 사용
+
+개인은 비상업적인 사적 목적으로 소프트웨어를 무료로 설치하고 실행할 수 있습니다.
+본인이 관리하는 PC, NAS 또는 개인 서버에서 본인과 가족의 사진·동영상을
+정리하고 가족과 함께 열람할 수 있습니다. 이 범위에서 본인의 사용을 위한
+복사, 백업, 기기 간 이전 및 수정도 허용됩니다.
+
+사용자가 관리하는 사진·동영상과 개인 데이터는 이 라이선스의 적용 대상에서
+제외됩니다. 소프트웨어를 전달하지 않고 자신의 사진을 공유하는 행위는
+소프트웨어 재배포에 해당하지 않습니다.
+
+## 3. 별도 허가가 필요한 경우
+
+다음 행위에는 각각 저작권자의 사전 서면 허가가 필요합니다.
+
+- **상업적 사용** — 개인이나 사업자가 영리 활동 또는 사업 운영에 이용하는 행위.
+  예를 들어 회사 내부 업무, 고객 사진 관리, 유료 호스팅, 광고 수익을 얻는
+  서비스 또는 판매용 제품에 사용하는 경우가 포함됩니다. 소프트웨어 자체의
+  이용료를 받지 않는 경우에도 적용됩니다.
+- **재배포** — 유상·무상과 관계없이 소프트웨어의 전부 또는 일부를 원본이나
+  수정본으로 제3자에게 제공하는 행위. 소스 코드 공개, 실행 파일 전달,
+  설치 패키지나 Docker 이미지 배포, 다른 제품에 포함한 배포가 포함됩니다.
+
+상업적 사용 허가와 재배포 허가는 서로 독립적입니다. 두 행위를 모두 하려면
+허가서에 두 범위가 모두 명시되어야 합니다.
+
+### 외부 상업용 소프트웨어와의 직접 연동
+
+**이 라이선스에 동의한 이용자가 Adobe Photoshop 등 외부 상업용 소프트웨어에서
+Photo Browser에 직접 연결하거나 이를 직접 호출하여 처리 결과를 가져오는 경우,
+이 라이선스에서는 이를 상업적 사용으로 봅니다.** 제2조의 무료 개인 사용 범위에서
+제외되므로, 개인이 수익을 얻지 않는 경우에도 연동 전에 저작권자의 서면 허가를
+받아야 합니다.
+
+예를 들어 Photoshop 플러그인이 Photo Browser API에 검색을 요청해 파일 경로나
+태그를 받아오거나, Photoshop에서 실행한 스크립트가 Photo Browser를 호출해
+검색 결과를 가져오는 경우가 해당합니다. 자동 실행과 사용자가 버튼을 눌러
+시작하는 연동 모두에 적용됩니다.
+
+직접 연동 없이 개인이 자신의 사진을 따로 열어 편집하거나 이미 내보낸 목록을
+수동으로 불러오는 행위만으로는 이 조항의 직접 연동에 해당하지 않습니다.
+사업 운영 등 다른 상업적 사용에 대해서는 위의 일반 조건이 적용됩니다.
+
+이 조항은 이용자가 동의한 Photo Browser 사용 조건입니다. 사용자 데이터나
+개별 결과에 대한 권리를 저작권자에게 이전하지 않으며, 외부 소프트웨어
+제작자 등 이 조건에 동의하지 않은 제3자에게 그 자체로 계약상 의무를
+부과하지 않습니다.
+
+## 4. 허가 요청
+
+[저작권자 Jeonghoon Kang](https://github.com/jeonghoonkang)에게 신청자명,
+사용 목적, 대상 버전, 사용 규모와 재배포 여부를 알려 주세요. 재배포를
+원하는 경우 배포 형태와 대상도 함께 명시해 주세요. 이메일 등 기록이 남는
+방식으로 명시적인 허가를 받은 후 승인된 범위에서만 사용할 수 있습니다.
+회신이 없는 경우 허가가 부여되지 않습니다.
+
+## 5. 기존 권리와 제3자 구성 요소
+
+이 라이선스는 이전 배포본에 대해 이미 부여된 이용 권리를 변경하지 않습니다.
+이전에 BSD 2-Clause로 제공된 코드에는 그 조건에 따라 취득한 권리와 고지
+의무가 유지됩니다. 이 파일을 추가하거나 같은 버전 번호를 사용하는 것만으로
+이전 배포본에 제3조의 직접 연동 제한이 소급 적용되지 않습니다.
+기여자는 별도 양도 등이 없는 한 자신이 보유한 권리를 유지합니다.
+다른 조건으로 제공된 기여분의 라이선스와 필수 고지도 유지됩니다.
+제3자 코드, 라이브러리, 외부 도구 및 OpenStreetMap 지도 데이터에는
+각 권리자가 정한 라이선스와 고지 조건이 적용됩니다. 관련 법령이나 별도의
+유효한 계약에 따라 허용되는 권리도 그대로 유지됩니다.
+
+허용된 복사본과 수정본에는 저작권 및 라이선스 고지를 유지해 주세요.
+명시적으로 허락되지 않은 권리는 각 권리자에게 있습니다.
+
+## 6. 보증 및 책임
+
+소프트웨어는 현 상태로 제공됩니다. 관련 법령이 허용하는 범위에서 저작권자는
+특정 목적에 대한 적합성이나 오류 없는 작동을 보증하지 않으며, 사용으로 인한
+데이터 손실 등 손해에 대해 책임을 지지 않습니다. 중요한 원본과 데이터베이스는
+병합 또는 삭제 작업 전에 별도로 백업해 주세요.
+
+---
+
+# Photo Browser Personal Use License
+
+Version 1.0 · December 25, 2026
+
+Copyright © 2026 Jeonghoon Kang. All rights reserved.
+
+## 1. Scope
+
+This license applies to the Photo Browser source code, executables, web
+interface components, scripts, and documentation distributed with this file
+(collectively, the “Software”). Within `apps/photo/photo_browser/` in the
+BerePi repository, this license applies independently and takes precedence
+over the repository's root license only for those portions the licensor has
+authority to license on these terms. It does not apply to other directories
+in BerePi. Section 5 addresses rights in earlier releases and contributions
+from other rights holders.
+
+## 2. Free Personal Use
+
+Individuals may install and run the Software free of charge for personal,
+noncommercial purposes. You may use a PC, NAS, or personal server that you
+manage to organize photos and videos belonging to you and your family and
+to view them together. Within this scope, you may also copy, back up, or
+modify the Software and transfer it between devices for your own use.
+
+This license does not cover the photos, videos, or personal data you manage.
+Sharing your own photos without providing the Software does not constitute
+redistribution of the Software.
+
+## 3. Uses Requiring Separate Permission
+
+Each of the following activities requires prior written permission from the
+copyright holder.
+
+- **Commercial use** means use by an individual or business for profit or
+  for business operations. Examples include internal company operations,
+  managing clients' photos, paid hosting, ad-supported services, and use in
+  products offered for sale. This requirement applies even if you do not
+  charge a fee for the Software itself.
+- **Redistribution** means providing all or part of the Software to a third
+  party, in original or modified form, whether for a fee or free of charge.
+  This includes publishing source code, providing executables, distributing
+  installation packages or Docker images, and distributing the Software as
+  part of another product.
+
+Permission for commercial use and permission for redistribution are
+independent of each other. If you intend to do both, the written permission
+must explicitly cover both activities.
+
+### Direct Integration with Third-Party Commercial Software
+
+**If you accept this license and use third-party commercial software such
+as Adobe Photoshop to connect directly to Photo Browser or call it directly
+to retrieve results, this license treats that integration as commercial use.**
+It falls outside free personal use under Section 2. You must obtain the
+copyright holder's written permission before using the integration, even if
+you are an individual and earn no revenue from it.
+
+Examples include a Photoshop plugin that queries the Photo Browser API
+and retrieves file paths or tags, and a script run from Photoshop that
+calls Photo Browser to retrieve search results. This condition applies to
+both automatic and user-initiated integrations, including a button click.
+
+Simply opening and editing your own photos separately or manually importing
+a previously exported list without a direct connection or call does not
+constitute direct integration under this clause. The general terms above
+still apply to other commercial uses, including business operations.
+
+This clause is a condition of your agreed use of Photo Browser. It does
+not transfer rights in user data or individual results to the copyright
+holder. By itself, it imposes no contractual obligations on third parties
+who have not agreed to these terms, including third-party software vendors.
+
+## 4. Requesting Permission
+
+Contact the [copyright holder, Jeonghoon Kang](https://github.com/jeonghoonkang),
+and provide the applicant's name, the intended purpose, the version of the
+Software, the scale of use, and whether you intend to redistribute it. If you
+plan to redistribute the Software, also specify the form of distribution and
+the intended recipients. You may proceed only after receiving explicit
+permission by email or another method that leaves a written record, and only
+within the approved scope. No response means no permission has been granted.
+
+## 5. Existing Rights and Third-Party Components
+
+This license does not change rights already granted for earlier releases.
+Rights obtained and notice obligations incurred under the BSD 2-Clause
+license remain in effect for code previously provided under that license.
+Adding this file or reusing a version number does not retroactively apply
+the direct integration restriction in Section 3 to earlier releases.
+Contributors retain their rights unless assigned or otherwise transferred.
+Licenses and required notices for contributions provided under other terms
+remain in effect.
+Third-party code, libraries, external tools, and OpenStreetMap data remain
+subject to the licenses and notice requirements set by their respective
+rights holders. Rights granted by applicable law or a separate valid
+agreement also remain unaffected.
+
+Please retain the copyright and license notices in all permitted copies and
+modified versions. The respective rights holders reserve all rights not
+expressly granted.
+
+## 6. Warranty and Liability
+
+The Software is provided “as is.” To the extent permitted by applicable law,
+the copyright holder makes no warranty of fitness for a particular purpose
+or error-free operation and accepts no liability for damages arising from
+use of the Software, including data loss. Please make separate backups of
+important original files and databases before merging or deleting files.
