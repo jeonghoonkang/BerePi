@@ -7,13 +7,18 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "server"))
+from document_support import DOCUMENT_SYSTEM_PROMPT, document_requested, hwpx_text, is_hwpx
+
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 MAX_BINARY_BYTES = 256 * 1024
 MAX_FILES = 10
+MAX_PDF_TEXT_BYTES = 120_000
 EXPLAIN_SYSTEM_PROMPT = """현재 요청에 첨부된 사진만 관찰하여 내용을 한국어로 설명하세요.
 주요 대상, 눈에 보이는 특징과 배치, 전체 장면을 간결하게 정리하세요.
 이전 대화의 이미지를 대신 설명하지 마세요. 이미지가 없거나 읽을 수 없으면 명확히 알리세요.
@@ -68,6 +73,8 @@ def detect_attachment(name: str, content: bytes) -> Attachment:
         kind, mime = "image", "image/webp"
     elif content.startswith((b"II*\x00", b"MM\x00*", b"BM")):
         kind, mime = "image", "image/tiff" if not content.startswith(b"BM") else "image/bmp"
+    elif is_hwpx(content) or Path(name).suffix.lower() == ".hwpx":
+        kind, mime = "hwpx", "application/hwp+zip"
     else:
         try:
             text = content.decode("utf-8")
@@ -159,6 +166,7 @@ def confirmation_response(attachments: list[Attachment]) -> dict[str, Any]:
     return {"ocr_confirmation_required": True, "attachments": [a.metadata() for a in attachments],
             "question": f"파일 종류: {details}\nOCR을 실행할까요? 'OCR 실행' 또는 '아니요'로 회신해 주세요. "
                         "긍정 응답이 없으면 OCR 프롬프트 없이 전송합니다. "
+                        "PDF는 '아니요'를 선택해도 문서에 포함된 텍스트를 추출해 원래 요청과 함께 전달합니다. "
                         "일반 바이너리는 OCR 대상이 아닐 수 있습니다."}
 
 
@@ -182,16 +190,52 @@ def pdf_images(content: bytes) -> list[str]:
         return [base64.b64encode(page.read_bytes()).decode("ascii") for page in pages]
 
 
-def model_attachment_fields(attachments: list[Attachment], reply: Any) -> dict[str, Any]:
+def pdf_text(content: bytes) -> str:
+    """Extract the existing text layer, independently of OCR consent."""
+    executable = shutil.which("pdftotext")
+    if not executable:
+        raise ValueError("PDF 텍스트 추출에는 Poppler(pdftotext)가 필요합니다. 설치 후 다시 전송해 주세요.")
+    with tempfile.TemporaryDirectory(prefix="gemma_pdf_text_") as directory:
+        source, output = Path(directory) / "input.pdf", Path(directory) / "text.txt"
+        source.write_bytes(content)
+        try:
+            subprocess.run([executable, "-layout", "-enc", "UTF-8", "-f", "1", "-l",
+                            str(MAX_PDF_PAGES + 1), str(source), str(output)],
+                           check=True, capture_output=True, timeout=60)
+            with output.open("rb") as stream:
+                data = stream.read(MAX_PDF_TEXT_BYTES + 1)
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise ValueError("PDF 텍스트 추출 실패: 암호화되었거나 손상된 PDF인지 확인해 주세요.") from exc
+    if len(data) > MAX_PDF_TEXT_BYTES:
+        raise ValueError("PDF 텍스트 입력 한도를 초과했습니다. 파일을 나누어 주세요.")
+    # pdftotext emits a form-feed after each page, including blank pages.
+    if data.count(b"\x0c") > MAX_PDF_PAGES:
+        raise ValueError(f"PDF는 1~{MAX_PDF_PAGES}페이지만 지원합니다. 파일을 나누어 주세요.")
+    text = data.decode("utf-8").strip()
+    return text
+
+
+def model_attachment_fields(attachments: list[Attachment], reply: Any, prompt: str = "") -> dict[str, Any]:
     images: list[str] = []
     sections: list[str] = []
+    pdf_document_images = False
     for item in attachments:
         if item.kind == "image":
             images.append(base64.b64encode(item.content).decode("ascii"))
         elif item.kind == "pdf":
-            images.extend(pdf_images(item.content))
+            if ocr_requested(reply):
+                images.extend(pdf_images(item.content))
+            else:
+                text = pdf_text(item.content)
+                if text:
+                    sections.append(f"Attachment {item.name} (PDF text; OCR disabled):\n{text}")
+                else:
+                    images.extend(pdf_images(item.content))
+                    pdf_document_images = True
         elif item.kind == "text":
             sections.append(f"Attachment {item.name} (text/plain):\n{item.content.decode('utf-8')}")
+        elif item.kind == "hwpx":
+            sections.append(f"Attachment {item.name} (HWPX text):\n{hwpx_text(item.content)}")
         else:
             if len(item.content) > MAX_BINARY_BYTES:
                 raise ValueError("일반 바이너리의 모델 입력 한도는 256 KiB입니다.")
@@ -200,4 +244,6 @@ def model_attachment_fields(attachments: list[Attachment], reply: Any) -> dict[s
     fields: dict[str, Any] = {"images": images, "attachment_text": "\n\n".join(sections)}
     if attachments and ocr_requested(reply):
         fields["system"] = OCR_SYSTEM_PROMPT
+    elif images and (document_requested(prompt) or pdf_document_images):
+        fields["system"] = DOCUMENT_SYSTEM_PROMPT
     return fields

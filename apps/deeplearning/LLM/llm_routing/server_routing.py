@@ -36,6 +36,7 @@ from memory_commands import (
     handle_memory_command, with_memory_context, memory_summary_batches, memory_summary_payload,
 )
 from memory_management import memory_page, memory_action
+from attachment_inputs import prepare_attachments
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -1279,7 +1280,9 @@ def prompt_text(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_backend_payload(target: LLMTarget, request_payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def build_backend_payload(target: LLMTarget, request_payload: dict[str, Any], *, attachments_prepared: bool = False) -> tuple[str, dict[str, Any]]:
+    if not attachments_prepared:
+        request_payload = prepare_attachments(request_payload)
     prompt = prompt_text(request_payload)
     model = str(request_payload.get("model") or target.model or "")
     if target.api_type in OPENAI_COMPATIBLE_API_TYPES:
@@ -1313,6 +1316,8 @@ def build_backend_payload(target: LLMTarget, request_payload: dict[str, Any]) ->
                 messages = [{"role": "user", "content": content}]
             else:
                 messages = [{"role": "user", "content": prompt}]
+        if request_payload.get("system"):
+            messages = [{"role": "system", "content": str(request_payload["system"])}, *messages]
         payload = {
             "model": model,
             "messages": messages,
@@ -1679,6 +1684,7 @@ def reserve_model_dispatch(target: LLMTarget, requested_timeout: int) -> tuple[i
 
 
 def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> dict[str, Any]:
+    payload = prepare_attachments(payload)
     requested_timeout = int(payload.get("timeout") or DEFAULT_TIMEOUT_SECONDS)
     effective_timeout, model_dispatch_attempt = reserve_model_dispatch(
         target,
@@ -1718,7 +1724,7 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             backend_request = dict(payload)
             if dispatched_model:
                 backend_request["model"] = dispatched_model
-            url, backend_payload = build_backend_payload(target, backend_request)
+            url, backend_payload = build_backend_payload(target, backend_request, attachments_prepared=True)
             data = request_json(
                 url,
                 backend_payload,
@@ -3389,8 +3395,8 @@ INDEX_HTML = """<!doctype html>
       <label for="test_memory_user_id">기억 ID (같은 ID로 저장한 할 일을 조회합니다)</label>
       <input id="test_memory_user_id" placeholder="비워 두면 이 브라우저의 기억 ID를 자동 생성합니다">
       <small>기억해 내일 보고서 제출 · 기억내용 (요약) · 기억킬 보고서 (삭제 전 확인). 기억은 서버에 저장되어 재시작 후에도 유지됩니다.</small>
-      <label for="test_files">PDF·이미지·텍스트 첨부 (최대 10개, PDF 외 합계 20 MiB)</label>
-      <input id="test_files" type="file" multiple accept=".pdf,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/*,.txt,.md,.csv,.json,.log,.py,.js,.yaml,.yml">
+      <label for="test_files">PDF·HWPX·이미지·텍스트 첨부 (최대 10개, PDF 외 합계 20 MiB). 이미지 문서는 요청에 ‘문서’를 입력하세요.</label>
+      <input id="test_files" type="file" multiple accept=".pdf,.hwpx,application/pdf,application/hwp+zip,.jpg,.jpeg,.png,.gif,image/png,image/jpeg,image/webp,image/gif,text/*,.txt,.md,.csv,.json,.log,.py,.js,.yaml,.yml">
       <button type="button" onclick="readPromptClipboard()">클립보드 이미지 가져오기</button>
       <button type="button" onclick="clearPromptAttachments()">첨부 모두 지우기</button>
       <div id="test_attachments" aria-live="polite"></div>
@@ -3965,8 +3971,8 @@ function addPromptAttachments(files) {
   const all = [...promptAttachments.map(item => item.file), ...incoming];
   if (all.length > 10 || all.filter(file => !isPdf(file)).reduce((sum, file) => sum + file.size, 0) > 20 * 1024 * 1024) throw new Error('첨부는 최대 10개, PDF 외 합계 20 MiB까지 가능합니다.');
   for (const file of incoming) {
-    if (isPdf(file)) continue;
-    if (!(file.type.startsWith('text/') || /^image\\/(png|jpeg|webp|gif)$/.test(file.type) || /\\.(txt|md|csv|json|log|py|js|yaml|yml)$/i.test(file.name))) throw new Error(`지원하지 않는 파일: ${file.name}`);
+    if (isPdf(file) || isHwpx(file)) continue;
+    if (!(file.type.startsWith('text/') || promptImageType(file) || /\\.(txt|md|csv|json|log|py|js|yaml|yml)$/i.test(file.name))) throw new Error(`지원하지 않는 파일: ${file.name}`);
   }
   for (const file of incoming) promptAttachments.push({file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : ''});
   renderPromptAttachments();
@@ -4026,9 +4032,12 @@ async function readPromptClipboard() {
 async function promptTestPayload(clientId) {
   let prompt = document.getElementById('test_prompt').value;
   const images = [];
+  const files = [];
   for (const {file} of [...promptAttachments]) {
     if (isPdf(file)) continue;
-    if (file.type.startsWith('image/')) images.push((await imageData(file)).dataUrl);
+    if (isHwpx(file)) files.push({name:file.name, content_base64:await promptFileBase64(file)});
+    else if (promptImageType(file)) images.push(file.type.startsWith('image/')
+      ? (await imageData(file)).dataUrl : `data:${promptImageType(file)};base64,${await promptFileBase64(file)}`);
     else {
       let text;
       try { text = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer()); }
@@ -4038,12 +4047,13 @@ async function promptTestPayload(clientId) {
     }
   }
   if (!prompt.trim() && images.length) prompt = '첨부 이미지를 설명해 주세요.';
-  if (!prompt.trim() && promptAttachments.some(item => isPdf(item.file))) prompt = '첨부 문서를 설명해 주세요.';
+  if (!prompt.trim() && promptAttachments.some(item => isPdf(item.file) || isHwpx(item.file))) prompt = '첨부 문서를 설명해 주세요.';
   const payload = {client_id: clientId};
   // Persist the memory owner across tabs, reloads and server restarts.
   // Keep UI memories separate from other browsers using the same admin login.
   payload.user_id = memoryOwnerId();
   if (images.length) payload.images = images;
+  if (files.length) payload.files = files;
   if (!promptHistoryEnabled() || !prompt.trim()) {
     payload.prompt = prompt;
     return payload;

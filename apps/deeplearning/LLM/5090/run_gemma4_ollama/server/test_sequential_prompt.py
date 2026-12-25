@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import sequential_prompt as sequential
 import server
+from test_document_support import hwpx_fixture
 
 
 def encoded(value):
@@ -58,13 +59,39 @@ class AttachmentTests(unittest.TestCase):
         self.assertEqual(sequential.model_attachment_fields([image], "yes")["system"],
                          sequential.OCR_SYSTEM_PROMPT)
 
-    def test_pdf_uses_rendered_pages_for_both_choices(self):
+    def test_hwpx_and_image_document_rules(self):
+        hwpx = sequential.detect_attachment("회의록.hwpx", hwpx_fixture())
+        self.assertEqual(hwpx.kind, "hwpx")
+        self.assertIn("한글 보고서", sequential.model_attachment_fields([hwpx], False)["attachment_text"])
+        self.assertFalse(hwpx.metadata()["ocr_supported"])
+        for name, data in (("photo.jpg", b"\xff\xd8\xffdata"), ("photo.jpeg", b"\xff\xd8\xffdata"),
+                           ("photo.png", b"\x89PNG\r\n\x1a\ndata"), ("photo.gif", b"GIF89adata")):
+            image = sequential.detect_attachment(name, data)
+            self.assertNotIn("system", sequential.model_attachment_fields([image], False, "사진 설명"))
+            self.assertEqual(sequential.model_attachment_fields([image], False, "문서 요약")["system"],
+                             sequential.DOCUMENT_SYSTEM_PROMPT)
+    def test_scanned_pdf_routes_pages_as_document_without_transcription_prompt(self):
+        pdf = sequential.detect_attachment("scan.pdf", b"%PDF-1.4")
+        with (patch.object(sequential, "pdf_text", return_value=""),
+              patch.object(sequential, "pdf_images", return_value=["page"])):
+            fields = sequential.model_attachment_fields([pdf], False, "요약")
+            self.assertEqual(fields["images"], ["page"])
+            self.assertEqual(fields["system"], sequential.DOCUMENT_SYSTEM_PROMPT)
+
+    def test_pdf_no_ocr_uses_text_and_yes_uses_rendered_pages(self):
         pdf = sequential.detect_attachment("scan.pdf", b"%PDF-1.4\n")
-        with patch.object(sequential, "pdf_images", return_value=["page1", "page2"]) as render:
-            for reply in ("yes", "no"):
-                self.assertEqual(sequential.model_attachment_fields([pdf], reply)["images"],
-                                 ["page1", "page2"])
-            self.assertEqual(render.call_count, 2)
+        with (patch.object(sequential, "pdf_images", return_value=["page1", "page2"]) as render,
+              patch.object(sequential, "pdf_text", return_value="Document contents") as extract):
+            for reply in (False, "아니요", "", "no"):
+                fields = sequential.model_attachment_fields([pdf], reply)
+                self.assertEqual(fields["images"], [])
+                self.assertIn("Document contents", fields["attachment_text"])
+                self.assertNotIn("system", fields)
+            render.assert_not_called()
+            self.assertEqual(extract.call_count, 4)
+            self.assertEqual(sequential.model_attachment_fields([pdf], "yes")["images"],
+                             ["page1", "page2"])
+            self.assertEqual(extract.call_count, 4)
         with patch.object(sequential.shutil, "which", return_value=None):
             with self.assertRaisesRegex(ValueError, "Poppler"):
                 sequential.pdf_images(pdf.content)
@@ -90,6 +117,8 @@ class AttachmentTests(unittest.TestCase):
         pages = sequential.pdf_images(pdf)
         self.assertEqual(len(pages), 1)
         self.assertTrue(base64.b64decode(pages[0]).startswith(b"\x89PNG\r\n\x1a\n"))
+        if shutil.which("pdftotext"):
+            self.assertEqual(sequential.pdf_text(pdf), "")
         with patch.object(sequential, "MAX_PDF_PAGES", 0):
             with self.assertRaises(ValueError):
                 sequential.pdf_images(pdf)
@@ -159,6 +188,41 @@ class AttachmentHttpTests(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=3) as response:
             return json.load(response)
 
+    def test_pdf_summary_after_no_and_timeout_keeps_document_in_queued_prompt(self):
+        files = [{"name": "FN_CADENCE.pdf", "content_base64": encoded(b"%PDF-1.4\n")}]
+        with (patch.object(server, "is_authorized_user", return_value=True),
+              patch.object(server, "remember_prompts"), patch.object(server, "remember_user_prompt"),
+              patch.object(server, "request_options", return_value={}),
+              patch.object(server, "enqueue_prompt_job") as enqueue,
+              patch.object(server, "queued_prompt_ack", return_value={"queued": True}),
+              patch.object(sequential, "pdf_text", return_value="Cadence document revenue 123"),
+              patch.object(sequential, "pdf_images") as render):
+            for reply in ("아니요", ""):
+                result = self.post({"prompt": "첨부 문서 요약해 주세요", "files": files,
+                                    "ocr_reply": reply}, "/api/enqueue-generate")
+                body = server.prompt_payload_for_execution(enqueue.call_args.args[0])
+                self.assertIn("첨부 문서 요약해 주세요", body["prompt"])
+                self.assertIn("Cadence document revenue 123", body["prompt"])
+                self.assertNotIn("images", body)
+                self.assertNotIn("system", body)
+                self.assertFalse(result["ocr_enabled"])
+            render.assert_not_called()
+
+    def test_hwpx_and_document_image_do_not_wait_for_ocr_confirmation(self):
+        with (patch.object(server, "is_authorized_user", return_value=True),
+              patch.object(server, "remember_prompts"), patch.object(server, "remember_user_prompt"),
+              patch.object(server, "request_options", return_value={}),
+              patch.object(server, "run_queued_prompt", return_value={"response": "ok"}) as run):
+            result = self.post({"prompt": "요약", "files": [{"name": "report.hwpx", "content_base64": encoded(hwpx_fixture())}]})
+            self.assertTrue(result["document_enabled"])
+            self.assertIn("한글 보고서", run.call_args.args[0]["_attachment_text"])
+            result = self.post({"prompt": "이 문서 요약", "images": [encoded(b"GIF89adata")]})
+            self.assertTrue(result["document_enabled"])
+            self.assertEqual(run.call_args.args[0]["system"], sequential.DOCUMENT_SYSTEM_PROMPT)
+            with patch.object(server, "read_conversation_history") as history:
+                server.prompt_payload_for_execution({**run.call_args.args[0], "_remember_history": True})
+                history.assert_not_called()
+
     def test_confirmation_then_yes_no_empty_and_async_requests(self):
         files = [{"name": "scan.png", "content_base64": encoded(b"\x89PNG\r\n\x1a\ndata")}]
         with (patch.object(server, "is_authorized_user", return_value=True),
@@ -168,9 +232,10 @@ class AttachmentHttpTests(unittest.TestCase):
               patch.object(server, "enqueue_prompt_job") as enqueue,
               patch.object(server, "queued_prompt_ack", return_value={"queued": True})):
             result = self.post({"files": files})
-            self.assertTrue(result["ocr_confirmation_required"])
+            self.assertNotIn("ocr_confirmation_required", result)
             self.assertEqual(result["attachments"][0]["kind"], "image")
-            run.assert_not_called()
+            self.assertFalse(result["document_enabled"])
+            self.assertFalse(result["ocr_enabled"])
             enqueue.assert_not_called()
             for reply in ("OCR 실행", "아니요", "", None):
                 result = self.post({"files": files, "ocr_reply": reply})
@@ -235,7 +300,8 @@ class AttachmentHttpTests(unittest.TestCase):
               patch.object(server, "request_options", return_value={}),
               patch.object(server, "run_queued_prompt", return_value={"response": "ok"}) as run):
             response = self.post({"images": [encoded(b"\x89PNG\r\n\x1a\ndata")], "prompt": "look"})
-            self.assertTrue(response["ocr_confirmation_required"])
+            self.assertFalse(response["document_enabled"])
+            self.assertNotIn("ocr_confirmation_required", response)
             self.post({"prompt": "inspect", "ocr_reply": False, "files": [
                 {"name": "data.bin", "content_base64": encoded(b"\x00\xffdata")}]})
             payload = run.call_args.args[0]

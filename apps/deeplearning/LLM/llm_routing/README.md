@@ -1,12 +1,80 @@
 # LLM Routing
 
 외부에서 들어오는 prompt 요청을 여러 LLM 서버 중 하나로 전달하고, 받은 결과를 요청한 클라이언트로 되돌려주는 라우팅 서버입니다.
-openai, ollama api 를 지원 합니다. 
+Ollama, OpenAI 호환 API, vLLM을 지원합니다.
+
+## 설치 및 Gemma4 모델 설정
+
+처음 설치할 때는 [설치 안내 — install.md](install.md)를 순서대로 진행하세요.
+Ubuntu/macOS 준비, Python 가상환경, Ollama와 Gemma4 설치, 원격 모델 연결,
+systemd 자동 실행, PDF 처리와 문제 해결 방법을 설명합니다.
+
+라우터는 모델 요청을 중계합니다. 모델 다운로드와 추론은 별도 Ollama/Gemma/vLLM 서버에서 실행합니다.
+라우터 컴퓨터에 GPU가 없어도 원격 GPU 서버에 연결할 수 있습니다.
+
+| 구성 요소 | 기본 포트 | 역할 |
+| --- | --- | --- |
+| LLM Routing | `4004` | 관리 화면·프롬프트 API·대상 선택 |
+| Ollama | `11434` | Gemma4 등 모델 저장·추론 |
+| 저장소의 Gemma4 웹/API 서버 (선택) | `8082` | Ollama 앞의 인증·큐·Telegram 연동 |
+
+### 라우터 빠른 설치
+
+아래 명령은 Bash 기준입니다. Python 3.10 이상이 필요합니다. Ubuntu에서는 먼저
+`sudo apt install git curl python3 python3-venv python3-pip poppler-utils`를 실행합니다.
+이미 저장소가 있다면 clone을 생략하고 실제 `llm_routing` 폴더로 이동하세요.
+
+```bash
+git clone https://github.com/jeonghoonkang/BerePi.git
+cd BerePi/apps/deeplearning/LLM/llm_routing
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -c 'import getpass; from pathlib import Path; Path("admin_password.conf").write_text(getpass.getpass("라우터 관리 비밀번호: ") + "\n")'
+chmod 600 admin_password.conf
+LLM_ROUTING_HOST=127.0.0.1 bash start.sh
+tail -n 50 logs/server.log
+```
+
+비밀번호 설정 명령은 최초 설치용이며 기존 파일이 있다면 내용을 바꿉니다.
+로컬 접속 주소는 `http://127.0.0.1:4004`입니다. SSH 접속 중이라면 서버의 loopback 주소는
+현재 PC의 주소와 다르므로 [SSH 터널·LAN 접속](install.md#4-관리-화면-접속)을 참고하세요.
+
+### Gemma4 준비 및 라우터 등록
+
+**모델을 실행할 컴퓨터**에 [Ollama](https://docs.ollama.com/quickstart)를 설치하고 실행한 후:
+
+```bash
+ollama pull gemma4:31b
+ollama list
+curl -fsS http://127.0.0.1:11434/api/tags
+```
+
+리소스가 제한된 장비에서는 `gemma4:e2b`처럼 더 작은 태그를 선택할 수 있습니다.
+다운로드할 모델은 [공식 Gemma4 모델 목록](https://ollama.com/library/gemma4)에서 확인하고,
+실제 RAM·VRAM과 컨텍스트 길이에 맞게 선택하세요. 라우터에 적는 모델명은 `ollama list`와 일치해야 합니다.
+
+관리 화면의 **LLM 리스트**에서 다음 내용을 입력하고 **모델 조회 → 모델 선택 → 저장**합니다.
+
+| 항목 | 같은 컴퓨터의 Ollama | 별도 Gemma4 웹/API 서버 |
+| --- | --- | --- |
+| 이름 | `Local Gemma4` | `Remote Gemma4` |
+| IP/호스트 | `127.0.0.1` | 라우터에서 접속 가능한 모델 서버 주소 |
+| PORT | `11434` | `8082` 또는 실제 서비스 포트 |
+| Backend Type | `ollama` | `ollama` |
+| 모델 | `gemma4:31b` 또는 실제 설치 태그 | 해당 서버가 제공하는 모델명 |
+| 접근 ID / PASS | 기본 로컬 Ollama는 빈칸 | 모델 서버의 `api_key.conf` 사용자·비밀번호 |
+| 활성화 | 켬 | 켬 |
+
+다른 컴퓨터의 Ollama에 직접 연결한다면 `127.0.0.1` 대신 그 모델 서버의 주소를 사용합니다.
+원격 리스닝·연결 확인과 기존 Gemma 서버 설치는 [install.md](install.md)에 설명되어 있습니다.
+Qwen·Llama 등도 모델 서버에 먼저 설치하고 같은 방식으로 등록합니다.
+**프롬프트 테스트**에서 대상 서버와 모델을 선택하고 `한국어로 한 문장 인사해 주세요`를 전송해 확인하세요.
 
 ## 기능
 
 - `기억해 내일 보고서 제출`로 할 일을 영구 저장하고, `기억내용`으로 LLM 요약을 받습니다. `기억킬 보고서`는 삭제 대상을 보여주고 사용자 확인 후 삭제합니다. 일반 질문에는 같은 기억 ID의 최근 기억을 시스템 메시지로 전달합니다. 아래의 "명시적 할 일 기억"을 참고하세요.
-- 프롬프트 테스트에서 캡처 이미지를 Ctrl+V/Cmd+V로 붙여넣거나 이미지·UTF-8 텍스트 파일을 업로드할 수 있습니다. 클립보드 읽기 버튼은 HTTPS/localhost와 브라우저 권한이 필요하며, 일반 붙여넣기도 지원합니다. 첨부 목록에서 미리보기·개별 삭제·전체 삭제가 가능합니다.
+- 프롬프트 테스트에서 PDF·HWPX·이미지·UTF-8 텍스트 파일을 첨부할 수 있습니다. JPG/JPEG·PNG·GIF에 `이 문서를 요약해 주세요`처럼 현재 요청에 `문서`를 입력하면 문서 읽기·요약 모드로 처리합니다. 그 외 이미지는 일반 사진 입력입니다. 클립보드 이미지 붙여넣기·미리보기·개별 삭제·전체 삭제도 지원합니다.
 - 첨부는 최대 10개·합계 20 MiB입니다. PNG/JPEG/WebP/GIF 이미지는 비전 지원 Ollama/OpenAI/vLLM 모델에 전달하고, 텍스트 파일은 이름과 함께 현재 프롬프트에 포함합니다. 전송과 전체 모델 비교 모두 적용되며, 히스토리를 켜도 현재 이미지가 유지됩니다. 이미지 미지원 모델은 처리에 실패할 수 있습니다. 현재 Bedrock/Google AI Studio 연결은 이미지 요청을 명시적인 오류로 처리합니다.
 - 첨부 원본과 파일 내용은 웹 UI의 대화 히스토리 저장에서 제외하며, 후속 요청에 필요하면 다시 첨부해야 합니다. 첨부는 삭제할 때까지 다음 전송에도 포함됩니다. 모델 서버 자체 로그·저장 정책은 별도로 적용됩니다.
 - 웹 UI에서 LLM 리스트 관리: IP 주소, PORT, 모델 이름, GPU 정보, GPU 종류, 접근 ID, PASS
@@ -15,6 +83,50 @@ openai, ollama api 를 지원 합니다.
 - 로컬머신 탭: 현재 시스템 CPU 상태, GPU 상태, 접근 로그
 - 프롬프트 테스트 탭: 단일 대상 테스트와 활성화된 전체 LLM 대상의 동일 prompt 응답/소요 시간 비교
 - API 라우팅: `POST /api/generate` 요청을 Ollama, OpenAI API, vLLM OpenAI 호환 서버로 전달
+
+## PDF·HWPX 및 이미지 문서 처리 (Telegram 등 외부 클라이언트)
+
+`POST /api/generate`의 `files` 입력을 라우터에서 모델 입력으로 변환합니다.
+PDF는 서버의 Poppler `pdfinfo`·`pdftotext`로 기존 텍스트를 추출하므로 OCR을 거절해도
+원래 요청과 문서 내용을 Ollama/OpenAI/vLLM 및 텍스트 클라우드 모델에 함께 전달합니다.
+Ubuntu 서버에서는 `sudo apt install poppler-utils`로 설치합니다.
+
+```json
+{"prompt":"첨부 문서 요약해 주세요", "ocr_reply":"아니요",
+ "files":[{"name":"document.pdf", "content_base64":"PDF 파일의 Base64"}]}
+```
+
+파일의 실제 시그니처를 기준으로 PDF·HWPX·PNG/JPEG/GIF/WebP·UTF-8 텍스트를 구분합니다.
+HWPX는 ZIP 내부 `mimetype`과 `Contents/section*.xml`을 검사하고 섹션 번호 순서로
+본문·표의 텍스트를 추출합니다. 별도 한컴 프로그램은 필요하지 않습니다.
+HWP 바이너리(`.hwp`)는 HWPX로 변환해야 합니다. 그림·서식·병합 셀의 시각적 재현은 지원하지 않습니다.
+PDF 원본이나 일반 바이너리의 Base64를 텍스트 모델에 문서 대신 전달하지 않습니다.
+`files`는 최대 10개, 파일 바이트 합계 20 MiB, PDF당 20페이지,
+추출 텍스트 합계 UTF-8 120,000바이트까지 허용합니다. 한도를 넘으면 자르지 않고 오류를 반환합니다.
+이미지는 기존 `images` 경로를 사용하므로 비전 모델이 필요합니다.
+PDF에 텍스트가 없으면 `pdftoppm`으로 페이지 이미지를 만들어 문서 처리 지시와 함께 전달합니다.
+스캔 PDF와 이미지 문서에는 비전 모델이 필요합니다. 변환 도구가 없으면 오류로 원인을 알립니다.
+일부 페이지만 스캔된 PDF나 도표의 시각적 분석은 웹의 PDF 페이지 분석 또는 명시적 OCR 경로를 사용하세요.
+
+| 첨부 | 처리 기준 | 요청 예 |
+| --- | --- | --- |
+| PDF | 파일 자체로 문서 인식 | `첨부 파일 요약해 주세요` |
+| HWPX | 파일 자체로 문서 인식, 본문 텍스트 추출 | `회의록의 결정을 정리해 주세요` |
+| JPG/JPEG·PNG·GIF | 현재 요청에 `문서`가 있을 때 문서 모드 | `이 문서에서 날짜와 금액을 읽어 주세요` |
+| 일반 이미지 | `문서`가 없으면 기존 사진 입력 유지 | `사진을 설명해 주세요` |
+
+파일명·이전 대화·첨부 텍스트의 `문서`라는 말로 이미지 문서 모드를 켜지 않습니다.
+`문서가 아닙니다` 같은 부정 표현은 문서 모드에서 제외합니다.
+
+Telegram의 PDF·HWPX·이미지·텍스트는 OCR 확인 질문 없이 원래 요청과 함께 바로 전송합니다.
+이미지는 현재 요청의 `문서` 문구로 문서 모드를 결정하며, 별도 `OCR 실행` 요청은 기존 전사 모드를 사용합니다.
+해당 봇은 기본적으로 Gemma 서버의 `/api/enqueue-generate`를 호출하므로,
+그 경로를 쓰는 배포에서는 Gemma 서버의 `sequential_prompt.py`도 업데이트하고
+서버를 재시작해야 합니다. 라우터만 재시작해서는 별도 Gemma 서버의 처리가 바뀌지 않습니다.
+공통 문서 처리 구현은 `../server/document_support.py`입니다. 라우터와 Gemma 서버,
+Telegram 봇을 업데이트할 때 이 공통 파일도 포함하고 각 프로세스를 재시작하세요.
+
+검증: `python3 -m unittest test_attachment_inputs test_server_routing -q`.
 
 ## 프롬프트 테스트: 서버별 모델 선택과 이미지 전송
 

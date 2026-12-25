@@ -121,6 +121,33 @@ test('selected model, typed prompt and clipboard image travel in one request', a
   assert.equal(imageOnly.prompt,'첨부 이미지를 설명해 주세요.');
 });
 
+test('HWPX uploads as a file and does not enter the UTF-8 text decoder', async () => {
+  const h=setup();
+  h.context.FileReader=class {
+    readAsDataURL(file) { this.result='data:application/hwp+zip;base64,'+file.base64; this.onload(); }
+  };
+  h.context.promptAttachments=[{file:{name:'보고서.hwpx',type:'',base64:'UEs='}}];
+  h.get('test_prompt').value='요약해 주세요';
+  const body=await h.context.promptTestPayload('test');
+  assert.equal(body.prompt,'요약해 주세요');
+  assert.equal(body.files[0].name,'보고서.hwpx');
+  assert.equal(body.files[0].content_base64,'UEs=');
+  h.get('test_prompt').value='';
+  assert.equal((await h.context.promptTestPayload('test')).prompt,'첨부 문서를 설명해 주세요.');
+});
+
+test('JPEG with missing MIME is preserved and document wording is never inferred from filename', async () => {
+  const h=setup();
+  h.context.FileReader=class {
+    readAsDataURL(file) { this.result='data:application/octet-stream;base64,'+file.base64; this.onload(); }
+  };
+  h.context.promptAttachments=[{file:{name:'문서.JPEG',type:'',base64:'aW1hZ2U='}}];
+  h.get('test_prompt').value='사진 설명';
+  const body=await h.context.promptTestPayload('test');
+  assert.equal(body.prompt,'사진 설명');
+  assert.equal(body.images[0],'data:image/jpeg;base64,aW1hZ2U=');
+});
+
 test('memory owner persists across UI routes and accepts a chosen ID', async () => {
   const h=setup();
   h.get('test_prompt').value='기억해 내일 회의';

@@ -32,7 +32,7 @@ from telegram_manager import TelegramManager
 from sequential_prompt import (
     attachments_from_request, confirmation_response, detect_attachment,
     model_attachment_fields, initial_ocr_requested, OCR_SYSTEM_PROMPT,
-    initial_explain_requested, EXPLAIN_SYSTEM_PROMPT,
+    initial_explain_requested, EXPLAIN_SYSTEM_PROMPT, document_requested, DOCUMENT_SYSTEM_PROMPT,
 )
 from model_health import ModelHealthMonitor
 
@@ -3885,7 +3885,7 @@ def run_ollama_generate(payload: dict[str, Any]) -> dict[str, Any]:
 def prompt_payload_for_execution(payload: dict[str, Any]) -> dict[str, Any]:
     execution_payload = dict(payload)
     # OCR must transcribe the current attachment, not reinterpret earlier turns.
-    if payload.get("system") not in (OCR_SYSTEM_PROMPT, EXPLAIN_SYSTEM_PROMPT) and remember_history_requested(payload.get("_remember_history"), default=False):
+    if payload.get("system") not in (OCR_SYSTEM_PROMPT, EXPLAIN_SYSTEM_PROMPT, DOCUMENT_SYSTEM_PROMPT) and remember_history_requested(payload.get("_remember_history"), default=False):
         user_prompt = str(
             payload.get("_history_user_prompt") or payload.get("prompt") or ""
         )
@@ -5303,15 +5303,20 @@ class Gemma4Handler(BaseHTTPRequestHandler):
                 return
             prompt, prompts = combined_prompt_from_request(incoming)
             attachments = attachments_from_request(incoming)
-            explain_enabled = bool(attachments and initial_explain_requested(prompt) and not initial_ocr_requested(prompt))
+            explain_enabled = bool(attachments and initial_explain_requested(prompt)
+                                   and not document_requested(prompt) and not initial_ocr_requested(prompt))
             if explain_enabled:
                 incoming["ocr_reply"] = False
             if attachments and "ocr_reply" not in incoming and initial_ocr_requested(prompt):
                 incoming["ocr_reply"] = True
+            if attachments and "ocr_reply" not in incoming and all(
+                item.kind in {"image", "pdf", "hwpx", "text"} for item in attachments
+            ):
+                incoming["ocr_reply"] = False
             if attachments and "ocr_reply" not in incoming:
                 self.send_json(confirmation_response(attachments))
                 return
-            attachment_fields = model_attachment_fields(attachments, incoming.get("ocr_reply"))
+            attachment_fields = model_attachment_fields(attachments, incoming.get("ocr_reply"), prompt)
             if explain_enabled:
                 attachment_fields["system"] = EXPLAIN_SYSTEM_PROMPT
             if not prompt and attachments:
@@ -5367,6 +5372,8 @@ class Gemma4Handler(BaseHTTPRequestHandler):
             if attachments:
                 result["attachments"] = [item.metadata() for item in attachments]
                 result["ocr_enabled"] = attachment_fields.get("system") == OCR_SYSTEM_PROMPT
+                result["document_enabled"] = (any(item.kind in {"pdf", "hwpx"} for item in attachments)
+                                              or attachment_fields.get("system") == DOCUMENT_SYSTEM_PROMPT)
                 result["explain_enabled"] = explain_enabled
             self.send_json(result)
         except ValueError as exc:

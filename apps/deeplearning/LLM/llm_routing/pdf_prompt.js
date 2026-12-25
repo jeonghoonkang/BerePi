@@ -2,6 +2,25 @@ function isPdf(file) {
   return file.type === 'application/pdf' || Boolean(file.name?.toLowerCase().endsWith('.pdf'));
 }
 
+function isHwpx(file) {
+  return file.type === 'application/hwp+zip' || file.type === 'application/owpml' || /\.hwpx$/i.test(file.name || '');
+}
+
+function promptImageType(file) {
+  if (/^image\/(png|jpeg|gif|webp)$/.test(file.type)) return file.type;
+  const ext = (file.name || '').match(/\.(jpe?g|png|gif|webp)$/i)?.[1].toLowerCase();
+  return ext ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : '';
+}
+
+async function promptFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',', 2)[1]);
+    reader.onerror = () => reject(reader.error || new Error('첨부 파일을 읽지 못했습니다.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 async function sendPromptPages(path, payload) {
   const send = (body, endpoint = path) => api(endpoint, {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
