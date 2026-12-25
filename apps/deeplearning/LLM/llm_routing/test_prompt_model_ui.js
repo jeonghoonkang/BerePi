@@ -296,7 +296,7 @@ test('telegram tab loads masked settings and status refresh preserves unsaved fo
     target_id:'mac',model:'qwen',request_timeout:180,status:'polling',bot_username:'router_bot',id_only:false};
   h.context.applyTelegramSettings(data);
   assert.equal(h.get('telegram_token').value,'');
-  assert.equal(h.get('telegram_users').value,'42');
+  assert.match(h.get('telegram_user_rows').innerHTML,/>42<\/td>/);
   assert.equal(h.get('telegram_chats').value,'-100');
   assert.equal(h.get('telegram_target').value,'mac');
   assert.match(h.get('telegram_runtime').textContent,/수신 대기/);
@@ -312,7 +312,6 @@ test('telegram tab loads masked settings and status refresh preserves unsaved fo
 test('telegram save, stop and read-only connection test use separate admin actions', async () => {
   const h=setup();
   h.get('telegram_token').value='123456:'+'A'.repeat(30);
-  h.get('telegram_users').value='42, 43';
   h.get('telegram_target').value='mac';
   h.context.api=async (url,options) => {
     const payload=JSON.parse(options.body);
@@ -323,7 +322,7 @@ test('telegram save, stop and read-only connection test use separate admin actio
   await h.context.saveTelegramSettings(true);
   assert.equal(h.calls[0].url,'/api/telegram/settings');
   assert.equal(h.calls[0].payload.enabled,true);
-  assert.equal(h.calls[0].payload.allowed_user_ids,'42, 43');
+  assert.equal(h.calls[0].payload.allowed_user_ids,undefined);
   assert.equal(h.calls[0].payload.target_id,'mac');
   assert.equal(h.get('telegram_token').value,'');
   await h.context.stopTelegram();
@@ -343,6 +342,81 @@ test('telegram network errors leave configuration editable and allow a later ret
   h.context.api=async () => {retried=true;return {message:'연결 성공'};};
   await h.context.testTelegramConnection();
   assert.equal(retried,true);
+});
+
+test('telegram user manager adds, edits notes and deletes with dedicated API actions', async () => {
+  const h=setup();
+  let users=[],version=0;
+  h.context.api=async (url,options) => {
+    assert.equal(url,'/api/telegram/users');
+    const payload=JSON.parse(options.body);
+    h.calls.push(payload);
+    if (payload.action==='add') users.push({user_id:payload.user_id,note:payload.note});
+    if (payload.action==='update') users=users.map(user => user.user_id===payload.user_id ? {...user,note:payload.note} : user);
+    if (payload.action==='delete') users=users.filter(user => user.user_id!==payload.user_id);
+    return {users,version:String(++version),message:'저장했습니다.'};
+  };
+  h.get('telegram_user_id').value='42';
+  h.get('telegram_user_note').value='홍길동 · 운영';
+  await h.context.saveTelegramUser('add');
+  assert.deepEqual(h.calls[0],{action:'add',user_id:'42',note:'홍길동 · 운영'});
+  assert.match(h.get('telegram_user_rows').innerHTML,/홍길동/);
+  assert.equal(h.get('telegram_user_id').value,'');
+  h.context.editTelegramUser('42');
+  assert.equal(h.get('telegram_user_id').readOnly,true);
+  assert.equal(h.get('telegram_user_update').disabled,false);
+  h.get('telegram_user_note').value='홍길동\n개발 담당';
+  await h.context.saveTelegramUser('update');
+  assert.equal(h.calls[1].action,'update');
+  assert.equal(h.calls[1].note,'홍길동\n개발 담당');
+  assert.equal(h.get('telegram_user_id').readOnly,false);
+  await h.context.deleteTelegramUser('42');
+  assert.deepEqual(h.calls[2],{action:'delete',user_id:'42'});
+  assert.match(h.get('telegram_user_rows').innerHTML,/허용 사용자가 없습니다/);
+});
+
+test('telegram user notes are escaped and background snapshots preserve unsaved edits', () => {
+  const h=setup();
+  h.context.renderTelegramUsers([{user_id:'42',note:'<img src=x onerror=alert(1)>'}],'2');
+  assert.match(h.get('telegram_user_rows').innerHTML,/&lt;img/);
+  assert.doesNotMatch(h.get('telegram_user_rows').innerHTML,/<img/);
+  h.context.editTelegramUser('42');
+  h.get('telegram_user_note').value='작성 중 메모';
+  h.context.renderTelegramUsers([{user_id:'42',note:'새 메모'}],'3');
+  h.context.renderTelegramUsers([{user_id:'42',note:'오래된 메모'}],'1');
+  assert.match(h.get('telegram_user_rows').innerHTML,/새 메모/);
+  assert.doesNotMatch(h.get('telegram_user_rows').innerHTML,/오래된 메모/);
+  assert.equal(h.get('telegram_user_note').value,'작성 중 메모');
+});
+
+test('telegram user validation and duplicate errors keep the current form editable', async () => {
+  const h=setup();
+  let requests=0;
+  h.context.api=async () => {requests++;throw new Error('이미 등록된 사용자 ID');};
+  h.get('telegram_user_id').value='42,43';
+  await h.context.saveTelegramUser('add');
+  assert.equal(requests,0);
+  h.get('telegram_user_id').value='42';
+  h.get('telegram_user_note').value='보관할 입력';
+  await h.context.saveTelegramUser('add');
+  assert.equal(requests,1);
+  assert.equal(h.get('telegram_user_note').value,'보관할 입력');
+  assert.equal(h.get('telegram_user_id').disabled,false);
+  assert.match(h.get('telegram_user_status').textContent,/이미 등록/);
+});
+
+test('telegram allowed user list can be refreshed without changing the bot settings form', async () => {
+  const h=setup();
+  h.get('telegram_token').value='unsaved-token';
+  h.get('telegram_model').value='unsaved-model';
+  h.context.api=async url => {
+    assert.equal(url,'/api/telegram/users');
+    return {version:'4',users:[{user_id:'77',note:'신규 사용자'}]};
+  };
+  await h.context.loadTelegramUsers();
+  assert.match(h.get('telegram_user_rows').innerHTML,/신규 사용자/);
+  assert.equal(h.get('telegram_token').value,'unsaved-token');
+  assert.equal(h.get('telegram_model').value,'unsaved-model');
 });
 
 test('telegram receipt history renders escaped input, responses and delivery errors', () => {

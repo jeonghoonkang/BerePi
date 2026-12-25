@@ -64,6 +64,21 @@ def parse_ids(value: Any, *, positive: bool) -> list[str]:
     return result
 
 
+def user_notes(value: Any, allowed_ids: list[str]) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError('허용 사용자 메모는 ID별 JSON 객체여야 합니다.')
+    notes = {user_id: '' for user_id in allowed_ids}
+    for key, note in value.items():
+        normalized = parse_ids([str(key)], positive=True)
+        if len(normalized) != 1:
+            raise ValueError('메모의 사용자 ID가 올바르지 않습니다.')
+        if not isinstance(note, str) or len(note) > 1000:
+            raise ValueError('사용자 메모는 최대 1,000자의 텍스트여야 합니다.')
+        if normalized[0] in notes:
+            notes[normalized[0]] = note.strip()
+    return notes
+
+
 def split_reply(text: str, limit: int = 3800) -> list[str]:
     # Count UTF-16 code units as a conservative limit, including astral emoji.
     result, current, used = [], [], 0
@@ -102,12 +117,17 @@ class TelegramBridge:
     def settings(self) -> dict[str, Any]:
         with self._lock:
             saved = read_json(self.config_path)
-            config = {'enabled': False, 'allowed_user_ids': [], 'allowed_chat_ids': [],
+            config = {'enabled': False, 'allowed_user_ids': [], 'allowed_user_notes': {},
+                    'allowed_users_version': 0, 'allowed_chat_ids': [],
                     'target_id': '', 'model': '', 'request_timeout': 180, **saved,
                     'bot_token': str(saved.get('bot_token') or os.getenv('LLM_ROUTING_TELEGRAM_BOT_TOKEN') or '').strip()}
             if not isinstance(config['enabled'], bool):
                 raise ValueError('저장된 enabled는 true 또는 false여야 합니다.')
             config['allowed_user_ids'] = parse_ids(config['allowed_user_ids'], positive=True)
+            config['allowed_user_notes'] = user_notes(config['allowed_user_notes'], config['allowed_user_ids'])
+            config['allowed_users_version'] = int(config['allowed_users_version'])
+            if config['allowed_users_version'] < 0:
+                raise ValueError('사용자 목록 버전이 올바르지 않습니다.')
             config['allowed_chat_ids'] = parse_ids(config['allowed_chat_ids'], positive=False)
             config['request_timeout'] = int(config['request_timeout'])
             if not 10 <= config['request_timeout'] <= 1800:
@@ -144,6 +164,9 @@ class TelegramBridge:
                 'running': bool(self._thread and self._thread.is_alive() and config['enabled']),
                 'router_ip': identity.get('ip', '확인 불가'), 'router_port': identity.get('port', 0),
                 'history_revision': self.history.revision,
+                'allowed_users': [{'user_id': user_id, 'note': self.redact(config['allowed_user_notes'][user_id], config['bot_token'])}
+                                  for user_id in config['allowed_user_ids']],
+                'allowed_users_version': str(config['allowed_users_version']),
                 **self._runtime,
             }
 
@@ -161,8 +184,12 @@ class TelegramBridge:
             timeout = int(payload.get('request_timeout', previous['request_timeout']))
             if not 10 <= timeout <= 1800:
                 raise ValueError('요청 제한 시간은 10~1800초로 입력하세요.')
+            ids = parse_ids(payload.get('allowed_user_ids', previous['allowed_user_ids']), positive=True)
+            notes = user_notes(payload.get('allowed_user_notes', previous['allowed_user_notes']), ids)
+            changed = ids != previous['allowed_user_ids'] or notes != previous['allowed_user_notes']
             config = {'enabled': enabled, 'bot_token': token,
-                'allowed_user_ids': parse_ids(payload.get('allowed_user_ids', previous['allowed_user_ids']), positive=True),
+                'allowed_user_ids': ids, 'allowed_user_notes': notes,
+                'allowed_users_version': previous['allowed_users_version'] + int(changed),
                 'allowed_chat_ids': parse_ids(payload.get('allowed_chat_ids', previous['allowed_chat_ids']), positive=False),
                 'target_id': str(payload.get('target_id', previous['target_id']) or '').strip(),
                 'model': str(payload.get('model', previous['model']) or '').strip(),
@@ -171,6 +198,52 @@ class TelegramBridge:
             self._runtime['status'] = 'starting' if enabled else 'disabled'
             self._wake.set()
         return self.status()
+
+    def users(self) -> dict[str, Any]:
+        config = self.settings()
+        return {'ok': True, 'version': str(config['allowed_users_version']),
+                'users': [{'user_id': user_id, 'note': self.redact(config['allowed_user_notes'][user_id], config['bot_token'])}
+                          for user_id in config['allowed_user_ids']]}
+
+    def manage_user(self, payload: dict[str, Any]) -> dict[str, Any]:
+        ids = parse_ids([str(payload.get('user_id') or '').strip()], positive=True)
+        if len(ids) != 1:
+            raise ValueError('추가·수정·삭제할 사용자 ID 하나를 입력하세요.')
+        user_id = ids[0]
+        action = str(payload.get('action') or '')
+        if action not in {'add', 'update', 'delete'}:
+            raise ValueError('사용자 작업은 add, update, delete 중 하나여야 합니다.')
+        note = payload.get('note', '')
+        if action != 'delete' and (not isinstance(note, str) or len(note) > 1000):
+            raise ValueError('사용자 메모는 최대 1,000자의 텍스트여야 합니다.')
+        with self._lock:
+            config = self.settings()
+            exists = user_id in config['allowed_user_ids']
+            if action == 'add':
+                if exists:
+                    raise ValueError('이미 등록된 사용자 ID입니다. 메모 수정 기능을 사용하세요.')
+                config['allowed_user_ids'].append(user_id)
+                config['allowed_user_notes'][user_id] = note.strip()
+            else:
+                if not exists:
+                    raise ValueError('등록된 사용자 ID를 찾을 수 없습니다.')
+                if action == 'update':
+                    config['allowed_user_notes'][user_id] = note.strip()
+                else:
+                    config['allowed_user_ids'].remove(user_id)
+                    config['allowed_user_notes'].pop(user_id, None)
+            config['allowed_users_version'] += 1
+            # Editing a user's memo must not copy an environment-only token to disk.
+            saved = read_json(self.config_path)
+            if 'bot_token' in saved:
+                config['bot_token'] = saved['bot_token']
+            else:
+                config.pop('bot_token', None)
+            atomic_json(self.config_path, config)
+            self._wake.set()
+            message = {'add': '허용 사용자를 추가했습니다.', 'update': '사용자 메모를 수정했습니다.',
+                       'delete': '사용자 ID의 허용과 메모를 삭제했습니다.'}[action]
+            return {**self.users(), 'message': message}
 
     def api(self, token: str, method: str, payload: dict[str, Any] | None = None, timeout: int = 15) -> Any:
         if not re.fullmatch(r'\d+:[A-Za-z0-9_-]{20,}', token):
@@ -292,14 +365,17 @@ class TelegramBridge:
                 continue
             if not self._active(config):
                 return
+            current = self.settings()
+            if not current['enabled'] or current['bot_token'] != config['bot_token']:
+                return
             # Claim before generation: never replay a memory/delete command after a crash.
             state['offset'] = update['update_id'] + 1
             atomic_json(self.state_path, state)
-            reply = self.process_update(config, update)
+            reply = self.process_update(current, update)
             if reply:
                 state['pending'] = reply
                 atomic_json(self.state_path, state)
-                self._deliver(config, state)
+                self._deliver(current, state)
             break
 
     def _deliver(self, config: dict[str, Any], state: dict[str, Any]) -> None:

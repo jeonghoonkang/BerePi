@@ -2,6 +2,7 @@
   "enabled": false,
   "bot_token": "",
   "allowed_user_ids": [],
+  "allowed_user_notes": {},
   "allowed_chat_ids": [],
   "target_id": "",
   "model": "",

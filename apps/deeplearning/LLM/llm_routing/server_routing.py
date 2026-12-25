@@ -3542,7 +3542,6 @@ INDEX_HTML = """<!doctype html>
       <input id="telegram_token" type="password" autocomplete="new-password" placeholder="비워 두면 저장된 토큰 유지">
       <div id="telegram_token_status" class="model-status"></div>
       <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-top:12px">
-        <label>허용 사용자 ID<textarea id="telegram_users" placeholder="123456789, 987654321"></textarea></label>
         <label>허용 채팅 ID (비워 두면 모든 채팅)<textarea id="telegram_chats" placeholder="개인 채팅 ID 또는 -100으로 시작하는 그룹 ID"></textarea></label>
         <label>라우팅 대상<select id="telegram_target"><option value="">자동 선택</option></select></label>
         <label>모델 (비워 두면 서버 기본값)<input id="telegram_model" placeholder="서버에 설치된 모델 이름"></label>
@@ -3556,6 +3555,25 @@ INDEX_HTML = """<!doctype html>
         <button onclick="loadTelegramSettings()">설정 새로고침</button>
       </div>
       <div id="telegram_action_status" class="model-status" role="status" aria-live="polite"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h3 style="margin-top:0">허용 사용자 ID 관리</h3>
+      <p>봇의 <code>/id</code> 회신에서 사용자 ID를 확인하세요. 추가·메모 수정·삭제는 바로 저장됩니다.</p>
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-top:12px">
+        <label>사용자 ID<input id="telegram_user_id" inputmode="numeric" placeholder="예: 123456789"></label>
+        <label>관리용 메모<textarea id="telegram_user_note" maxlength="1000" placeholder="예: 홍길동 · 개발 서버 테스트 담당"></textarea></label>
+      </div>
+      <small>메모는 최대 1,000자이며 LLM 프롬프트로 전송하지 않습니다.</small>
+      <div class="test-toolbar">
+        <button id="telegram_user_add" class="primary telegram-user-write" onclick="saveTelegramUser('add')">추가</button>
+        <button id="telegram_user_update" class="telegram-user-write" onclick="saveTelegramUser('update')" disabled>메모 수정 저장</button>
+        <button class="telegram-user-write" onclick="clearTelegramUserForm()">새 입력</button>
+        <button onclick="loadTelegramUsers()">목록 새로고침</button>
+        <span id="telegram_user_count" class="model-status">목록 확인 중...</span>
+      </div>
+      <div id="telegram_user_status" class="model-status" role="status" aria-live="polite"></div>
+      <div style="overflow:auto"><table><thead><tr><th>사용자 ID</th><th>메모</th><th>관리</th></tr></thead>
+        <tbody id="telegram_user_rows"></tbody></table></div>
     </div>
     <div class="panel" style="margin-top:14px">
       <h3 style="margin-top:0">연결 상태</h3>
@@ -3578,7 +3596,7 @@ INDEX_HTML = """<!doctype html>
     <div class="panel" style="margin-top:14px">
       <h3 style="margin-top:0">Telegram에서 테스트하기</h3>
       <ol><li>BotFather에서 만든 봇 토큰을 저장하고 <strong>저장된 토큰 연결 확인</strong> → <strong>수신 시작</strong>을 누릅니다.</li>
-        <li>위의 <strong>텔레그램에서 봇 열기</strong> 링크로 봇을 열고 <code>/id</code>를 보냅니다. 회신된 사용자 ID를 이 페이지의 허용 사용자 목록에 넣고 <strong>저장·적용</strong>합니다.</li>
+        <li>위의 <strong>텔레그램에서 봇 열기</strong> 링크로 봇을 열고 <code>/id</code>를 보냅니다. 회신된 ID와 메모를 <strong>허용 사용자 ID 관리</strong>에 입력하고 <strong>추가</strong>를 누릅니다.</li>
         <li>봇에게 <code>/ask 다른 내용 없이 ok만 회신해 주세요</code>를 보내세요. 아래 형식의 회신과 이 페이지의 수신·회신 내역을 확인합니다.</li>
         <li>그룹에서는 <code id="telegram_group_example">@봇이름 질문</code>으로 요청합니다.</li>
         <li>오류 회신을 테스트하려면 <code>/unknown</code>을 보내세요. LLM 호출 없이 입력 오류를 회신하고 웹에도 표시합니다.</li>
@@ -3914,6 +3932,90 @@ let telegramSettingsSequence = 0;
 let telegramHistoryPage = 1;
 let telegramHistorySequence = 0;
 let telegramHistoryRevision = '';
+let telegramUsers = [];
+let telegramUsersVersion = null;
+let telegramUserEditingId = '';
+let telegramUserBusy = false;
+let telegramUsersSequence = 0;
+function renderTelegramUsers(users, version) {
+  if (version != null && telegramUsersVersion != null && BigInt(version) < BigInt(telegramUsersVersion)) return;
+  if (version != null) telegramUsersVersion = String(version);
+  telegramUsers = users;
+  document.getElementById('telegram_user_count').textContent = `허용 사용자 ${users.length}명`;
+  document.getElementById('telegram_user_rows').innerHTML = users.map(user =>
+    `<tr><td>${esc(user.user_id)}</td><td><div class="history-content">${esc(user.note || '')}</div></td><td>
+      <button class="telegram-user-write" data-telegram-user-edit="${esc(user.user_id)}" ${telegramUserBusy ? 'disabled' : ''}>메모 수정</button>
+      <button class="telegram-user-write" data-telegram-user-delete="${esc(user.user_id)}" ${telegramUserBusy ? 'disabled' : ''}>삭제</button>
+    </td></tr>`).join('') || '<tr><td colspan="3">허용 사용자가 없습니다. /id로 확인한 사용자 ID를 추가하세요.</td></tr>';
+}
+function setTelegramUserBusy(busy) {
+  telegramUserBusy = busy;
+  document.getElementById('telegram_user_id').disabled = busy;
+  document.getElementById('telegram_user_note').disabled = busy;
+  document.querySelectorAll('#telegram .telegram-user-write').forEach(button => {button.disabled = busy;});
+  document.getElementById('telegram_user_update').disabled = busy || !telegramUserEditingId;
+  document.getElementById('telegram_user_add').disabled = busy || Boolean(telegramUserEditingId);
+}
+function clearTelegramUserForm() {
+  if (telegramUserBusy) return;
+  telegramUserEditingId = '';
+  document.getElementById('telegram_user_id').value = '';
+  document.getElementById('telegram_user_id').readOnly = false;
+  document.getElementById('telegram_user_note').value = '';
+  setTelegramUserBusy(false);
+}
+function editTelegramUser(userId) {
+  if (telegramUserBusy) return;
+  const user = telegramUsers.find(user => user.user_id === userId);
+  if (!user) return;
+  telegramUserEditingId = userId;
+  document.getElementById('telegram_user_id').value = userId;
+  document.getElementById('telegram_user_id').readOnly = true;
+  document.getElementById('telegram_user_note').value = user.note || '';
+  document.getElementById('telegram_user_status').textContent = `${userId}의 메모를 수정합니다.`;
+  setTelegramUserBusy(false);
+  document.getElementById('telegram_user_note').focus();
+}
+async function loadTelegramUsers() {
+  const sequence = ++telegramUsersSequence;
+  try {
+    const data = await api('/api/telegram/users');
+    if (sequence === telegramUsersSequence) renderTelegramUsers(data.users, data.version);
+  } catch (err) { document.getElementById('telegram_user_status').textContent = `목록 조회 실패: ${err.message || err}`; }
+}
+async function mutateTelegramUser(payload) {
+  if (telegramUserBusy) return false;
+  ++telegramUsersSequence;
+  setTelegramUserBusy(true);
+  document.getElementById('telegram_user_status').textContent = '저장 중...';
+  try {
+    const data = await api('/api/telegram/users', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    renderTelegramUsers(data.users, data.version);
+    document.getElementById('telegram_user_status').textContent = data.message || '저장했습니다.';
+    return true;
+  } catch (err) {
+    document.getElementById('telegram_user_status').textContent = `처리 실패: ${err.message || err}`;
+    return false;
+  } finally { setTelegramUserBusy(false); }
+}
+async function saveTelegramUser(action) {
+  const userId = document.getElementById('telegram_user_id').value.trim();
+  const note = document.getElementById('telegram_user_note').value;
+  if (!/^0*[1-9]\\d*$/.test(userId)) { document.getElementById('telegram_user_status').textContent = '숫자로 된 사용자 ID 하나를 입력하세요.'; return; }
+  if (note.length > 1000) { document.getElementById('telegram_user_status').textContent = '메모는 최대 1,000자입니다.'; return; }
+  if (await mutateTelegramUser({action, user_id:userId, note})) clearTelegramUserForm();
+}
+async function deleteTelegramUser(userId) {
+  if (await mutateTelegramUser({action:'delete', user_id:userId})) {
+    if (telegramUserEditingId === userId) clearTelegramUserForm();
+  }
+}
+document.getElementById('telegram_user_rows').addEventListener('click', event => {
+  const edit = event.target.closest('[data-telegram-user-edit]');
+  const remove = event.target.closest('[data-telegram-user-delete]');
+  if (edit) editTelegramUser(edit.dataset.telegramUserEdit);
+  else if (remove) deleteTelegramUser(remove.dataset.telegramUserDelete);
+});
 function renderTelegramStatus(data) {
   const names = {disabled:'중지', starting:'시작 중', polling:'수신 대기', generating:'LLM 응답 생성 중', error:'오류'};
   document.getElementById('telegram_runtime').textContent =
@@ -3933,6 +4035,8 @@ function renderTelegramStatus(data) {
   document.getElementById('telegram_group_example').textContent = `@${username || '봇이름'} 질문`;
   document.getElementById('telegram_reply_example').textContent =
     `라우터 IP: ${data.router_ip || '서버 IP'}${data.router_port ? ':' + data.router_port : ''}\\n봇: @${username || '봇이름'}\\nLLM 주소: 선택된 모델 서버\\n\\nok`;
+  if (data.allowed_users || data.allowed_user_ids)
+    renderTelegramUsers(data.allowed_users || data.allowed_user_ids.map(user_id => ({user_id, note:''})), data.allowed_users_version);
 }
 function renderTelegramMessages(data) {
   telegramHistoryPage = Number(data.page || 1);
@@ -3971,7 +4075,6 @@ function applyTelegramSettings(data) {
   document.getElementById('telegram_enabled').checked = Boolean(data.enabled);
   document.getElementById('telegram_token').value = '';
   document.getElementById('telegram_token_status').textContent = data.token_configured ? '토큰 저장됨 · 토큰은 화면에 다시 표시하지 않습니다.' : '토큰을 저장하세요.';
-  document.getElementById('telegram_users').value = (data.allowed_user_ids || []).join('\\n');
   document.getElementById('telegram_chats').value = (data.allowed_chat_ids || []).join('\\n');
   const targets = (state.targets || []).filter(target => target.enabled !== false);
   const select = document.getElementById('telegram_target');
@@ -4027,7 +4130,6 @@ async function saveTelegramSettings(enabled) {
   const payload = {
     enabled:typeof enabled === 'boolean' ? enabled : document.getElementById('telegram_enabled').checked,
     bot_token:document.getElementById('telegram_token').value.trim(),
-    allowed_user_ids:document.getElementById('telegram_users').value,
     allowed_chat_ids:document.getElementById('telegram_chats').value,
     target_id:document.getElementById('telegram_target').value,
     model:document.getElementById('telegram_model').value.trim(),
@@ -5540,6 +5642,14 @@ class RoutingHandler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
+        if request_path == "/api/telegram/users":
+            if not self.require_auth():
+                return
+            try:
+                self.write_json(get_telegram_bridge().users())
+            except (ValueError, OSError) as exc:
+                self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
         if request_path == "/api/memories":
             if not self.require_auth():
                 return
@@ -5663,6 +5773,9 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 finally:
                     if launch:
                         manager.launch(self.server.shutdown)
+                return
+            if request_path == "/api/telegram/users":
+                self.write_json(get_telegram_bridge().manage_user(payload))
                 return
             if request_path == "/api/telegram/settings":
                 bridge = get_telegram_bridge()

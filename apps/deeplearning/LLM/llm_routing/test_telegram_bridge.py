@@ -286,6 +286,89 @@ class TelegramBridgeTests(unittest.TestCase):
             self.poll(self.update('기억킬 확인 ' + token, 3))
             self.assertEqual(store.list_for_user(owner), [])
 
+    def test_user_add_note_update_delete_and_restart_preserve_existing_ids(self):
+        self.assertEqual(self.bridge.users()['users'], [{'user_id': '42', 'note': ''}])
+        self.bridge.manage_user({'action': 'add', 'user_id': '00043', 'note': '홍길동\n개발 서버 담당'})
+        self.bridge.manage_user({'action': 'update', 'user_id': '42', 'note': '운영 관리자'})
+        restarted = TelegramBridge(self.bridge.config_path, self.bridge.state_path, self.route)
+        self.assertEqual(restarted.users()['users'], [
+            {'user_id': '42', 'note': '운영 관리자'}, {'user_id': '43', 'note': '홍길동\n개발 서버 담당'}])
+        self.assertTrue(restarted.settings()['enabled'])
+        self.assertEqual(restarted.settings()['bot_token'], TOKEN)
+        restarted.manage_user({'action': 'delete', 'user_id': '43'})
+        self.assertEqual(restarted.settings()['allowed_user_ids'], ['42'])
+        self.assertEqual(restarted.settings()['allowed_user_notes'], {'42': '운영 관리자'})
+        self.route.assert_not_called()
+
+    def test_invalid_and_duplicate_users_do_not_overwrite_notes_or_grant_access(self):
+        self.bridge.manage_user({'action': 'update', 'user_id': '42', 'note': '보존할 메모'})
+        original = self.bridge.users()
+        for payload in ({'action': 'add', 'user_id': '42', 'note': '덮어쓰기'},
+                        {'action': 'add', 'user_id': '42,43'}, {'action': 'add', 'user_id': '-1'},
+                        {'action': 'add', 'user_id': '0'}, {'action': 'add', 'user_id': ''},
+                        {'action': 'update', 'user_id': '99', 'note': '미등록'},
+                        {'action': 'delete', 'user_id': '99'},
+                        {'action': 'add', 'user_id': '99', 'note': '가' * 1001}):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    self.bridge.manage_user(payload)
+                self.assertEqual(self.bridge.users(), original)
+
+    def test_settings_save_and_legacy_bulk_updates_preserve_notes_for_remaining_ids(self):
+        self.bridge.manage_user({'action': 'update', 'user_id': '42', 'note': '운영'})
+        self.bridge.manage_user({'action': 'add', 'user_id': '43', 'note': '개발'})
+        before = self.bridge.users()
+        self.bridge.save({'model': 'qwen'})
+        self.assertEqual(self.bridge.users(), before)
+        self.bridge.save({'allowed_user_ids': ['43', '44']})
+        self.assertEqual(self.bridge.settings()['allowed_user_notes'], {'43': '개발', '44': ''})
+        self.assertGreater(int(self.bridge.users()['version']), int(before['version']))
+
+    def test_admin_notes_are_not_sent_to_the_model(self):
+        self.bridge.manage_user({'action': 'update', 'user_id': '42', 'note': '관리용 전용 메모'})
+        self.poll(self.update())
+        self.assertNotIn('관리용 전용 메모', json.dumps(self.route.call_args.args[0], ensure_ascii=False))
+        self.assertNotIn('allowed_user_notes', self.route.call_args.args[0])
+
+    def test_user_removed_during_long_poll_cannot_execute_a_prompt(self):
+        normal_api = self.fake_api
+        def api(token, method, payload=None, timeout=15):
+            if method == 'getUpdates':
+                self.bridge.manage_user({'action': 'delete', 'user_id': '42'})
+                return [self.update()]
+            return normal_api(token, method, payload, timeout)
+        self.bridge.api.side_effect = api
+        self.bridge.poll_once()
+        self.route.assert_not_called()
+        self.assertIn('허용되지 않은 사용자', self.sent[-1]['text'])
+
+    def test_user_added_during_long_poll_can_execute_without_restarting(self):
+        normal_api = self.fake_api
+        def api(token, method, payload=None, timeout=15):
+            if method == 'getUpdates':
+                self.bridge.manage_user({'action': 'add', 'user_id': '43', 'note': '추가됨'})
+                return [self.update(user=43, chat=43)]
+            return normal_api(token, method, payload, timeout)
+        self.bridge.api.side_effect = api
+        self.bridge.poll_once()
+        self.assertIn(':43:43:', self.route.call_args.args[0]['user_id'])
+
+    def test_concurrent_admin_additions_do_not_lose_users(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda i: self.bridge.manage_user({'action': 'add', 'user_id': str(i), 'note': f'담당 {i}'}), range(100, 110)))
+        users = {user['user_id']: user['note'] for user in self.bridge.users()['users']}
+        self.assertEqual(len(users), 11)
+        for i in range(100, 110):
+            self.assertEqual(users[str(i)], f'담당 {i}')
+
+    def test_user_edit_preserves_environment_only_token_source(self):
+        self.bridge.config_path.write_text(json.dumps({'enabled': False, 'allowed_user_ids': ['42']}))
+        with patch.dict(os.environ, {'LLM_ROUTING_TELEGRAM_BOT_TOKEN': TOKEN}):
+            self.bridge.manage_user({'action': 'add', 'user_id': '43', 'note': '메모'})
+            self.assertEqual(self.bridge.settings()['bot_token'], TOKEN)
+        self.assertNotIn('bot_token', read_json(self.bridge.config_path))
+
 
 class TelegramEndpointTests(unittest.TestCase):
     def handler(self, path, payload=None):
@@ -298,7 +381,7 @@ class TelegramEndpointTests(unittest.TestCase):
 
     def test_admin_auth_required_for_status_settings_and_connection_test(self):
         with patch.object(routing, 'get_telegram_bridge') as get:
-            for path, method in [('/api/telegram', 'do_GET'), ('/api/telegram/messages?page=1', 'do_GET'), ('/api/telegram/settings', 'do_POST'), ('/api/telegram/test', 'do_POST')]:
+            for path, method in [('/api/telegram', 'do_GET'), ('/api/telegram/users', 'do_GET'), ('/api/telegram/users', 'do_POST'), ('/api/telegram/messages?page=1', 'do_GET'), ('/api/telegram/settings', 'do_POST'), ('/api/telegram/test', 'do_POST')]:
                 handler = self.handler(path)
                 handler.require_auth.return_value = False
                 getattr(handler, method)()
@@ -325,6 +408,19 @@ class TelegramEndpointTests(unittest.TestCase):
         bridge.history.page.assert_called_once_with(2)
         with patch.dict(os.environ, {'LLM_ROUTING_TELEGRAM_REPLY_IP': '203.0.113.7'}), patch.object(routing, 'PORT', 4004):
             self.assertEqual(routing.telegram_router_identity(), {'ip': '203.0.113.7', 'port': 4004})
+
+    def test_user_management_endpoints_forward_list_and_mutation_only(self):
+        bridge = Mock()
+        bridge.users.return_value = {'ok': True, 'users': [{'user_id': '42', 'note': '메모'}]}
+        bridge.manage_user.return_value = {'ok': True, 'users': []}
+        with patch.object(routing, 'get_telegram_bridge', return_value=bridge):
+            get = self.handler('/api/telegram/users')
+            get.do_GET()
+            post = self.handler('/api/telegram/users', {'action': 'delete', 'user_id': '42'})
+            post.do_POST()
+        get.write_json.assert_called_once_with(bridge.users.return_value)
+        bridge.manage_user.assert_called_once_with({'action': 'delete', 'user_id': '42'})
+        bridge.start.assert_not_called()
 
 
 if __name__ == '__main__':
