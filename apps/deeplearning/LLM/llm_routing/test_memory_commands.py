@@ -19,6 +19,20 @@ class MemoryCommandTests(unittest.TestCase):
     def command(self, text, **kwargs):
         return handle_memory_command({**self.owner, "prompt": text, **kwargs}, self.path)
 
+    def test_raw_recall_preserves_content_without_model_dispatch(self):
+        content = "첫째 줄\n  들여쓰기 유지\n마지막 줄🙂"
+        self.command("기억해 " + content)
+        for text in ("기억내용 원본", "기억 내용 원본"):
+            with patch.object(routing, "MEMORY_DB_PATH", self.path), patch.object(routing, "dispatch_prompt_to_target") as dispatch:
+                result = routing.route_prompt(Mock(), {**self.owner, "prompt": text})
+            dispatch.assert_not_called()
+            self.assertFalse(result["memory"]["requires_summary"])
+            self.assertTrue(result["memory"]["raw"])
+            self.assertIn(content, result["response"])
+            self.assertEqual(result["llm_dispatch_count"], 0)
+        self.assertTrue(self.command("기억내용")["memory"]["requires_summary"])
+        self.assertEqual(self.command("기억내용 원본", user_id="other")["memory"]["count"], 0)
+
     def test_save_reopen_recall_all_and_isolate_users(self):
         for index in range(25):
             self.command(f"기억해 할 일 {index}")

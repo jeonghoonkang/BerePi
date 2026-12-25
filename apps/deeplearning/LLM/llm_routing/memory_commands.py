@@ -9,6 +9,15 @@ from typing import Any
 
 from reliable_layer.memory import ExplicitMemoryStore
 
+REMEMBER_COMMAND = re.compile(r"기억해(?:[\s:：,]+(.*))?", re.DOTALL)
+FORGET_COMMAND = re.compile(r"기억킬(?:[\s:：,]+(.*))?", re.DOTALL)
+RAW_RECALL_COMMANDS = {"기억내용 원본", "기억 내용 원본"}
+RECALL_COMMANDS = {"기억내용", "기억 내용"} | RAW_RECALL_COMMANDS
+
+
+def is_memory_command(text: str) -> bool:
+    return bool(REMEMBER_COMMAND.fullmatch(text) or FORGET_COMMAND.fullmatch(text) or text in RECALL_COMMANDS)
+
 
 def latest_user_text(payload: dict[str, Any]) -> str:
     prompt = payload.get("prompt")
@@ -35,9 +44,9 @@ def memory_owner(payload: dict[str, Any]) -> str:
 
 def handle_memory_command(payload: dict[str, Any], path: Path) -> dict[str, Any] | None:
     text = latest_user_text(payload)
-    remember = re.fullmatch(r"기억해(?:[\s:：,]+(.*))?", text, re.DOTALL)
-    recall = text in {"기억내용", "기억 내용"}
-    forget = re.fullmatch(r"기억킬(?:[\s:：,]+(.*))?", text, re.DOTALL)
+    remember = REMEMBER_COMMAND.fullmatch(text)
+    recall = text in RECALL_COMMANDS
+    forget = FORGET_COMMAND.fullmatch(text)
     if not remember and not recall and not forget:
         return None
     owner = memory_owner(payload)
@@ -54,13 +63,16 @@ def handle_memory_command(payload: dict[str, Any], path: Path) -> dict[str, Any]
         response = f"할 일로 기억했습니다.\n\n{content}"
         memory = {"action": "remember", "id": memory_id, "persisted": True}
     elif recall:
+        raw = text in RAW_RECALL_COMMANDS
         items = store.list_for_user(owner, limit=None)
         # Quote every line so saved text is rendered as data, including multiline tasks.
         blocks = [f"{i}. " + item["content"].replace("\n", "\n   ")
                   for i, item in enumerate(reversed(items), 1)]
         response = "기억한 할 일 목록입니다.\n\n" + "\n\n".join(blocks) if blocks else "기억한 할 일이 없습니다."
+        if raw and items:
+            response = "저장된 기억 원본입니다.\n\n" + "\n\n".join(item["content"] for item in reversed(items))
         memory = {"action": "recall", "count": len(items), "items": list(reversed(items)),
-                  "requires_summary": bool(items)}
+                  "requires_summary": bool(items) and not raw, "raw": raw}
     else:
         description = forget.group(1).strip()
         parts = description.split()

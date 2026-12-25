@@ -4073,6 +4073,8 @@ function renderTelegramMessages(data) {
       <span>채팅 ${esc(item.chat_id)} · 토픽 ${esc(item.thread_id || 0)}</span>
       <span>봇 @${esc(item.bot_username || '-')}</span></div>
       <div class="history-content telegram-message-content">${esc(item.text || '')}</div>
+      ${item.acknowledgement ? `<div class="history-content telegram-message-content">접수 안내 (${esc(delivery[item.acknowledgement_status] || item.acknowledgement_status || '')}): ${esc(item.acknowledgement)}</div>` : ''}
+      ${item.acknowledgement_error ? `<div class="error">접수 안내 전송 오류: ${esc(item.acknowledgement_error)}</div>` : ''}
       ${item.response ? `<details><summary>회신 보기${item.response_truncated ? ' (일부 미리보기)' : ''}</summary><div class="history-content telegram-message-content">${esc(item.response)}</div></details>` : ''}
       ${item.error ? `<div class="error">처리 오류: ${esc(item.error)}</div>` : ''}
       ${item.delivery_error ? `<div class="error">전송 오류: ${esc(item.delivery_error)}</div>` : ''}

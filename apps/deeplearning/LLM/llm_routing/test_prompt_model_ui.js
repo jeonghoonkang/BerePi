@@ -431,7 +431,8 @@ test('telegram receipt history renders escaped input, responses and delivery err
   h.context.renderTelegramMessages({page:2,total_pages:3,total_count:70,limit:300,revision:'r2',file_bytes:1200,
     items:[{id:'1',status:'error',delivery_status:'failed',received_at:'2026-12-05T01:00:00Z',
       user_name:'tester',user_id:'42',chat_id:'42',thread_id:0,bot_username:'router_bot',
-      text:'<img src=x onerror=alert(1)>',response:'<script>bad()</script>',error:'timeout',delivery_error:'bot blocked'}]});
+      text:'<img src=x onerror=alert(1)>',response:'<script>bad()</script>',error:'timeout',delivery_error:'bot blocked',
+      acknowledgement:'<b>잠시 기다려 주세요</b>',acknowledgement_status:'failed',acknowledgement_error:'<notice failed>'}]});
   assert.equal(h.get('telegram_history_prev').disabled,false);
   assert.equal(h.get('telegram_history_next').disabled,false);
   assert.match(h.get('telegram_history_page').textContent,/2 \/ 3/);
@@ -442,6 +443,9 @@ test('telegram receipt history renders escaped input, responses and delivery err
   assert.match(rendered,/전송 실패/);
   assert.match(rendered,/bot blocked/);
   assert.match(rendered,/timeout/);
+  assert.match(rendered,/접수 안내 \(전송 실패\)/);
+  assert.match(rendered,/&lt;b&gt;잠시 기다려 주세요/);
+  assert.match(rendered,/접수 안내 전송 오류: &lt;notice failed&gt;/);
 });
 
 test('telegram page shows the 300 record cap and TXT rotation and total storage limits', () => {

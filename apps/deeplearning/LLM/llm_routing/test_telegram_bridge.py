@@ -267,6 +267,106 @@ class TelegramBridgeTests(unittest.TestCase):
         self.route.assert_not_called()
         self.assertEqual(self.sent, [])
 
+    def test_memory_commands_send_notice_before_processing_and_final_result(self):
+        commands = ('기억해 내일 회의', '기억해: 보고서 작성', '기억내용', '기억 내용',
+                    '기억내용 원본', '기억 내용 원본', '기억킬 회의', '기억킬 확인 ' + 'a' * 32, '기억킬 취소 ' + 'a' * 32,
+                    '/ask 기억내용')
+        def route(payload):
+            self.assertIn('잠시 기다려 주세요', self.sent[-1]['text'])
+            item = self.bridge.history.page()['items'][0]
+            self.assertEqual(item['acknowledgement_status'], 'sent')
+            self.assertEqual(item['status'], 'processing')
+            return {'response': '기억 처리 결과'}
+        self.route.side_effect = route
+        for index, command in enumerate(commands, 1):
+            with self.subTest(command=command):
+                self.poll(self.update(command, index))
+                self.assertEqual(len(self.sent), index * 2)
+                self.assertIn('라우터 IP:', self.sent[-2]['text'])
+                self.assertIn('@router_bot', self.sent[-2]['text'])
+                self.assertIn('기억 처리 결과', self.sent[-1]['text'])
+                self.assertEqual(self.sent[-2]['reply_parameters']['message_id'], index)
+                self.assertEqual(self.bridge.history.page()['items'][0]['response'], '기억 처리 결과')
+        self.assertEqual(self.bridge.status()['replied'], len(commands) * 2)
+
+    def test_memory_notice_is_scoped_to_authorized_addressed_commands(self):
+        self.poll(self.update('기억내용', user=99))
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn('잠시 기다려 주세요', self.sent[0]['text'])
+        self.poll(self.update('기억내용', 2, chat=-100, kind='supergroup'))
+        self.assertEqual(len(self.sent), 1)
+        self.route.assert_not_called()
+        self.poll(self.update('@@router_bot 기억내용', 3, chat=-100, kind='supergroup', message_thread_id=7))
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.sent[-2]['chat_id'], -100)
+        self.assertEqual(self.sent[-2]['message_thread_id'], 7)
+        self.assertEqual(self.sent[-2]['reply_parameters']['message_id'], 3)
+
+    def test_ordinary_questions_and_similar_words_do_not_send_memory_notice(self):
+        for index, text in enumerate(('일반 질문', '기억해주세요', '기억내용을 알려줘'), 1):
+            self.poll(self.update(text, index))
+            self.assertEqual(len(self.sent), index)
+        self.assertEqual(self.route.call_count, 3)
+
+    def test_failed_notice_does_not_prevent_command_and_final_result(self):
+        sends = 0
+        def fail_notice(token, method, payload=None, timeout=15):
+            nonlocal sends
+            if method == 'sendMessage':
+                sends += 1
+                if sends == 1:
+                    raise TelegramAPIError('temporary error ' + TOKEN, code=429)
+            return self.fake_api(token, method, payload, timeout)
+        self.bridge.api.side_effect = fail_notice
+        self.poll(self.update('기억내용'))
+        self.route.assert_called_once()
+        self.assertEqual(len(self.sent), 1)
+        item = self.bridge.history.page()['items'][0]
+        self.assertEqual(item['acknowledgement_status'], 'failed')
+        self.assertNotIn(TOKEN, item['acknowledgement_error'])
+        self.assertEqual(item['delivery_status'], 'sent')
+        self.assertEqual(item['response'], '회신입니다.')
+
+    def test_memory_error_still_follows_notice(self):
+        self.route.side_effect = ValueError('기억 조회 오류')
+        self.poll(self.update('기억내용'))
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn('잠시 기다려 주세요', self.sent[0]['text'])
+        self.assertIn('기억 조회 오류', self.sent[1]['text'])
+        self.assertEqual(self.bridge.history.page()['items'][0]['status'], 'error')
+
+    def test_final_retry_after_notice_does_not_resend_notice_or_repeat_memory_action(self):
+        sends = 0
+        def fail_final(token, method, payload=None, timeout=15):
+            nonlocal sends
+            if method == 'sendMessage':
+                sends += 1
+                if sends == 2:
+                    raise TelegramAPIError('temporary error', code=429)
+            return self.fake_api(token, method, payload, timeout)
+        self.bridge.api.side_effect = fail_final
+        with self.assertRaises(TelegramAPIError):
+            self.poll(self.update('기억해 내일 회의'))
+        self.assertEqual(len(self.sent), 1)
+        restarted = TelegramBridge(self.bridge.config_path, self.bridge.state_path, Mock())
+        restarted.api = Mock(side_effect=self.fake_api)
+        restarted.poll_once()
+        restarted.route.assert_not_called()
+        self.route.assert_called_once()
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(sum('잠시 기다려 주세요' in item['text'] for item in self.sent), 1)
+
+    def test_revoking_access_during_memory_notice_prevents_execution(self):
+        def revoke(token, method, payload=None, timeout=15):
+            result = self.fake_api(token, method, payload, timeout)
+            if method == 'sendMessage':
+                self.bridge.save({'allowed_user_ids': []})
+            return result
+        self.bridge.api.side_effect = revoke
+        self.poll(self.update('기억해 내일 회의'))
+        self.route.assert_not_called()
+        self.assertIsNone(read_json(self.bridge.state_path)['pending'])
+
     def test_send_retry_after_restart_does_not_execute_prompt_again(self):
         def fail_delivery(token, method, payload=None, timeout=15):
             if method == 'sendMessage':

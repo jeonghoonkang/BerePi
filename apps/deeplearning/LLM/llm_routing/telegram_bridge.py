@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from telegram_history import TelegramHistory
 from attachment_inputs import MAX_BYTES
+from memory_commands import is_memory_command
 
 OCR_WAIT_SECONDS = 60
 OCR_CHOICES = {"ocr 실행": True, "네": True, "예": True, "yes": True,
@@ -657,7 +658,7 @@ class TelegramBridge:
                         '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
                         '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
                         '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
-                        '기억해 내용 · 기억내용 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
+                        '기억해 내용 · 기억내용 · 기억내용 원본 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
             return self._pending_reply(message, history_id, response, authorized_request=False)
         if user_id not in config['allowed_user_ids']:
             with self._lock:
@@ -695,6 +696,27 @@ class TelegramBridge:
             return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
         return self._generate(config, message, history_id, text)
 
+    def _acknowledge_memory(self, config: dict[str, Any], message: dict[str, Any], history_id: str) -> None:
+        response = '기억 명령을 접수했습니다. 처리 중이니 잠시 기다려 주세요. 결과는 완료 후 다시 회신하겠습니다.'
+        self._update_message(history_id, acknowledgement=response, acknowledgement_status='pending',
+                             acknowledgement_error='')
+        payload = {'chat_id': message['chat']['id'], 'text': self._reply_parts(response)[0],
+                   'link_preview_options': {'is_disabled': True}}
+        if message.get('message_thread_id'):
+            payload['message_thread_id'] = message['message_thread_id']
+        if message.get('message_id'):
+            payload['reply_parameters'] = {'message_id': message['message_id'], 'allow_sending_without_reply': True}
+        try:
+            # This notice is best effort; its failure must not replay or lose a memory command.
+            self.api(config['bot_token'], 'sendMessage', payload, timeout=5)
+        except Exception as exc:
+            self._update_message(history_id, acknowledgement_status='failed',
+                                 acknowledgement_error=self.safe_error(exc, config['bot_token']))
+        else:
+            self._update_message(history_id, acknowledgement_status='sent')
+            with self._lock:
+                self._runtime['replied'] += 1
+
     def _generate(self, config: dict[str, Any], message: dict[str, Any], history_id: str,
                   text: str, attachments: dict[str, Any] | None = None) -> dict[str, Any]:
         owner = f"telegram:{self._bot_id}:{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
@@ -710,6 +732,12 @@ class TelegramBridge:
         metadata: dict[str, Any] = {}
         error = ''
         try:
+            if is_memory_command(text):
+                self._acknowledge_memory(config, message, history_id)
+                current = self.settings()
+                if (not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids']
+                        or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
+                    raise RuntimeError('설정 또는 허용 목록 변경으로 기억 요청을 취소했습니다.')
             result = self.route(payload)
             if not isinstance(result, dict):
                 raise RuntimeError('LLM 응답 형식이 올바르지 않습니다.')
