@@ -428,7 +428,7 @@ test('telegram allowed user list can be refreshed without changing the bot setti
 
 test('telegram receipt history renders escaped input, responses and delivery errors', () => {
   const h=setup();
-  h.context.renderTelegramMessages({page:2,total_pages:3,total_count:70,limit:100,revision:'r2',file_bytes:1200,
+  h.context.renderTelegramMessages({page:2,total_pages:3,total_count:70,limit:300,revision:'r2',file_bytes:1200,
     items:[{id:'1',status:'error',delivery_status:'failed',received_at:'2026-12-05T01:00:00Z',
       user_name:'tester',user_id:'42',chat_id:'42',thread_id:0,bot_username:'router_bot',
       text:'<img src=x onerror=alert(1)>',response:'<script>bad()</script>',error:'timeout',delivery_error:'bot blocked'}]});
@@ -442,6 +442,19 @@ test('telegram receipt history renders escaped input, responses and delivery err
   assert.match(rendered,/전송 실패/);
   assert.match(rendered,/bot blocked/);
   assert.match(rendered,/timeout/);
+});
+
+test('telegram page shows the 300 record cap and TXT rotation and total storage limits', () => {
+  const h=setup();
+  h.context.renderTelegramMessages({page:1,total_pages:12,total_count:300,limit:300,file_bytes:1048576,
+    archive_files:[{name:'telegram_messages.000001.txt',bytes:2097152}],archive_bytes:2097152,
+    archive_file_limit:2097152,total_bytes:3145728,total_limit:314572800,pruned_files:4,
+    archive_path:'/data/telegram_messages_archive',items:[]});
+  assert.match(h.get('telegram_history_count').textContent,/최근 최대 300건/);
+  assert.match(h.get('telegram_history_storage').textContent,/3.00 \/ 300.00 MiB/);
+  assert.match(h.get('telegram_history_storage').textContent,/자동 정리 4개/);
+  assert.match(h.get('telegram_history_archives').textContent,/파일당 최대 2.00 MiB/);
+  assert.match(h.get('telegram_history_archives').textContent,/telegram_messages.000001.txt/);
 });
 
 test('telegram status refresh reloads changed messages on the currently selected page', async () => {

@@ -3591,7 +3591,9 @@ INDEX_HTML = """<!doctype html>
         <button onclick="loadTelegramMessages(telegramHistoryPage)">수신 내역 새로고침</button>
         <span id="telegram_history_count" class="model-status">수신 내역 확인 중...</span>
       </div>
-      <p class="model-status">최근 100건을 최대 2MiB로 보관합니다. 수신 내용·처리 결과·오류를 5초마다 갱신합니다.</p>
+      <p class="model-status">웹에는 최근 300건만 표시합니다. 이전 기록은 파일당 최대 2MiB의 TXT로 보관하고, 전체 내역은 300MiB 한도에서 오래된 TXT부터 정리합니다.</p>
+      <div id="telegram_history_storage" class="history-paths" style="margin-top:8px"></div>
+      <details><summary>TXT 보관 파일</summary><div id="telegram_history_archives" class="history-paths"></div></details>
       <div id="telegram_messages" class="history-items" style="margin-top:12px"></div>
     </div>
     <div class="panel" style="margin-top:14px">
@@ -4045,7 +4047,14 @@ function renderTelegramMessages(data) {
   document.getElementById('telegram_history_page').textContent = `${telegramHistoryPage} / ${data.total_pages || 1} 페이지`;
   document.getElementById('telegram_history_prev').disabled = telegramHistoryPage <= 1;
   document.getElementById('telegram_history_next').disabled = telegramHistoryPage >= Number(data.total_pages || 1);
-  document.getElementById('telegram_history_count').textContent = `수신 ${data.total_count || 0}건 · 최근 최대 ${data.limit || 100}건 · ${Number(data.file_bytes || 0).toLocaleString()} B`;
+  document.getElementById('telegram_history_count').textContent = `웹 수신 ${data.total_count || 0}건 · 최근 최대 ${data.limit || 300}건`;
+  const archives = data.archive_files || [];
+  const mib = bytes => (Number(bytes || 0) / 1048576).toFixed(2);
+  document.getElementById('telegram_history_storage').textContent =
+    `웹 기록 ${mib(data.file_bytes)} MiB · TXT ${archives.length}개 / ${mib(data.archive_bytes)} MiB · 전체 ${mib(data.total_bytes ?? data.file_bytes)} / ${mib(data.total_limit || 314572800)} MiB · 자동 정리 ${data.pruned_files || 0}개`;
+  document.getElementById('telegram_history_archives').textContent =
+    `보관 폴더: ${data.archive_path || '-'}\\n파일당 최대 ${mib(data.archive_file_limit || 2097152)} MiB\\n` +
+    (archives.map(file => `${file.name}: ${Number(file.bytes).toLocaleString()} B`).join('\\n') || '아직 TXT 보관 파일이 없습니다.');
   const states = {received:'수신', processing:'처리 중', reply_pending:'회신 대기', replying:'분할 회신 중', replied:'회신 완료', error:'오류', rejected:'허용 안 됨', ignored:'처리 제외'};
   const delivery = {pending:'전송 대기', partial:'일부 전송', sent:'전송 완료', retrying:'전송 재시도', failed:'전송 실패', cancelled:'전송 취소', interrupted:'처리 중단'};
   document.getElementById('telegram_messages').innerHTML = (data.items || []).map(item =>

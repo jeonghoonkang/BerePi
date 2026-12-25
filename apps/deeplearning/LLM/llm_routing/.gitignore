@@ -17,5 +17,9 @@ telegram_settings.json
 telegram_state.json
 telegram_state.json.poll.lock
 telegram_messages.json
+telegram_messages.json.lock
+telegram_messages_archive/
 telegram_state.messages.json
+telegram_state.messages.json.lock
+telegram_state.messages_archive/
 .telegram-*

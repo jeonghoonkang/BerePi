@@ -98,6 +98,10 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertEqual(''.join(message['text'].split('\n\n', 1)[1] for message in self.sent), response)
         self.assertTrue(all('192.0.2.10:4004' in message['text'] and '@router_bot' in message['text'] for message in self.sent))
         self.assertTrue(all(len(message['text'].encode('utf-16-le')) // 2 <= 3800 for message in self.sent))
+        self.assertEqual(read_json(self.bridge.history.path)['items'][0]['response'], response)
+        preview = self.bridge.history.page()['items'][0]
+        self.assertEqual(len(preview['response']), 8000)
+        self.assertTrue(preview['response_truncated'])
         self.assertEqual(self.route.call_count, 1)
 
     def test_repeated_at_mentions_and_whitespace_are_accepted_without_altering_question(self):

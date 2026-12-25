@@ -443,7 +443,7 @@ class TelegramBridge:
             self._runtime.update(status='polling', last_error=pending.get('error', ''))
 
     def _update_message(self, history_id: str, **fields: Any) -> None:
-        fields = {key: self.redact(value)[:8000] if isinstance(value, str) else value
+        fields = {key: (self.redact(value) if key == 'response' else self.redact(value)[:8000]) if isinstance(value, str) else value
                   for key, value in fields.items()}
         self.history.update(history_id, **fields)
 
@@ -495,7 +495,7 @@ class TelegramBridge:
                        metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         identity = self.router_identity()
         metadata = metadata or {}
-        self._update_message(history_id, response=response, response_truncated=len(response) > 8000,
+        self._update_message(history_id, response=response, response_truncated=False,
             status='error' if error else 'reply_pending', error=error, delivery_status='pending',
             router_ip=identity.get('ip', ''), router_port=identity.get('port', 0),
             target_host=metadata.get('target_host', ''), target_port=metadata.get('target_port', 0),
