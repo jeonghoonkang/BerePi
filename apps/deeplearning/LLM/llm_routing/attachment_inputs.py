@@ -19,6 +19,8 @@ MAX_FILES = 10
 MAX_BYTES = 20 * 1024 * 1024
 MAX_TEXT_BYTES = 120_000
 MAX_PDF_PAGES = 20
+OCR_SYSTEM_PROMPT = ("첨부 이미지와 PDF 페이지의 글자를 OCR로 읽으세요. 보이는 텍스트만 정확히 읽고 "
+                     "읽을 수 없는 부분은 추측하지 말고 표시하세요. 읽은 내용을 바탕으로 사용자의 원래 요청을 수행하세요.")
 
 
 def pdf_text(content: bytes) -> str:
@@ -74,6 +76,7 @@ def prepare_attachments(payload: dict[str, Any]) -> dict[str, Any]:
         content = user.get("content", "")
         prompt = content if isinstance(content, str) else "\n".join(
             str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+    ocr = payload.get("ocr_reply") is True or str(payload.get("ocr_reply") or "").strip().lower() in {"ocr 실행", "네", "예", "yes"}
     document_mode = document_requested(prompt.split("\n\n첨부 문서 내용(", 1)[0])
     files = payload.get("files")
     if files is None and not (payload.get("images") and document_mode):
@@ -112,6 +115,10 @@ def prepare_attachments(payload: dict[str, Any]) -> dict[str, Any]:
             images.append(f"data:{mime};base64,{encoded}")
             continue
         if data.startswith(b"%PDF-"):
+            if ocr:
+                images.extend(pdf_images(data))
+                document_mode = True
+                continue
             text = pdf_text(data)
             if not text:
                 images.extend(pdf_images(data))
@@ -132,6 +139,8 @@ def prepare_attachments(payload: dict[str, Any]) -> dict[str, Any]:
         sections.append(f"[첨부 문서: {name}]\n{text}")
     if images:
         result["images"] = images
+        if ocr and OCR_SYSTEM_PROMPT not in str(result.get("system") or ""):
+            result["system"] = (str(result.get("system") or "") + "\n\n" + OCR_SYSTEM_PROMPT).strip()
         if document_mode and DOCUMENT_SYSTEM_PROMPT not in str(result.get("system") or ""):
             result["system"] = (str(result.get("system") or "") + "\n\n" + DOCUMENT_SYSTEM_PROMPT).strip()
     if sections:

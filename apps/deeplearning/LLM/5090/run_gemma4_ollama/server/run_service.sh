@@ -666,8 +666,8 @@ SERVER_ARGS=()
 if [[ -n "${AI_SERVER_LIST_TOKEN_ARG}" ]]; then
   SERVER_ARGS+=(--ai-server-list-token "${AI_SERVER_LIST_TOKEN_ARG}")
 fi
-# The web server owns the bot so UI controls and automatic startup share one process.
-export TELEGRAM_AUTO_START="${TELEGRAM_ENABLED:-1}"
+# Telegram polling is owned exclusively by llm_routing.
+export TELEGRAM_AUTO_START=0
 python3 "${APP_DIR}/server.py" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} &
 SERVER_PID="$!"
 wait "${SERVER_PID}"

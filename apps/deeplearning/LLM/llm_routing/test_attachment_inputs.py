@@ -17,6 +17,26 @@ def file(name, data):
 
 
 class AttachmentInputTests(unittest.TestCase):
+    def test_explicit_ocr_renders_pdf_pages_and_adds_instructions(self):
+        incoming = {"prompt": "내용 요약해주세요", "ocr_reply": True,
+                    "files": [file("report.pdf", b"%PDF-1.4")], "system": "existing instruction"}
+        with patch.object(attachments, "pdf_text") as text, patch.object(attachments, "pdf_images", return_value=["data:image/png;base64,eA=="]) as images:
+            prepared = attachments.prepare_attachments(incoming)
+            text.assert_not_called()
+            images.assert_called_once()
+        self.assertEqual(prepared["prompt"], incoming["prompt"])
+        self.assertIn(attachments.OCR_SYSTEM_PROMPT, prepared["system"])
+        self.assertIn("existing instruction", prepared["system"])
+        self.assertEqual(attachments.prepare_attachments(prepared), prepared)
+
+    def test_ocr_decline_does_not_add_ocr_instruction(self):
+        with patch.object(attachments, "pdf_text", return_value="actual text"), patch.object(attachments, "pdf_images") as images:
+            prepared = attachments.prepare_attachments({"prompt": "요약", "ocr_reply": False,
+                "files": [file("report.pdf", b"%PDF-1.4")]})
+            images.assert_not_called()
+        self.assertIn("actual text", prepared["prompt"])
+        self.assertNotIn(attachments.OCR_SYSTEM_PROMPT, prepared.get("system", ""))
+
     def test_pdf_summary_and_original_request_reach_all_backends(self):
         incoming = {"prompt": "첨부 문서 요약해 주세요", "ocr_reply": "아니요",
                     "files": [file("FN_CADENCE.pdf", b"%PDF-1.4\n")], "use_memory": False}

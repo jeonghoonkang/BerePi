@@ -46,6 +46,146 @@ class TelegramBridgeTests(unittest.TestCase):
         self.updates = [update]
         self.bridge.poll_once()
 
+    def file_update(self, update_id=1, *, name='report.pdf', caption='내용 요약해주세요', **extras):
+        return self.update(None, update_id, caption=caption,
+                           document={'file_id': 'file-1', 'file_name': name, 'file_size': 100}, **extras)
+
+    def mock_download(self):
+        self.bridge.download_file = Mock(return_value={'name': 'report.pdf', 'content_base64': 'JVBERi0='})
+
+    def test_upload_decline_preserves_prompt_and_does_not_route_confirmation(self):
+        self.mock_download()
+        self.bridge.save({'target_id': 'chosen', 'model': 'vision'})
+        self.poll(self.file_update())
+        self.route.assert_not_called()
+        self.bridge.download_file.assert_not_called()
+        self.assertIn('라우터 IP:', self.sent[-1]['text'])
+        self.assertIn('OCR을 실행할까요?', self.sent[-1]['text'])
+        self.assertEqual(self.bridge.history.page()['items'][0]['status'], 'awaiting_ocr')
+        state = read_json(self.bridge.state_path)
+        self.assertNotIn(TOKEN, json.dumps(state))
+        self.assertNotIn('content_base64', json.dumps(state))
+        self.poll(self.update('아니오', 2))
+        self.assertEqual(self.route.call_count, 1)
+        payload = self.route.call_args.args[0]
+        self.assertEqual(payload['prompt'], '내용 요약해주세요')
+        self.assertFalse(payload['ocr_reply'])
+        self.assertEqual(payload['target_id'], 'chosen')
+        self.assertEqual(payload['model'], 'vision')
+        self.assertEqual(payload['files'][0]['name'], 'report.pdf')
+        self.assertEqual(self.sent[-1]['reply_parameters']['message_id'], 1)
+        self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
+        self.poll(self.update('아니오', 3))
+        self.assertEqual(self.route.call_count, 1)
+        self.assertIn('대기 중인 파일 요청이 없습니다', self.sent[-1]['text'])
+
+    def test_ocr_accept_and_photo_with_empty_caption(self):
+        self.mock_download()
+        self.poll(self.update(None, photo=[{'file_id': 'small'}, {'file_id': 'large'}]))
+        request = next(iter(read_json(self.bridge.state_path)['ocr_requests'].values()))
+        self.assertEqual(request['attachment']['file_id'], 'large')
+        self.poll(self.update('OCR 실행', 2))
+        self.assertTrue(self.route.call_args.args[0]['ocr_reply'])
+        self.assertIn('첨부 파일', self.route.call_args.args[0]['prompt'])
+
+    def test_confirmation_survives_restart_and_timeout_runs_once_without_ocr(self):
+        self.poll(self.file_update())
+        replacement = TelegramBridge(self.bridge.config_path, self.bridge.state_path, self.route)
+        replacement.api = Mock(side_effect=self.fake_api)
+        replacement.download_file = Mock(return_value={'name': 'report.pdf', 'content_base64': 'JVBERi0='})
+        with patch('telegram_bridge.time.time', return_value=10**12):
+            replacement.poll_once()
+            replacement.poll_once()
+        self.assertEqual(self.route.call_count, 1)
+        self.assertFalse(self.route.call_args.args[0]['ocr_reply'])
+        self.assertEqual(self.sent[-1]['reply_parameters']['message_id'], 1)
+        self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
+
+    def test_cancel_and_new_file_replace_pending_request(self):
+        self.mock_download()
+        self.poll(self.file_update())
+        self.poll(self.file_update(2, name='second.txt', caption='두 번째 파일 요약'))
+        self.assertIn('교체했습니다', self.sent[-1]['text'])
+        self.poll(self.update('취소', 3))
+        self.route.assert_not_called()
+        self.bridge.download_file.assert_not_called()
+        self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
+        statuses = {i['message_id']: i['status'] for i in self.bridge.history.page()['items']}
+        self.assertEqual(statuses[1], 'cancelled')
+        self.assertEqual(statuses[2], 'cancelled')
+
+    def test_confirmations_are_scoped_to_user_chat_and_topic(self):
+        self.mock_download()
+        self.bridge.save({'allowed_user_ids': ['42', '43']})
+        self.poll(self.file_update(chat=-100, kind='supergroup', message_thread_id=7,
+                                   caption='@router_bot 원래 요청'))
+        self.poll(self.update('아니오', 2, user=43))
+        self.poll(self.update('아니오', 3))
+        self.poll(self.update('@router_bot 아니오', 4, chat=-100, kind='supergroup', message_thread_id=8))
+        self.route.assert_not_called()
+        self.poll(self.update('아니오', 5, chat=-100, kind='supergroup', message_thread_id=7))
+        self.assertEqual(self.route.call_count, 1)
+        self.assertEqual(self.route.call_args.args[0]['prompt'], '원래 요청')
+
+    def test_unauthorized_upload_and_revoked_timeout_never_download(self):
+        self.mock_download()
+        self.poll(self.file_update(user=99))
+        self.assertNotIn('ocr_requests', read_json(self.bridge.state_path))
+        self.poll(self.file_update(2))
+        self.bridge.save({'allowed_user_ids': []})
+        self.updates = [self.update('/id', 3)]
+        with patch('telegram_bridge.time.time', return_value=10**12):
+            self.bridge.poll_once()
+        self.route.assert_not_called()
+        self.bridge.download_file.assert_not_called()
+        self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
+
+    def test_download_and_model_errors_reply_with_router_identity(self):
+        self.mock_download()
+        self.bridge.download_file.side_effect = OSError('download unavailable')
+        self.poll(self.file_update())
+        self.poll(self.update('아니오', 2))
+        self.assertIn('download unavailable', self.sent[-1]['text'])
+        self.assertIn('라우터 IP:', self.sent[-1]['text'])
+        self.route.assert_not_called()
+        self.bridge.download_file.side_effect = None
+        self.route.side_effect = ValueError('PDF는 1~20페이지를 지원합니다.')
+        self.poll(self.file_update(3))
+        self.poll(self.update('아니오', 4))
+        self.assertIn('PDF는 1~20페이지', self.sent[-1]['text'])
+        self.assertEqual(self.bridge.history.page()['items'][1]['status'], 'error')
+
+    def test_access_revoked_during_download_prevents_model_call(self):
+        self.poll(self.file_update())
+        def download(*args):
+            self.bridge.save({'allowed_user_ids': []})
+            return {'name': 'report.pdf', 'content_base64': 'JVBERi0='}
+        self.bridge.download_file = Mock(side_effect=download)
+        self.poll(self.update('아니오', 2))
+        self.route.assert_not_called()
+        self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
+
+    def test_download_uses_getfile_and_checks_actual_size_and_safe_path(self):
+        attachment = {'file_id': 'id', 'file_name': 'report.txt'}
+        self.bridge.api = Mock(return_value={'file_path': 'documents/file.txt'})
+        with patch('telegram_bridge.urllib.request.urlopen') as open_url:
+            open_url.return_value.__enter__.return_value = BytesIO(b'actual contents')
+            file = self.bridge.download_file(TOKEN, attachment)
+            self.assertEqual(file['content_base64'], 'YWN0dWFsIGNvbnRlbnRz')
+            self.assertIn('/file/bot' + TOKEN + '/documents/file.txt', open_url.call_args.args[0])
+        self.bridge.api.assert_called_with(TOKEN, 'getFile', {'file_id': 'id'})
+        for path in ('https://evil.test/file', '../secret', '/etc/passwd', 'file?token=x'):
+            self.bridge.api.return_value = {'file_path': path}
+            with self.assertRaises(ValueError):
+                self.bridge.download_file(TOKEN, attachment)
+        self.bridge.api.return_value = {'file_path': 'documents/file.txt'}
+        with patch('telegram_bridge.MAX_BYTES', 4), patch('telegram_bridge.urllib.request.urlopen') as open_url:
+            open_url.return_value.__enter__.return_value = BytesIO(b'12345')
+            with self.assertRaises(ValueError):
+                self.bridge.download_file(TOKEN, attachment)
+        with self.assertRaises(ValueError):
+            self.bridge.download_file(TOKEN, {'file_id': 'id', 'file_size': 21 * 1024 * 1024})
+
     def test_prompt_dispatch_reply_and_durable_offset(self):
         self.poll(self.update())
         payload = self.route.call_args.args[0]

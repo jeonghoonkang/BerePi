@@ -1070,6 +1070,7 @@ telegram/.venv/bin/python -m pip install -r telegram/requirements.txt</code></pr
         <button type="button" id="telegramStop" disabled>중지</button>
         <button type="button" id="telegramRestart" disabled>재시작</button>
       </div>
+      <p>Telegram 수신·회신, 파일 업로드와 OCR 확인은 <strong>llm_routing → 텔레그램</strong>에서만 처리합니다. 기존 봇 프로세스는 중지하고 Gemma 서버와 라우터를 재시작하세요.</p>
       <p id="telegramStatus" role="status" aria-live="polite">로그인 후 설정을 불러오세요.</p>
       <p id="telegramConfigSource"></p>
       <form id="telegramForm">
@@ -1632,10 +1633,10 @@ if __name__ == "__main__":
     function renderTelegram(data, loadConfig) {
       const state = data.external_running ? "다른 서비스에서 실행 중" : data.running ? `실행 중 · PID ${data.pid}` : "중지됨";
       document.getElementById("telegramStatus").textContent = `${state} — ${data.message}${data.restart_required ? " · 설정 적용을 위해 재시작하세요." : ""}`;
-      document.getElementById("telegramSettings").disabled = false;
-      document.getElementById("telegramStart").disabled = data.running || data.external_running;
+      document.getElementById("telegramSettings").disabled = Boolean(data.routing_only);
+      document.getElementById("telegramStart").disabled = data.routing_only || data.running || data.external_running;
       document.getElementById("telegramStop").disabled = !data.running;
-      document.getElementById("telegramRestart").disabled = data.external_running;
+      document.getElementById("telegramRestart").disabled = data.routing_only || data.external_running;
       if (data.config_sources) {
         const sources = data.config_sources;
         document.getElementById("telegramConfigSource").textContent = `셸 설정: ${sources.shell} · 웹 설정: ${sources.web}${sources.web_exists ? " (웹 저장값 우선 적용)" : " (저장된 웹 설정 없음)"}`;
@@ -5431,12 +5432,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop_service)
     signal.signal(signal.SIGINT, stop_service)
     try:
-        if os.environ.get("TELEGRAM_AUTO_START", "0") == "1":
-            try:
-                state = TELEGRAM_MANAGER.start()
-                print(f"Telegram: {state['message']}", flush=True)
-            except (ValueError, OSError, subprocess.SubprocessError):
-                print("Telegram was not started. Configure it in the Telegram tab.", flush=True)
+        print("Telegram 수신·회신은 llm_routing에서만 처리합니다.", flush=True)
         MODEL_HEALTH_MONITOR.start()
         httpd.serve_forever()
     finally:

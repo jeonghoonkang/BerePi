@@ -1,3 +1,8 @@
+> **Telegram 연동 변경:** 수신·회신과 파일 업로드·OCR 확인은 `llm_routing`의 **텔레그램** 탭에서만 처리합니다.
+> 이 서버의 별도 봇 시작·재시작, `telegram/run_bot.sh`, `telegram/bot.py` 직접 실행은 비활성화했습니다.
+> 기존에 실행한 봇과 자동 실행 서비스(systemd/cron)를 중지하고 Gemma 서버와 라우터를 업데이트·재시작하세요.
+> 아래의 기존 봇 실행 안내는 이전 배포 참고용입니다. 현재 설정은 [라우터 README](../../../llm_routing/README.md)를 따르세요.
+
 # Gemma4 Ollama 서버
 
 ## 모델 다운로드 상태 표시

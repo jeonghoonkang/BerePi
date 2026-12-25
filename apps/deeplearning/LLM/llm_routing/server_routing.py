@@ -3602,13 +3602,14 @@ INDEX_HTML = """<!doctype html>
         <li>위의 <strong>텔레그램에서 봇 열기</strong> 링크로 봇을 열고 <code>/id</code>를 보냅니다. 회신된 ID와 메모를 <strong>허용 사용자 ID 관리</strong>에 입력하고 <strong>추가</strong>를 누릅니다.</li>
         <li>봇에게 <code>/ask 다른 내용 없이 ok만 회신해 주세요</code>를 보내세요. 아래 형식의 회신과 이 페이지의 수신·회신 내역을 확인합니다.</li>
         <li>그룹에서는 <code id="telegram_group_example">@봇이름 질문</code>으로 요청합니다.</li>
+        <li>파일에 설명(예: 내용 요약해주세요)을 붙여 보내고, OCR 확인에 <code>OCR 실행</code> 또는 <code>아니오</code>로 답하세요. 같은 사용자·채팅·토픽의 파일 요청에만 적용되며 독립 질문으로 LLM에 보내지 않습니다.</li>
         <li>오류 회신을 테스트하려면 <code>/unknown</code>을 보내세요. LLM 호출 없이 입력 오류를 회신하고 웹에도 표시합니다.</li>
         <li>기억 삭제는 미리보기에 표시된 <code>기억킬 확인 확인코드</code>를 보내 승인합니다.</li></ol>
       <p>회신 형식 예시</p><pre id="telegram_reply_example">라우터 IP: 서버 IP:포트\n봇: @봇이름\nLLM 주소: 선택된 모델 서버\n\nok</pre>
       <p>사용자 등록 전 질문은 등록 안내를 회신합니다. 허용되지 않은 채팅과 봇을 호출하지 않은 그룹 메시지는 웹에 제외 사유를 표시합니다.</p>
       <p>LLM 오류는 같은 채팅으로 회신합니다. Telegram 연결·전송 장애로 회신이 불가능하면 웹 오류와 전송 상태를 확인하세요.</p>
       <p>같은 토큰을 사용하는 기존 봇 프로세스는 중지해야 합니다. webhook이 있으면 연결 확인에 표시되며 자동으로 해제하지 않습니다.</p>
-      <p>지원 입력: 텍스트와 기억 명령. 봇의 <code>/id</code>에 표시되는 기억 ID를 기억 탭에 입력하면 같은 목록을 볼 수 있습니다.</p>
+      <p>지원 입력: 텍스트·기억 명령·PDF·HWPX·이미지·UTF-8 텍스트 파일. 파일 전송 후 <code>OCR 실행</code> 또는 <code>아니오</code>로 답하세요. 60초 동안 응답이 없으면 OCR 지시 없이 원래 요청을 처리합니다. <code>취소</code>로 파일 요청을 취소할 수 있습니다. 파일은 최대 20 MiB, PDF는 최대 20페이지입니다. 봇의 <code>/id</code>에 표시되는 기억 ID를 기억 탭에 입력하면 같은 목록을 볼 수 있습니다.</p>
     </div>
   </section>
   <section id="ocr">
@@ -4055,7 +4056,7 @@ function renderTelegramMessages(data) {
   document.getElementById('telegram_history_archives').textContent =
     `보관 폴더: ${data.archive_path || '-'}\\n파일당 최대 ${mib(data.archive_file_limit || 2097152)} MiB\\n` +
     (archives.map(file => `${file.name}: ${Number(file.bytes).toLocaleString()} B`).join('\\n') || '아직 TXT 보관 파일이 없습니다.');
-  const states = {received:'수신', processing:'처리 중', reply_pending:'회신 대기', replying:'분할 회신 중', replied:'회신 완료', error:'오류', rejected:'허용 안 됨', ignored:'처리 제외'};
+  const states = {received:'수신', processing:'처리 중', reply_pending:'회신 대기', replying:'분할 회신 중', replied:'회신 완료', awaiting_ocr:'OCR 확인 대기', ocr_confirmation:'OCR 확인 응답', cancelled:'요청 취소', error:'오류', rejected:'허용 안 됨', ignored:'처리 제외'};
   const delivery = {pending:'전송 대기', partial:'일부 전송', sent:'전송 완료', retrying:'전송 재시도', failed:'전송 실패', cancelled:'전송 취소', interrupted:'처리 중단'};
   document.getElementById('telegram_messages').innerHTML = (data.items || []).map(item =>
     `<article class="history-item"><div class="history-item-header">

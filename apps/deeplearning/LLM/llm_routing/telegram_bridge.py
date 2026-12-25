@@ -1,6 +1,7 @@
 """Optional Telegram long polling bridge to the existing in-process LLM router."""
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
@@ -10,9 +11,15 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from pathlib import Path
 from typing import Any, Callable
 from telegram_history import TelegramHistory
+from attachment_inputs import MAX_BYTES
+
+OCR_WAIT_SECONDS = 60
+OCR_CHOICES = {"ocr 실행": True, "네": True, "예": True, "yes": True,
+               "아니오": False, "아니요": False, "no": False, "취소": None}
 
 
 class TelegramAPIError(RuntimeError):
@@ -372,6 +379,9 @@ class TelegramBridge:
         if state.get('pending'):
             self._deliver(config, state)
             return
+        if self._expire_ocr(config, state):
+            return
+        state = self._state(self._bot_id)  # Expiration can also cancel revoked requests.
         self._set_runtime(status='polling')
         updates = self.api(token, 'getUpdates', {'offset': state['offset'], 'limit': 1,
                            'timeout': 10, 'allowed_updates': ['message']}, timeout=20)
@@ -387,6 +397,7 @@ class TelegramBridge:
             state['offset'] = update['update_id'] + 1
             atomic_json(self.state_path, state)
             reply = self.process_update(current, update)
+            state = self._state(self._bot_id)  # process_update may persist an OCR confirmation.
             if reply:
                 state['pending'] = reply
                 atomic_json(self.state_path, state)
@@ -506,6 +517,104 @@ class TelegramBridge:
                 'final_status': 'error' if error else 'replied',
                 'formatted': True, 'parts': self._reply_parts(response, metadata), 'next': 0}
 
+    def _ocr_key(self, message: dict[str, Any]) -> str:
+        return f"{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
+
+    def _take_ocr(self, key: str) -> dict[str, Any] | None:
+        state = self._state(self._bot_id)
+        request = state.setdefault('ocr_requests', {}).pop(key, None)
+        atomic_json(self.state_path, state)
+        return request
+
+    def download_file(self, token: str, attachment: dict[str, Any]) -> dict[str, str]:
+        """Download only from Telegram, with limits on advertised and actual bytes."""
+        if int(attachment.get('file_size') or 0) > MAX_BYTES:
+            raise ValueError('첨부 파일은 20 MiB 이하만 지원합니다.')
+        remote = self.api(token, 'getFile', {'file_id': attachment['file_id']})
+        if int(remote.get('file_size') or 0) > MAX_BYTES:
+            raise ValueError('첨부 파일은 20 MiB 이하만 지원합니다.')
+        path = str(remote.get('file_path') or '')
+        if (not path or path.startswith('/') or any(part in {'.', '..'} for part in path.split('/'))
+                or any(char in path for char in ('\\', ':', '?', '#'))):
+            raise ValueError('Telegram 파일 경로가 올바르지 않습니다.')
+        try:
+            with urllib.request.urlopen('https://api.telegram.org/file/bot' + token + '/' + quote(path, safe='/'),
+                                        timeout=60) as response:
+                data = response.read(MAX_BYTES + 1)
+        except (OSError, ValueError) as exc:
+            raise ValueError('Telegram 파일 다운로드 실패: ' + self.safe_error(exc, token)) from None
+        if not data or len(data) > MAX_BYTES:
+            raise ValueError('첨부 파일은 비어 있지 않아야 하며 20 MiB 이하이어야 합니다.')
+        return {'name': Path(str(attachment.get('file_name') or path)).name,
+                'content_base64': base64.b64encode(data).decode('ascii')}
+
+    def _file_request(self, config: dict[str, Any], request: dict[str, Any], ocr: bool) -> dict[str, Any]:
+        message, history_id = request['message'], request['history_id']
+        self._update_message(history_id, status='processing')
+        try:
+            file = self.download_file(config['bot_token'], request['attachment'])
+        except Exception as exc:
+            error = self.safe_error(exc, config['bot_token'])
+            self._set_runtime(last_error=error)
+            return self._pending_reply(message, history_id, '파일 요청을 처리하지 못했습니다: ' + error, error=error)
+        current = self.settings()
+        if (current['bot_token'] != config['bot_token'] or not current['enabled']
+                or str(message['from']['id']) not in current['allowed_user_ids']
+                or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
+            error = '설정 또는 허용 목록 변경으로 파일 요청을 취소했습니다.'
+            return self._pending_reply(message, history_id, error, error=error)
+        return self._generate(current, message, history_id, request['prompt'],
+                              {'files': [file], 'ocr_reply': ocr})
+
+    def _expire_ocr(self, config: dict[str, Any], state: dict[str, Any]) -> bool:
+        for key, request in list(state.get('ocr_requests', {}).items()):
+            if request['deadline'] > time.time():
+                continue
+            # Claim before download/generation; an interrupted request is not repeated.
+            self._take_ocr(key)
+            message = request['message']
+            if (str(message['from']['id']) not in config['allowed_user_ids'] or
+                    (config['allowed_chat_ids'] and str(message['chat']['id']) not in config['allowed_chat_ids'])):
+                self._update_message(request['history_id'], status='rejected', error='허용 목록 변경으로 파일 요청을 취소했습니다.')
+                continue
+            reply = self._file_request(config, request, False)
+            state = self._state(self._bot_id)
+            state['pending'] = reply
+            atomic_json(self.state_path, state)
+            self._deliver(config, state)
+            return True
+        return False
+
+    def _ask_ocr(self, message: dict[str, Any], history_id: str, prompt: str,
+                 attachment: dict[str, Any]) -> dict[str, Any]:
+        if not attachment.get('file_id') or int(attachment.get('file_size') or 0) > MAX_BYTES:
+            raise ValueError('첨부 파일은 20 MiB 이하만 지원하며 유효한 파일 ID가 필요합니다.')
+        key = self._ocr_key(message)
+        state = self._state(self._bot_id)
+        requests = state.setdefault('ocr_requests', {})
+        previous = requests.pop(key, None)
+        if previous:
+            self._update_message(previous['history_id'], status='cancelled', error='새 첨부 파일로 교체했습니다.')
+        if len(requests) >= 128:
+            raise ValueError('OCR 확인 대기가 많습니다. 잠시 후 파일을 다시 보내세요.')
+        # Store file IDs, never attachment bytes or a token. Telegram retains the original.
+        requests[key] = {'message': {'from': {'id': message['from']['id']},
+            'chat': {'id': message['chat']['id']}, 'message_id': message.get('message_id'),
+            'message_thread_id': message.get('message_thread_id', 0)},
+            'history_id': history_id, 'prompt': prompt or '첨부 파일 내용을 설명해 주세요.',
+            'attachment': {k: attachment[k] for k in ('file_id', 'file_size', 'file_name', 'mime_type') if k in attachment},
+            'deadline': time.time() + OCR_WAIT_SECONDS}
+        atomic_json(self.state_path, state)
+        name = str(attachment.get('file_name') or '사진')[:200]
+        response = (('이전 파일 요청을 새 첨부 파일로 교체했습니다.\n' if previous else '') +
+            f'파일: {name}\nOCR을 실행할까요? \'OCR 실행\' 또는 \'아니오\'로 회신해 주세요.\n'
+            'OCR 실행: 이미지·PDF의 글자를 읽는 지시를 추가합니다.\n'
+            '아니오 또는 60초 동안 응답 없음: OCR 지시 없이 원래 요청과 파일을 처리합니다.\n'
+            '취소: 파일 요청을 취소합니다. PDF는 최대 20페이지, 파일은 최대 20 MiB입니다.')
+        pending = self._pending_reply(message, history_id, response)
+        pending['final_status'] = 'awaiting_ocr'
+        return pending
+
     def process_update(self, config: dict[str, Any], update: dict[str, Any]) -> dict[str, Any] | None:
         message = update.get('message') or {}
         user, chat = message.get('from') or {}, message.get('chat') or {}
@@ -533,7 +642,8 @@ class TelegramBridge:
             mention = re.match(r'^@+' + re.escape(self._username) + r'(?=\s|$)', text, re.I) if self._username else None
             if mention:
                 text = text[mention.end():].strip()
-            elif addressed_command:
+            elif (addressed_command or (text.lower() in OCR_CHOICES and
+                    self._ocr_key(message) in self._state(self._bot_id).get('ocr_requests', {}))):
                 pass
             elif str((message.get('reply_to_message') or {}).get('from', {}).get('id', '')) != self._bot_id:
                 self._update_message(history_id, status='ignored', error='그룹에서 봇 멘션 또는 답장으로 요청하세요.')
@@ -546,7 +656,7 @@ class TelegramBridge:
             response = (f'Telegram 사용자 ID: {user_id}\n채팅 ID: {chat_id}\n기억 ID: {owner}\n\n'
                         '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
                         '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
-                        '질문을 입력하거나 /ask 질문을 보내세요.\n'
+                        '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
                         '기억해 내용 · 기억내용 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
             return self._pending_reply(message, history_id, response, authorized_request=False)
         if user_id not in config['allowed_user_ids']:
@@ -558,22 +668,41 @@ class TelegramBridge:
             self._update_message(history_id, status='rejected')
             pending['final_status'] = 'rejected'
             return pending
-        if not message.get('text'):
-            error = '현재 텍스트 메시지를 지원합니다. 첨부 대신 질문을 텍스트로 보내세요.'
-            return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
         if command == '/ask':
             text = argument.strip()
         elif command.startswith('/'):
             error = '알 수 없는 명령입니다. /ask 질문 또는 일반 텍스트를 보내세요. 사용법: /help'
             return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
+        attachment = message.get('document') or (message.get('photo') or [None])[-1]
+        if attachment:
+            try:
+                return self._ask_ocr(message, history_id, text, attachment)
+            except (ValueError, TypeError) as exc:
+                error = self.safe_error(exc, config['bot_token'])
+                return self._pending_reply(message, history_id, '파일 입력 오류: ' + error, error=error)
+        if text.lower() in OCR_CHOICES:
+            request = self._take_ocr(self._ocr_key(message))
+            if not request:
+                return self._pending_reply(message, history_id, '대기 중인 파일 요청이 없습니다. 파일을 먼저 보내세요.')
+            choice = OCR_CHOICES[text.lower()]
+            self._update_message(history_id, status='ocr_confirmation', response='파일 요청에 확인 응답을 적용했습니다.')
+            if choice is None:
+                self._update_message(request['history_id'], status='cancelled', error='사용자가 파일 요청을 취소했습니다.')
+                return self._pending_reply(message, history_id, '파일 요청을 취소했습니다.')
+            return self._file_request(config, request, choice)
         if not text:
-            error = '/ask 뒤에 질문 내용을 입력하세요.'
+            error = '질문 또는 PDF·HWPX·이미지·UTF-8 텍스트 파일을 보내세요.'
             return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
+        return self._generate(config, message, history_id, text)
+
+    def _generate(self, config: dict[str, Any], message: dict[str, Any], history_id: str,
+                  text: str, attachments: dict[str, Any] | None = None) -> dict[str, Any]:
+        owner = f"telegram:{self._bot_id}:{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
         self._set_runtime(status='generating', last_activity=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
         self._update_message(history_id, status='processing')
         with self._lock:
             self._runtime['received'] += 1
-        payload = {'prompt': text, 'user_id': owner, 'client_id': owner, 'timeout': config['request_timeout']}
+        payload = {'prompt': text, 'user_id': owner, 'client_id': owner, 'timeout': config['request_timeout'], **(attachments or {})}
         if config['target_id']:
             payload['target_id'] = config['target_id']
         if config['model']:

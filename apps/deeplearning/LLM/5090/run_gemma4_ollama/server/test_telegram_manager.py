@@ -24,11 +24,11 @@ class TelegramTests(unittest.TestCase):
         self.addCleanup(self.manager.stop)
 
     def test_settings_keep_secrets_and_reject_commands(self):
-        result = self.manager.save({"TELEGRAM_BOT_TOKEN": "123:test-token", "GEMMA4_PASSWORD": "private"})
+        result = self.manager.save({"TELEGRAM_BOT_TOKEN": "123:test-token", "GEMMA4_PASSWORD": "unique-test-password-7391"})
         self.assertNotIn("test-token", json.dumps(result))
-        self.assertNotIn("private", json.dumps(result))
+        self.assertNotIn("unique-test-password-7391", json.dumps(result))
         self.manager.save({"TELEGRAM_BOT_TOKEN": "", "GEMMA4_PASSWORD": "", "GEMMA4_USER_ID": "operator"})
-        self.assertEqual(self.manager.config()["GEMMA4_PASSWORD"], "private")
+        self.assertEqual(self.manager.config()["GEMMA4_PASSWORD"], "unique-test-password-7391")
         self.assertTrue(result["secrets_set"]["TELEGRAM_BOT_TOKEN"])
         for changes in ({"command": "sh evil"}, {"LLM_API_URL": "file:///etc/passwd"}, {"ALLOWED_TELEGRAM_USER_IDS": "abc"}):
             with self.assertRaises(ValueError):
@@ -37,29 +37,17 @@ class TelegramTests(unittest.TestCase):
         reloaded.legacy = dict(self.manager.legacy)
         self.assertEqual(reloaded.config()["GEMMA4_USER_ID"], "operator")
 
-    def test_lifecycle_lock_and_restart(self):
+    def test_legacy_start_and_restart_cannot_launch_another_receiver(self):
         self.manager.save({"TELEGRAM_BOT_TOKEN": "123:test-token"})
-        (self.manager.bot_dir / "bot.py").write_text("import time\ntime.sleep(120)\n")
-        with patch.dict(os.environ, {"TELEGRAM_PYTHON": sys.executable}):
-            first = self.manager.start()
-            self.assertTrue(first["running"])
-            self.assertEqual(first["pid"], self.manager.start()["pid"])
-            other = TelegramManager(self.root, self.root / "logs", 2500)
-            other.legacy = dict(self.manager.legacy)
-            self.assertTrue(other.status()["external_running"])
-            with self.assertRaises(ValueError):
-                other.start()
-            self.manager.save({"GEMMA4_USER_ID": "new-user"})
-            self.assertTrue(self.manager.status()["restart_required"])
-            restarted = self.manager.restart()
-            self.assertTrue(restarted["running"])
-            self.assertNotEqual(first["pid"], restarted["pid"])
-            self.assertFalse(restarted["restart_required"])
-            self.manager.stop()
-            self.assertFalse(self.manager.status()["running"])
-            (self.manager.bot_dir / "bot.py").write_text("raise SystemExit(7)\n")
-            self.assertFalse(self.manager.start()["running"])
-            self.assertIn("7", self.manager.status()["message"])
+        with patch("telegram_manager.subprocess.Popen") as process:
+            for action in (self.manager.start, self.manager.restart):
+                with self.assertRaisesRegex(ValueError, "llm_routing"):
+                    action()
+            process.assert_not_called()
+        state = self.manager.status()
+        self.assertTrue(state["routing_only"])
+        self.assertFalse(state["running"])
+        self.assertIn("llm_routing", state["message"])
 
     def test_reload_reads_shell_again_and_preserves_web_precedence(self):
         self.manager.bot_dir.mkdir()
@@ -72,7 +60,7 @@ class TelegramTests(unittest.TestCase):
             self.assertEqual(state["config"]["GEMMA4_USER_ID"], "updated")
             self.assertTrue(state["secrets_set"]["TELEGRAM_BOT_TOKEN"])
             self.assertNotIn("test-token", json.dumps(state))
-            self.assertEqual(run.call_args.kwargs["cwd"], config.parent)
+            self.assertEqual(run.call_args.kwargs["cwd"], config.parent.resolve())
             self.assertIn("set -a", run.call_args.args[0][2])
             self.manager.save({"GEMMA4_USER_ID": "web-user"})
             self.assertEqual(self.manager.reload()["config"]["GEMMA4_USER_ID"], "web-user")

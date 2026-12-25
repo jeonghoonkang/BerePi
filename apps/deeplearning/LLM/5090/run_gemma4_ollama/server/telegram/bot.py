@@ -1354,30 +1354,8 @@ async def process_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE, pro
 
 
 def main() -> None:
-    if not TELEGRAM_BOT_TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN 환경 변수를 설정하세요.")
-
-    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(CommandHandler("boost", boost_command))
-    application.add_handler(CommandHandler("list", list_command))
-    application.add_handler(CommandHandler("ls", list_command))
-    application.add_handler(CommandHandler("allom", allom_command))
-    application.add_handler(CommandHandler("findm", findm_command))
-    application.add_handler(CommandHandler("recall", recall_command))
-    application.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND, handle_prompt))
-
-    keep_recent_pending_updates(MAX_PENDING_UPDATES_ON_STARTUP)
-    logger.info(
-        "Telegram bot started. LLM_API_URL=%s writing_tool_url=%s prefixes=%s allowed_user_ids_file=%s allowed_user_count=%s",
-        LLM_API_URL,
-        WRITING_TECH_DOC_TOOL_URL,
-        mention_prefixes(TELEGRAM_BOT_USERNAMES),
-        ALLOWED_TELEGRAM_USER_IDS_FILE,
-        len(allowed_telegram_user_ids()),
-    )
-    application.run_polling()
+    # Retired entry point, including direct python invocation and old service units.
+    logger.warning("별도 Gemma Telegram 봇은 비활성화되었습니다. llm_routing의 텔레그램 탭을 사용하세요.")
 
 
 if __name__ == "__main__":

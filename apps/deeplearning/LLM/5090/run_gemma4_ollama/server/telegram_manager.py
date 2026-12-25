@@ -4,11 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
-import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -27,7 +25,7 @@ class TelegramManager:
         self.lock = threading.RLock()
         self.process = None
         self.lock_handle = None
-        self.message = "중지됨"
+        self.message = "Telegram 수신·회신은 llm_routing의 텔레그램 탭에서 관리하세요."
         self.applied = None
         self.legacy = None
 
@@ -140,7 +138,7 @@ class TelegramManager:
                 if probe is not None:
                     probe.close()
             return {
-                "running": running, "external_running": external,
+                "routing_only": True, "running": running, "external_running": external,
                 "pid": self.process.pid if running else None,
                 "message": self.message,
                 "restart_required": running and self.applied != values,
@@ -154,37 +152,8 @@ class TelegramManager:
             }
 
     def start(self):
-        with self.lock:
-            state = self.status()
-            if state["running"]:
-                return state
-            values = self.config()
-            if not values["TELEGRAM_BOT_TOKEN"] or values["TELEGRAM_BOT_TOKEN"] == "***":
-                raise ValueError("Telegram 봇 토큰을 먼저 저장하세요.")
-            self.lock_handle = self._acquire()
-            if self.lock_handle is None:
-                raise ValueError("다른 서비스가 봇을 실행 중입니다. 해당 서비스에서 먼저 중지하세요.")
-            try:
-                python = os.environ.get("TELEGRAM_PYTHON")
-                if not python:
-                    python = next((str(p) for p in (self.bot_dir / ".venv/bin/python", self.bot_dir / "install/bin/python") if p.is_file()), None)
-                python = python or shutil.which("python3")
-                if not python:
-                    raise ValueError("Telegram용 Python을 찾을 수 없습니다.")
-                env = dict(os.environ, **values)
-                self.log_file.parent.mkdir(parents=True, exist_ok=True)
-                with self.log_file.open("ab") as output:
-                    kwargs = {"pass_fds": (self.lock_handle.fileno(),)} if os.name != "nt" else {}
-                    self.process = subprocess.Popen([python, "-u", str(self.bot_dir / "bot.py")],
-                                                    cwd=self.bot_dir, env=env, stdout=output,
-                                                    stderr=subprocess.STDOUT, **kwargs)
-                self.applied = values
-                self.message = "봇 프로세스를 시작했습니다."
-                time.sleep(0.3)
-                return self.status()
-            except Exception:
-                self._release()
-                raise
+        # Keep this API as an explicit error for old clients. Never launch a second poller.
+        raise ValueError("별도 Gemma Telegram 봇은 비활성화되었습니다. llm_routing의 텔레그램 탭에서 수신을 시작하세요.")
 
     def stop(self):
         with self.lock:
@@ -198,7 +167,7 @@ class TelegramManager:
                         self.process.wait(timeout=2)
                 self.process = None
             self._release()
-            self.message = "중지됨"
+            self.message = "Telegram 수신·회신은 llm_routing의 텔레그램 탭에서 관리하세요."
 
     def restart(self):
         with self.lock:
