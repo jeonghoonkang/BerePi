@@ -344,6 +344,13 @@ test('telegram network errors leave configuration editable and allow a later ret
   assert.equal(retried,true);
 });
 
+test('telegram page explains automatic reception after reboot and the token waiting state', () => {
+  const h=setup();
+  assert.match(html,/서버 시작·재시작 시 봇 토큰이 있으면 수신을 자동 시작/);
+  h.context.renderTelegramStatus({status:'waiting_token',token_configured:false});
+  assert.match(h.get('telegram_runtime').textContent,/봇 토큰 설정 대기/);
+});
+
 test('telegram user manager adds, edits notes and deletes with dedicated API actions', async () => {
   const h=setup();
   let users=[],version=0;

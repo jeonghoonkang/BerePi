@@ -3538,6 +3538,7 @@ INDEX_HTML = """<!doctype html>
       <h2 style="margin-top:0">텔레그램 프롬프트</h2>
       <p>봇에 텍스트를 보내면 선택한 LLM의 응답을 같은 채팅으로 회신합니다. 기억해·기억내용·기억킬 명령도 사용할 수 있습니다.</p>
       <label class="check-row"><input id="telegram_enabled" type="checkbox"> 텔레그램 수신 사용</label>
+      <p class="model-status">서버 시작·재시작 시 봇 토큰이 있으면 수신을 자동 시작합니다. 수신 중지는 현재 실행 중인 서버에 적용됩니다.</p>
       <label for="telegram_token">BotFather 봇 토큰</label>
       <input id="telegram_token" type="password" autocomplete="new-password" placeholder="비워 두면 저장된 토큰 유지">
       <div id="telegram_token_status" class="model-status"></div>
@@ -4017,7 +4018,7 @@ document.getElementById('telegram_user_rows').addEventListener('click', event =>
   else if (remove) deleteTelegramUser(remove.dataset.telegramUserDelete);
 });
 function renderTelegramStatus(data) {
-  const names = {disabled:'중지', starting:'시작 중', polling:'수신 대기', generating:'LLM 응답 생성 중', error:'오류'};
+  const names = {disabled:'중지', waiting_token:'봇 토큰 설정 대기', starting:'시작 중', polling:'수신 대기', generating:'LLM 응답 생성 중', error:'오류'};
   document.getElementById('telegram_runtime').textContent =
     `${names[data.status] || data.status || '중지'} · 봇 ${data.bot_username ? '@' + data.bot_username : '-'}\\n` +
     `프롬프트 처리 ${data.received || 0}건 · 메시지 전송 ${data.replied || 0}건 · 차단 ${data.rejected || 0}건\\n` +
@@ -5978,7 +5979,7 @@ def main() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     start_webdav_reporter()
     httpd = ThreadingHTTPServer((args.host, args.port), RoutingHandler)
-    get_telegram_bridge().start()
+    get_telegram_bridge().start_on_server_start()
     sync_ollama_proxy_servers()
     print(f"LLM Routing listening on http://{args.host}:{args.port}", flush=True)
     try:

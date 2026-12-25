@@ -288,6 +288,21 @@ class TelegramBridge:
             self._thread = threading.Thread(target=self._run, daemon=True, name='routing-telegram')
             self._thread.start()
 
+    def start_on_server_start(self) -> None:
+        """Enable reception on each server boot without copying environment secrets."""
+        try:
+            with self._lock:
+                config = self.settings()
+                enabled = bool(config['bot_token'])
+                if config['enabled'] != enabled:
+                    saved = read_json(self.config_path)
+                    saved['enabled'] = enabled
+                    atomic_json(self.config_path, saved)
+                self._runtime.update(status='starting' if enabled else 'waiting_token', last_error='')
+        except (TypeError, ValueError, OSError) as exc:
+            self._set_runtime(status='error', last_error=self.safe_error(exc))
+        self.start()
+
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
@@ -319,7 +334,7 @@ class TelegramBridge:
                     try:
                         config = self.settings()
                         if not config['enabled']:
-                            self._set_runtime(status='disabled')
+                            self._set_runtime(status='disabled' if config['bot_token'] else 'waiting_token')
                             delay = 5
                         else:
                             self.poll_once(config)
@@ -507,7 +522,7 @@ class TelegramBridge:
         text = str(message.get('text') or message.get('caption') or '').strip()
         if text.startswith('/') and '@' in text.split()[0]:
             command_name, addressed_to = text.split()[0].split('@', 1)
-            if addressed_to.lower() != self._username.lower():
+            if addressed_to.lstrip('@').lower() != self._username.lower():
                 self._update_message(history_id, status='ignored', error='다른 봇에 보낸 명령입니다.')
                 return None
             text = command_name + text[len(text.split()[0]):]
@@ -515,16 +530,17 @@ class TelegramBridge:
         else:
             addressed_command = False
         if chat.get('type') != 'private':
-            mention = f'@{self._username}'
-            if self._username and text.lower().startswith(mention.lower() + ' '):
-                text = text[len(mention):].strip()
+            mention = re.match(r'^@+' + re.escape(self._username) + r'(?=\s|$)', text, re.I) if self._username else None
+            if mention:
+                text = text[mention.end():].strip()
             elif addressed_command:
                 pass
             elif str((message.get('reply_to_message') or {}).get('from', {}).get('id', '')) != self._bot_id:
                 self._update_message(history_id, status='ignored', error='그룹에서 봇 멘션 또는 답장으로 요청하세요.')
                 return None
-        command, _, argument = text.partition(' ')
-        command = command.lower()
+        parts = text.split(maxsplit=1)
+        command = parts[0].lower() if parts else ''
+        argument = parts[1] if len(parts) > 1 else ''
         owner = f"telegram:{self._bot_id}:{user_id}:{chat_id}:{message.get('message_thread_id', 0)}"
         if command in {'/id', '/start', '/help'}:
             response = (f'Telegram 사용자 ID: {user_id}\n채팅 ID: {chat_id}\n기억 ID: {owner}\n\n'

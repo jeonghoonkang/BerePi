@@ -100,6 +100,29 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertTrue(all(len(message['text'].encode('utf-16-le')) // 2 <= 3800 for message in self.sent))
         self.assertEqual(self.route.call_count, 1)
 
+    def test_repeated_at_mentions_and_whitespace_are_accepted_without_altering_question(self):
+        for index, text in enumerate(('@@router_bot 일정 정리해 주세요',
+                                      '@@@ROUTER_BOT\n일정 정리해 주세요',
+                                      '@router_bot\t일정 정리해 주세요'), 1):
+            self.poll(self.update(text, index, chat=-100, kind='supergroup', message_thread_id=7))
+            self.assertEqual(self.route.call_args.args[0]['prompt'], '일정 정리해 주세요')
+            self.assertEqual(self.sent[-1]['message_thread_id'], 7)
+            self.assertEqual(self.bridge.history.page()['items'][0]['text'], text)
+        self.assertEqual(self.route.call_count, 3)
+
+    def test_duplicate_at_in_slash_command_and_newline_arguments(self):
+        for index, text in enumerate(('/ask@@router_bot\n일정 정리', '/ask@router_bot\t일정 정리'), 1):
+            self.poll(self.update(text, index, chat=-100, kind='supergroup'))
+            self.assertEqual(self.route.call_args.args[0]['prompt'], '일정 정리')
+        self.assertEqual(self.route.call_count, 2)
+
+    def test_repeated_at_does_not_match_a_different_bot_or_username_prefix(self):
+        for index, text in enumerate(('@@other_bot 질문', '@@router_bot_extra 질문',
+                                      '@@router_botx 질문', '/ask@@other_bot 질문'), 1):
+            self.poll(self.update(text, index, chat=-100, kind='supergroup'))
+        self.route.assert_not_called()
+        self.assertEqual(self.sent, [])
+
     def test_send_retry_after_restart_does_not_execute_prompt_again(self):
         def fail_delivery(token, method, payload=None, timeout=15):
             if method == 'sendMessage':
@@ -368,6 +391,49 @@ class TelegramBridgeTests(unittest.TestCase):
             self.bridge.manage_user({'action': 'add', 'user_id': '43', 'note': '메모'})
             self.assertEqual(self.bridge.settings()['bot_token'], TOKEN)
         self.assertNotIn('bot_token', read_json(self.bridge.config_path))
+
+    def test_server_start_enables_previously_stopped_reception_and_preserves_settings_and_cursor(self):
+        self.bridge.save({'enabled': False, 'model': 'qwen', 'target_id': 'mac', 'allowed_chat_ids': ['-100']})
+        self.bridge.manage_user({'action': 'update', 'user_id': '42', 'note': '보존할 메모'})
+        before = read_json(self.bridge.config_path)
+        state = {'bot_id': '123456', 'offset': 99, 'pending': None}
+        self.bridge.state_path.write_text(json.dumps(state))
+        with patch.object(self.bridge, 'start') as start:
+            self.bridge.start_on_server_start()
+        start.assert_called_once_with()
+        self.assertEqual(read_json(self.bridge.config_path), {**before, 'enabled': True})
+        self.assertEqual(read_json(self.bridge.state_path), state)
+        self.assertEqual(self.bridge.status()['status'], 'starting')
+        self.bridge.api.assert_not_called()
+
+    def test_server_start_without_token_waits_without_api_calls(self):
+        self.bridge.config_path.write_text(json.dumps({'enabled': True, 'allowed_user_ids': ['42']}))
+        with patch.dict(os.environ, {'LLM_ROUTING_TELEGRAM_BOT_TOKEN': ''}), patch.object(self.bridge, 'start') as start:
+            self.bridge.start_on_server_start()
+            self.assertFalse(self.bridge.settings()['enabled'])
+            self.assertEqual(self.bridge.status()['status'], 'waiting_token')
+        start.assert_called_once_with()
+        self.bridge.api.assert_not_called()
+
+    def test_server_start_with_environment_token_does_not_save_token_to_file(self):
+        self.bridge.config_path.write_text(json.dumps({'enabled': False, 'allowed_user_ids': ['42']}))
+        with patch.dict(os.environ, {'LLM_ROUTING_TELEGRAM_BOT_TOKEN': TOKEN}), patch.object(self.bridge, 'start'):
+            self.bridge.start_on_server_start()
+            self.assertTrue(self.bridge.settings()['enabled'])
+            self.assertEqual(self.bridge.settings()['bot_token'], TOKEN)
+        self.assertNotIn('bot_token', read_json(self.bridge.config_path))
+
+    def test_web_stop_remains_effective_until_the_next_server_start(self):
+        with patch.object(self.bridge, 'start'):
+            self.bridge.start_on_server_start()
+        self.bridge.save({'enabled': False})
+        with patch('telegram_bridge.threading.Thread') as thread:
+            self.bridge.start()
+        thread.return_value.start.assert_called_once_with()
+        self.assertFalse(self.bridge.settings()['enabled'])
+        with patch.object(self.bridge, 'start'):
+            self.bridge.start_on_server_start()
+        self.assertTrue(self.bridge.settings()['enabled'])
 
 
 class TelegramEndpointTests(unittest.TestCase):

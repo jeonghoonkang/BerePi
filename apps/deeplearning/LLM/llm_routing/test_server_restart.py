@@ -146,17 +146,20 @@ class RestartEndpointTests(unittest.TestCase):
         server.serve_forever.side_effect = lambda: events.append('serve')
         server.server_close.side_effect = lambda: events.append('close')
         manager = Mock(ready=True)
+        telegram = Mock()
         manager.exec_run_script.side_effect = lambda *args: events.append('exec')
         with (patch.object(routing, 'HOST', '127.0.0.1'), patch.object(routing, 'PORT', 4567),
               patch.object(sys, 'argv', ['server_routing.py', '--host', '127.0.0.1', '--port', '4567']),
               patch.object(routing, 'ensure_default_config'), patch.object(routing, 'persist_assigned_api_numbers'),
               patch.object(routing, 'ensure_admin_password'), patch.object(routing, 'start_webdav_reporter'),
-              patch.object(routing, 'sync_ollama_proxy_servers'), patch.object(routing, 'get_telegram_bridge'),
+              patch.object(routing, 'sync_ollama_proxy_servers'), patch.object(routing, 'get_telegram_bridge', return_value=telegram),
               patch.object(routing, 'get_restart_manager', return_value=manager),
               patch.object(routing, 'ThreadingHTTPServer', return_value=server),
               patch.dict(routing.PROXY_SERVERS, {}, clear=True), contextlib.redirect_stdout(StringIO())):
             routing.main()
         self.assertEqual(events, ['serve', 'close', 'exec'])
+        telegram.start_on_server_start.assert_called_once_with()
+        telegram.stop.assert_called_once_with()
         manager.exec_run_script.assert_called_once_with('127.0.0.1', 4567)
 
 
