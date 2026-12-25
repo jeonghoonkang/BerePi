@@ -5,6 +5,56 @@
 
 # Telegram Bot
 
+## 기존 `bot.py` 정지 방법
+
+봇을 실행한 터미널이 열려 있다면 **Ctrl+C**로 종료합니다.
+백그라운드나 `nohup`으로 실행했다면 다음 명령으로 실행 중인 Python 봇과 PID를 확인합니다.
+
+```bash
+pgrep -af 'python.*bot[.]py'
+```
+
+출력에서 `run_gemma4_ollama/server/telegram/bot.py`에 해당하는 프로세스를 선택하세요.
+`python3 bot.py`처럼 상대 경로만 보이면 해당 봇의 실행 위치도 확인해야 합니다.
+Linux에서는 아래처럼 확인할 수 있습니다. **`12345`는 실제로 확인한 PID로 바꿉니다.**
+
+```bash
+ps -p 12345 -o pid=,args=
+readlink /proc/12345/cwd
+```
+
+해당 디렉터리의 기존 Gemma 봇이 맞으면 정상 종료 신호를 보냅니다.
+
+```bash
+kill -TERM 12345
+```
+
+종료 후 `pgrep -af 'python.*bot[.]py'`를 다시 실행해 해당 PID가 사라졌는지 확인합니다.
+일치하는 프로세스가 없으면 출력 없이 종료될 수 있습니다.
+Gemma 웹 서버가 관리하는 봇은 기존 웹 페이지의 **텔레그램 → 중지** 버튼으로도 종료할 수 있습니다.
+
+### systemd·cron 자동 실행 해제
+
+systemd 서비스가 봇을 관리하면 프로세스만 종료해도 다시 실행될 수 있습니다.
+등록한 실제 서비스 이름으로 아래 명령을 실행해 중지하고 부팅 시 자동 실행도 해제합니다.
+`실제서비스이름.service`를 해당 봇의 서비스 이름으로 바꾸세요.
+
+```bash
+sudo systemctl disable --now 실제서비스이름.service
+```
+
+사용자 서비스로 등록했다면 `sudo` 대신 `systemctl --user disable --now 실제서비스이름.service`를 사용합니다.
+cron에 등록했다면 아래 명령으로 확인한 뒤, 편집기에서 이 봇의 `bot.py` 또는 `run_bot.sh` 실행 항목만 삭제하거나 주석 처리합니다.
+
+```bash
+crontab -l
+crontab -e
+```
+
+기존 봇을 중지한 후 변경 코드를 반영해 Gemma 서버와 `llm_routing`을 재시작합니다.
+이후 수신·회신은 **llm_routing → 텔레그램** 탭에서 관리합니다.
+아래 내용은 별도 봇을 사용하던 이전 배포의 참고 안내입니다.
+
 PDF·HWPX를 첨부하면 문서로 인식해 원래 요청과 함께 바로 전송합니다.
 JPG/JPEG·PNG·GIF는 `이 문서를 요약해 주세요`처럼 현재 문장에 `문서`가 있을 때 문서 모드로 처리하며,
 그 외에는 일반 사진 입력으로 바로 전송합니다. 파일명이나 이전 대화에만 있는 `문서`는 판단에 사용하지 않습니다.
