@@ -37,6 +37,7 @@ from memory_commands import (
 )
 from memory_management import memory_page, memory_action
 from telegram_bridge import TelegramBridge
+from server_restart import RestartManager
 from types import SimpleNamespace
 from attachment_inputs import prepare_attachments
 from concurrent.futures import ThreadPoolExecutor
@@ -82,7 +83,9 @@ WEBDAV_RETENTION_DAYS = int(os.getenv("LLM_ROUTING_WEBDAV_RETENTION_DAYS", "90")
 SESSION_COOKIE_NAME = "llm_routing_session"
 SESSION_TTL_SECONDS = int(os.getenv("LLM_ROUTING_SESSION_TTL_SECONDS", "28800"))
 STARTED_AT = time.time()
+SERVER_INSTANCE_ID = uuid.uuid4().hex
 STATE_LOCK = threading.RLock()
+RESTART_MANAGER: RestartManager | None = None
 TELEGRAM_BRIDGE: TelegramBridge | None = None
 TARGET_CURSOR = 0
 CLIENT_STATS: dict[str, dict[str, Any]] = {}
@@ -2021,6 +2024,14 @@ def summarize_memory_response(
     return result
 
 
+def get_restart_manager() -> RestartManager:
+    global RESTART_MANAGER
+    with STATE_LOCK:
+        if RESTART_MANAGER is None:
+            RESTART_MANAGER = RestartManager(APP_DIR, LOG_DIR, SERVER_INSTANCE_ID)
+        return RESTART_MANAGER
+
+
 def get_telegram_bridge() -> TelegramBridge:
     global TELEGRAM_BRIDGE
     with STATE_LOCK:
@@ -3201,6 +3212,8 @@ INDEX_HTML = """<!doctype html>
     body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:var(--ink); background:#fff; }
     main { width:min(1220px, calc(100vw - 32px)); margin:0 auto; padding:26px 0 48px; }
     header { display:flex; justify-content:space-between; gap:20px; align-items:flex-start; border-bottom:1px solid var(--line); padding-bottom:18px; }
+    .header-actions { display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; max-width:520px; }
+    .restart-status { flex-basis:100%; text-align:right; overflow-wrap:anywhere; font-size:12px; color:var(--muted); }
     h1 { margin:0 0 6px; font-size:28px; letter-spacing:0; }
     p { margin:0; color:var(--muted); }
     nav { display:flex; flex-wrap:wrap; gap:8px; margin-top:20px; border-bottom:1px solid var(--line); }
@@ -3318,9 +3331,11 @@ INDEX_HTML = """<!doctype html>
       <h1>LLM Routing</h1>
       <p>외부 prompt를 등록된 LLM 서버로 전달하고 응답을 되돌려주는 라우터</p>
     </div>
-    <div>
+    <div class="header-actions">
       <button onclick="refresh()">Refresh</button>
+      <button id="restart_router" class="danger" onclick="restartRouter()">재시작</button>
       <button onclick="logout()">Logout</button>
+      <span id="restart_status" class="restart-status" role="status" aria-live="polite"></span>
     </div>
   </header>
   <nav>
@@ -3821,6 +3836,48 @@ async function copyMarkdown(id) {
 }
 function setAnswer(text) {
   setMarkdownContent('test_answer', text);
+}
+let restartPending = false;
+async function restartFetch(path) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch(path, {cache:'no-store', signal:controller.signal});
+    return response.ok ? await response.json() : null;
+  } finally { window.clearTimeout(timer); }
+}
+async function waitForRouterRestart(instanceId) {
+  const deadline = Date.now() + 300000;
+  for (let attempt = 0; attempt < 180 && Date.now() < deadline; attempt++) {
+    const health = await restartFetch('/health').catch(() => null);
+    if (health?.ok && health.instance_id && health.instance_id !== instanceId) {
+      document.getElementById('restart_status').textContent = '재시작 완료. 페이지를 다시 불러옵니다.';
+      window.location.reload();
+      return;
+    }
+    const status = await restartFetch('/api/server/restart').catch(() => null);
+    if (status?.phase === 'failed')
+      throw new Error([status.error, status.output, `로그: ${status.log_path}`].filter(Boolean).join('\\n'));
+    const phases = {pulling:'git pull 실행 중...', checking:'실행 파일 확인 중...', restarting:'서버 재시작 중...'};
+    document.getElementById('restart_status').textContent = phases[status?.phase] || '서버에 다시 연결하는 중...';
+    await new Promise(resolve => window.setTimeout(resolve, 1500));
+  }
+  throw new Error('재시작 확인 시간이 초과되었습니다. logs/restart.log와 서버 실행 로그를 확인하세요.');
+}
+async function restartRouter() {
+  if (restartPending) return;
+  restartPending = true;
+  document.getElementById('restart_router').disabled = true;
+  document.getElementById('restart_status').textContent = '업데이트와 재시작을 요청합니다...';
+  try {
+    const data = await api('/api/server/restart', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    await waitForRouterRestart(data.instance_id);
+  } catch (err) {
+    document.getElementById('restart_status').textContent = `재시작 실패: ${String(err.message || err).slice(-1000)}`;
+  } finally {
+    restartPending = false;
+    document.getElementById('restart_router').disabled = false;
+  }
 }
 let telegramBusy = false;
 let telegramRefreshTimer = null;
@@ -5336,7 +5393,12 @@ class RoutingHandler(BaseHTTPRequestHandler):
             self.write_html(INDEX_HTML if self.is_authenticated() else LOGIN_HTML)
             return
         if self.path == "/health":
-            self.write_json({"ok": True, "uptime": seconds_to_uptime(time.time() - STARTED_AT)})
+            self.write_json({"ok": True, "uptime": seconds_to_uptime(time.time() - STARTED_AT), "instance_id": SERVER_INSTANCE_ID})
+            return
+        if request_path == "/api/server/restart":
+            if not self.require_auth():
+                return
+            self.write_json(get_restart_manager().status())
             return
         if request_path == "/api/status":
             authenticated = self.is_authenticated() or prompt_api_authenticated(self, {})
@@ -5499,6 +5561,15 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(openai_chat_response(route_prompt(self, payload)))
                 return
             if not self.require_auth():
+                return
+            if request_path == "/api/server/restart":
+                manager = get_restart_manager()
+                result, launch = manager.prepare()
+                try:
+                    self.write_json(result, HTTPStatus.ACCEPTED)
+                finally:
+                    if launch:
+                        manager.launch(self.server.shutdown)
                 return
             if request_path == "/api/telegram/settings":
                 bridge = get_telegram_bridge()
@@ -5717,6 +5788,8 @@ def main() -> int:
             server.shutdown()
             server.server_close()
         httpd.server_close()
+    if get_restart_manager().ready:
+        get_restart_manager().exec_run_script(args.host, httpd.server_address[1])
     return 0
 
 

@@ -42,6 +42,7 @@ function setup() {
   vm.runInContext(require('node:fs').readFileSync(require.resolve('./pdf_prompt.js'), 'utf8'), context);
   for (const [start,end] of [
     ['function esc(', 'function inlineMarkdown('],
+    ['let restartPending = false;', 'let telegramBusy = false;'],
     ['let telegramBusy = false;', 'let memoryPage = 1;'],
     ['let memoryPage = 1;', 'function loadPromptHistoryEnabled('],
     ['async function loadPromptTestModels(', 'function renderAutoTargetRows('],
@@ -342,6 +343,58 @@ test('telegram network errors leave configuration editable and allow a later ret
   h.context.api=async () => {retried=true;return {message:'연결 성공'};};
   await h.context.testTelegramConnection();
   assert.equal(retried,true);
+});
+
+test('restart button waits for a new server instance before reloading the page', async () => {
+  const h=setup();
+  assert.match(html,/<button id="restart_router"[^>]*onclick="restartRouter\(\)"/);
+  let reloaded=false, healthReads=0, posts=0;
+  h.context.window.location={reload:() => {reloaded=true;}};
+  h.context.window.setTimeout=fn => {fn();return 1;};
+  h.context.api=async (url,options) => {
+    assert.equal(url,'/api/server/restart');
+    assert.equal(options.method,'POST');
+    posts++;
+    return {instance_id:'old'};
+  };
+  h.context.restartFetch=async path => {
+    if (path==='/health') return {ok:true,instance_id:++healthReads===1 ? 'old' : 'new'};
+    assert.equal(reloaded,false);
+    return {phase:'pulling'};
+  };
+  await h.context.restartRouter();
+  assert.equal(posts,1);
+  assert.equal(healthReads,2);
+  assert.equal(reloaded,true);
+  assert.equal(h.get('restart_router').disabled,false);
+});
+
+test('restart pull failure shows the error and re-enables the button without reloading', async () => {
+  const h=setup();
+  let reloaded=false;
+  h.context.window.location={reload:() => {reloaded=true;}};
+  h.context.api=async () => ({instance_id:'old'});
+  h.context.restartFetch=async path => path==='/health' ? {ok:true,instance_id:'old'} :
+    {phase:'failed',error:'git pull 실패',output:'local changes',log_path:'logs/restart.log'};
+  await h.context.restartRouter();
+  assert.equal(reloaded,false);
+  assert.match(h.get('restart_status').textContent,/git pull 실패/);
+  assert.match(h.get('restart_status').textContent,/local changes/);
+  assert.equal(h.get('restart_router').disabled,false);
+});
+
+test('restart double click issues one request while the first is pending', async () => {
+  const h=setup();
+  let resolvePost, posts=0;
+  h.context.api=async () => {posts++;return new Promise(resolve => {resolvePost=resolve;});};
+  h.context.waitForRouterRestart=async () => {};
+  const first=h.context.restartRouter();
+  await h.context.restartRouter();
+  assert.equal(posts,1);
+  assert.equal(h.get('restart_router').disabled,true);
+  resolvePost({instance_id:'old'});
+  await first;
+  assert.equal(h.get('restart_router').disabled,false);
 });
 
 test('image generation submits explicit dimensions and exposes authenticated JPG preview/download', async () => {
