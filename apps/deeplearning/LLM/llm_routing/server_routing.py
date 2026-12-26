@@ -1698,6 +1698,8 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
         target,
         requested_timeout,
     )
+    if getattr(payload, "pdf_final", False):
+        effective_timeout = requested_timeout
     with STATE_LOCK:
         metric = metric_for(target.id)
         metric.active_requests += 1
@@ -1941,7 +1943,7 @@ def dispatch_prompt_to_target(
         or handler.headers.get("X-LLM-Routing-Timeout")
         or DEFAULT_TIMEOUT_SECONDS
     )
-    backend_timeout = repeated_model_timeout(target, requested_backend_timeout)
+    backend_timeout = requested_backend_timeout if getattr(payload, "pdf_final", False) else repeated_model_timeout(target, requested_backend_timeout)
     if backend_timeout < 1:
         raise ValueError("timeout must be at least 1 second.")
     expected_queue_depth = q.qsize() + 1
@@ -1950,6 +1952,8 @@ def dispatch_prompt_to_target(
         or handler.headers.get("X-LLM-Routing-Request-Timeout")
         or (backend_timeout * max(1, expected_queue_depth) + 10)
     )
+    if getattr(payload, "pdf_final", False):
+        wait_timeout = max(wait_timeout, backend_timeout * max(1, expected_queue_depth) + 60)
     if wait_timeout < backend_timeout:
         raise ValueError("request_timeout must be greater than or equal to timeout.")
     job_payload = copy.copy(payload)
@@ -2071,7 +2075,16 @@ def route_prompt(
         return local
     pdf_plan = plan_pdf_summary(payload)
     if pdf_plan:
-        result = summarize_pdf(payload, pdf_plan, lambda chunk: route_prompt(handler, chunk, selected_target))
+        def generate_pdf_chunk(chunk):
+            target = selected_target
+            if target is None and getattr(chunk, "pdf_final", False):
+                preferred = target_by_id(str(chunk.get("target_id") or ""))
+                # Bounded final retries may retry the previously successful model,
+                # even when the preceding failed attempt opened its circuit.
+                if preferred is not None and preferred.enabled:
+                    target = preferred
+            return route_prompt(handler, chunk, target)
+        result = summarize_pdf(payload, pdf_plan, generate_pdf_chunk, progress=getattr(payload, "progress", None))
         result.update(dispatch_count_fields(result['llm_dispatch_count']))
         return result
     payload = with_memory_context(payload, MEMORY_DB_PATH)

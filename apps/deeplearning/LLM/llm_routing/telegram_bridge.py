@@ -14,6 +14,7 @@ import urllib.request
 from urllib.parse import quote
 from pathlib import Path
 from typing import Any, Callable
+from pdf_summary import RoutingRequest, error_detail
 from photo_memory import PhotoMemory, search_query
 from telegram_history import TelegramHistory
 from attachment_inputs import MAX_BYTES
@@ -844,6 +845,24 @@ class TelegramBridge:
                 if (not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids']
                         or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
                     raise RuntimeError('설정 또는 허용 목록 변경으로 기억 요청을 취소했습니다.')
+            payload = RoutingRequest(payload)
+            def progress(text):
+                current = self.settings()
+                if not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids'] or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids']):
+                    return
+                notice = self.redact(text, config['bot_token'])
+                self._update_message(history_id, progress=notice)
+                for part in self._reply_parts(notice):
+                    outgoing = {'chat_id': message['chat']['id'], 'text': part}
+                    if message.get('message_thread_id'):
+                        outgoing['message_thread_id'] = message['message_thread_id']
+                    outgoing['reply_parameters'] = {'message_id': message['message_id'], 'allow_sending_without_reply': True}
+                    try:
+                        self.api(config['bot_token'], 'sendMessage', outgoing, timeout=10)
+                    except Exception as exc:
+                        self._update_message(history_id, progress_error=self.safe_error(exc, config['bot_token']))
+                        return
+            payload.progress = progress
             result = self.route(payload)
             if not isinstance(result, dict):
                 raise RuntimeError('LLM 응답 형식이 올바르지 않습니다.')
@@ -854,7 +873,7 @@ class TelegramBridge:
             if not response.strip():
                 raise RuntimeError('LLM이 빈 응답을 반환했습니다.')
         except Exception as exc:
-            error = self.safe_error(exc, config['bot_token'])
+            error = self.redact(error_detail(exc), config['bot_token'])
             response = 'LLM 요청을 처리하지 못했습니다: ' + error
             target = getattr(exc, 'target', None)
             if target is not None:

@@ -323,6 +323,26 @@ class TelegramBridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bridge.photo_memory.path('owner', '../secret')
 
+    def test_pdf_progress_is_sent_before_final_response(self):
+        def route(payload):
+            payload.progress('PDF 진행 20/45페이지 · 완료 1구간')
+            self.assertIn('20/45', self.sent[-1]['text'])
+            return {'response': '최종 통합 결과'}
+        self.route.side_effect = route
+        self.poll(self.update('문서 요약'))
+        self.assertIn('최종 통합 결과', self.sent[-1]['text'])
+        self.assertIn('20/45', self.bridge.history.page()['items'][0]['progress'])
+
+    def test_nested_backend_error_is_reported_in_telegram(self):
+        def route(payload):
+            try:
+                raise TimeoutError('real backend timed out')
+            except Exception as exc:
+                raise RuntimeError('all models failed') from exc
+        self.route.side_effect = route
+        self.poll(self.update('문서 요약'))
+        self.assertIn('real backend timed out', self.sent[-1]['text'])
+
     def test_memory_commands_send_notice_before_processing_and_final_result(self):
         commands = ('기억해 내일 회의', '기억해: 보고서 작성', '기억내용', '기억 내용',
                     '기억내용 원본', '기억 내용 원본', '저장킬 회의', '저장킬 확인 ' + 'a' * 32, '기억킬 회의', '기억킬 확인 ' + 'a' * 32, '기억킬 취소 ' + 'a' * 32,

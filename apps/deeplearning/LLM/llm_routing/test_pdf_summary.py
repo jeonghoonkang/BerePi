@@ -64,7 +64,7 @@ class PDFSummaryTests(unittest.TestCase):
         self.assertEqual(set(map(int, re.findall(r'PAGE-(\d+)\b', page_content))), set(range(1, 46)))
         for call in generate.call_args_list:
             body = call.args[0]
-            for key in ('user_id', 'client_id', 'target_id', 'model', 'timeout'):
+            for key in ('user_id', 'client_id', 'target_id', 'model'):
                 self.assertEqual(body[key], payload[key])
             self.assertIn(original['prompt'], body['prompt'])
             self.assertNotIn('files', body)
@@ -73,6 +73,54 @@ class PDFSummaryTests(unittest.TestCase):
             self.assertIn(f'{first}–{last}페이지', final)
         self.assertNotIn('PAGE-1', final)  # Final input contains intermediate notes, not raw pages.
         self.assertEqual(payload, original)
+
+    def test_final_retries_report_progress_and_preserve_long_timeout(self):
+        notices = []
+        generate = Mock(side_effect=[{'response': 'first'}, {'response': 'second'},
+                                    TimeoutError('timeout one'), TimeoutError('timeout two'),
+                                    {'response': 'final success'}])
+        payload = self.payload(21)
+        result = pdf_summary.summarize_pdf(payload, pdf_summary.plan_pdf_summary(payload), generate, progress=notices.append)
+        self.assertTrue(result['pdf_summary']['complete'])
+        self.assertEqual(result['pdf_summary']['final_attempts'], 3)
+        self.assertIn('final success', result['response'])
+        self.assertTrue(any('timeout one' in text for text in notices))
+        self.assertTrue(any('21/21' in text for text in notices))
+        for call in generate.call_args_list[-3:]:
+            self.assertTrue(call.args[0].pdf_final)
+            self.assertEqual(call.args[0]['timeout'], 600)
+            self.assertGreaterEqual(call.args[0]['request_timeout'], 660)
+
+    def test_final_backend_timeout_avoids_repeated_model_shortening(self):
+        body = pdf_summary.RoutingRequest({'prompt': '최종 통합', 'timeout': 600})
+        body.pdf_final = True
+        target = routing.LLMTarget(id='cloud', name='Cloud', host='localhost', port=1, api_type='bedrock')
+        with patch.object(routing, 'reserve_model_dispatch', return_value=(100, 2)), \
+                patch.object(routing, 'BedrockClient') as client, \
+                patch.object(routing, 'record_access'), patch.object(routing, 'update_client_stats'):
+            client.return_value.converse.return_value = {'response': '최종 결과'}
+            routing.execute_prompt(target, body, 'test')
+            self.assertEqual(client.return_value.converse.call_args.args[1], 600)
+
+    def test_final_exhaustion_returns_all_completed_notes_as_partial(self):
+        generate = Mock(side_effect=[{'response': 'first notes'}, {'response': 'last notes'},
+                                    TimeoutError('down'), TimeoutError('down'), TimeoutError('down')])
+        result, _ = self.summarize(self.payload(21), generate)
+        self.assertFalse(result['pdf_summary']['complete'])
+        self.assertIn('first notes', result['response'])
+        self.assertIn('last notes', result['response'])
+        self.assertIn('down', result['response'])
+
+    def test_detailed_nested_failure_and_secret_redaction(self):
+        try:
+            try:
+                raise TimeoutError('backend timeout password=private-value')
+            except Exception as exc:
+                raise RuntimeError('all failed') from exc
+        except Exception as exc:
+            detail = pdf_summary.error_detail(exc)
+        self.assertIn('TimeoutError', detail)
+        self.assertNotIn('private-value', detail)
 
     def test_boundaries_20_21_40_41(self):
         for count, expected in ((20, None), (21, [(1, 20), (21, 21)]),
