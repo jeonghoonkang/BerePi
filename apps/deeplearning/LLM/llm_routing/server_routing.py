@@ -5833,6 +5833,21 @@ class RoutingHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            document_delete = re.fullmatch(r"/api/documents/results/([0-9a-f]{32})/delete", urllib.parse.urlparse(self.path).path.rstrip("/"))
+            if document_delete:
+                if not self.require_auth():
+                    return
+                origin = self.headers.get("Origin")
+                if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
+                    self.write_json({"ok": False, "error": "허용되지 않은 요청 출처입니다."}, 403)
+                    return
+                if int(self.headers.get("Content-Length") or 0) > 4096:
+                    self.close_connection = True
+                    self.write_json({"ok": False, "error": "삭제 요청이 너무 큽니다."}, 413)
+                    return
+                payload = self.read_json()
+                self.write_json(get_document_library().delete(document_delete[1], confirmed=payload.get("confirmed"), mode=payload.get("mode", "all")))
+                return
             if urllib.parse.urlparse(self.path).path.rstrip("/") == "/api/documents/jobs":
                 if not self.require_auth():
                     return

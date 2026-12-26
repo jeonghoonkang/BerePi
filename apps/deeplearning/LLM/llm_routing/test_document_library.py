@@ -134,6 +134,54 @@ class DocumentLibraryTests(unittest.TestCase):
         self.assertEqual(self.library.job(identifier)['job']['status'], 'done')
         self.assertIn('요약 결과', self.library.result(identifier)['result']['text'])
 
+    def test_delete_requires_confirmation_and_removes_only_selected_files(self):
+        old = self.finish('old result')
+        keep = self.finish('keep result')
+        with self.assertRaises(ValueError): self.library.delete(old)
+        self.assertEqual(self.library.result(old)['result']['text'], 'old result')
+        self.library.delete(old, confirmed=True)
+        self.assertFalse((self.library.sources/(old+'.bin')).exists())
+        self.assertFalse(list(self.library.texts.glob(old+'*.txt')))
+        self.assertEqual(self.library.result(keep)['result']['text'], 'keep result')
+        self.assertTrue(self.library.source(keep)['content'])
+        with self.assertRaises(ValueError): self.library.result(old)
+        self.assertEqual(self.library.page()['total_count'], 1)
+
+    def test_source_only_delete_keeps_text_instruction_job_and_download(self):
+        identifier = self.finish('preserved answer', payload(task='summary', instruction='preserved prompt'))
+        before = self.library.page()['text_bytes']
+        self.library.delete(identifier, confirmed=True, mode='source')
+        result = self.library.result(identifier)['result']
+        self.assertEqual(result['text'], 'preserved answer')
+        self.assertEqual(result['instruction'], 'preserved prompt')
+        self.assertFalse(result['source_available'])
+        self.assertEqual(self.library.page()['text_bytes'], before)
+        self.assertEqual(self.library.page()['upload_bytes'], 0)
+        self.assertEqual(self.library.job(identifier)['job']['status'], 'done')
+        with self.assertRaises(ValueError): self.library.source(identifier)
+        with self.assertRaises(ValueError): self.library.delete(identifier, confirmed=True, mode='bad')
+
+    def test_delete_handles_pruned_original_and_protects_active_source(self):
+        self.library.upload_limit = 20
+        old = self.finish('old result')
+        new = self.finish('new result')
+        self.assertFalse(self.library.result(old)['result']['source_available'])
+        self.library.delete(old, confirmed=True)
+        with self.library._guard():
+            data = self.library._load()
+            next(job for job in data['jobs'] if job['id']==new)['status'] = 'running'
+            self.library._save(data)
+        with self.assertRaisesRegex(ValueError, '처리 중'):
+            self.library.delete(new, confirmed=True)
+        self.assertTrue(self.library.source(new)['content'])
+
+    def test_failed_delete_commit_keeps_existing_data(self):
+        identifier = self.finish('existing')
+        with patch.object(self.library, '_save', side_effect=OSError('disk error')):
+            with self.assertRaises(OSError): self.library.delete(identifier, confirmed=True)
+        self.assertEqual(self.library.result(identifier)['result']['text'], 'existing')
+        self.assertTrue(self.library.source(identifier)['content'])
+
     def test_interrupted_job_and_default_limits(self):
         identifier = self.submit()
         with patch('document_library.os.kill', side_effect=ProcessLookupError):
@@ -172,6 +220,12 @@ class DocumentAPITests(unittest.TestCase):
                         self.assertEqual(request('GET', '/api/documents/results/'+identifier+'/download')[1], b'saved summary')
                         self.assertEqual(request('GET', '/api/documents/uploads/'+identifier)[1], b'original text')
                         self.assertEqual(request('POST', '/api/documents/jobs', payload(), {'Origin':'https://evil.example'})[0], 403)
+                        endpoint = '/api/documents/results/'+identifier+'/delete'
+                        self.assertEqual(request('POST', endpoint, {'confirmed':False})[0], 400)
+                        self.assertEqual(request('POST', endpoint, {'confirmed':True}, {'Origin':'https://evil.example'})[0], 403)
+                        self.assertEqual(request('POST', endpoint, {'confirmed':True})[0], 200)
+                        self.assertEqual(request('GET', '/api/documents/results/'+identifier)[0], 400)
+
             finally:
                 server.shutdown()
                 server.server_close()

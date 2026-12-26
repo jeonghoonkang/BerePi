@@ -263,6 +263,32 @@ class DocumentLibrary:
             return {'ok': True, 'result': {**row, 'text': content,
                 'source_available': any(source['id'] == row['source_id'] for source in data['sources'])}}
 
+    def delete(self, identifier, *, confirmed=False, mode='all'):
+        self._id(identifier)
+        if mode not in {'all', 'source'}:
+            raise ValueError('삭제 범위가 잘못되었습니다.')
+        if confirmed is not True:
+            raise ValueError('삭제 범위를 먼저 확인하세요.')
+        with self._guard():
+            data = self._load()
+            result = next((row for row in data['results'] if row['id'] == identifier), None)
+            if result is None:
+                raise ValueError('삭제할 결과가 존재하지 않습니다.')
+            source_id = result['source_id']
+            if any(job['source_id'] == source_id and job['status'] in {'queued', 'running'} for job in data['jobs']):
+                raise ValueError('처리 중인 파일은 삭제할 수 없습니다.')
+            if mode == 'source':
+                data['sources'] = [row for row in data['sources'] if row['id'] != source_id]
+                self._save(data)
+                return {'ok': True, 'message': '원본 파일만 삭제했습니다. 요청 내용과 결과 TXT는 유지됩니다.'}
+            data['results'] = [row for row in data['results'] if row['id'] != identifier]
+            source_shared = any(row['source_id'] == source_id for row in data['results'])
+            if not source_shared:
+                data['sources'] = [row for row in data['sources'] if row['id'] != source_id]
+            data['jobs'] = [job for job in data['jobs'] if job['id'] != identifier]
+            self._save(data)
+            return {'ok': True, 'message': '저장된 결과와 원본을 삭제했습니다.' if not source_shared else '저장된 결과를 삭제했습니다. 공유 원본은 유지했습니다.'}
+
     def page(self, page=1):
         with self._guard():
             data = self._load()

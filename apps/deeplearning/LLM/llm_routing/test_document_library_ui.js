@@ -22,7 +22,8 @@ function setup() {
     api:async (path, options) => {calls.push({path,options}); return answer(path,options);},
     esc:value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
     promptFileBase64:async()=> 'dGV4dA==',
-    localStorage:{getItem:k=>saved.get(k)||null,setItem:(k,v)=>saved.set(k,v)},
+    window:{confirm:()=>true},
+    localStorage:{getItem:k=>saved.get(k)||null,setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)},
     clearTimeout(){},setTimeout(fn){timers.push(fn);return timers.length;}, console
   });
   vm.runInContext(source,context);
@@ -82,4 +83,30 @@ test('running job polls and errors remain visible without claiming completion',a
   await h.context.watchDocumentJob(h.id);
   assert.match(h.element('doc_status').textContent,/timeout/);
   assert.equal(h.element('doc_result').textContent,'');
+});
+
+test('deletion requires confirmation and clears stored job after success',async()=>{
+  const h=setup();
+  h.context.window.confirm=()=>false;
+  await h.context.deleteDocumentResult(h.id);
+  assert.equal(h.calls.length,0);
+  h.context.window.confirm=()=>true;
+  h.saved.set('llmRoutingDocumentJob',h.id);
+  h.setAnswer(async path=>path.endsWith('/delete')?{message:'삭제 완료'}:h.page);
+  await h.context.deleteDocumentResult(h.id);
+  assert.equal(JSON.parse(h.calls[0].options.body).confirmed,true);
+  assert.equal(h.calls[0].options.method,'POST');
+  assert.equal(h.saved.has('llmRoutingDocumentJob'),false);
+  assert.equal(h.element('doc_status').textContent,'삭제 완료');
+});
+
+test('source-only deletion retains displayed TXT and saved job',async()=>{
+ const h=setup();h.element('doc_result').textContent='preserved answer';h.saved.set('llmRoutingDocumentJob',h.id);
+ let question='';h.context.window.confirm=text=>{question=text;return true;};
+ h.setAnswer(async path=>path.endsWith('/delete')?{message:'원본만 삭제'}:h.page);
+ await h.context.deleteDocumentResult(h.id,'source');
+ assert.equal(JSON.parse(h.calls[0].options.body).mode,'source');
+ assert.match(question,/TXT는 그대로 유지/);
+ assert.equal(h.element('doc_result').textContent,'preserved answer');
+ assert.equal(h.saved.get('llmRoutingDocumentJob'),h.id);
 });
