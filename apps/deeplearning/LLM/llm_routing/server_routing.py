@@ -2091,7 +2091,7 @@ def get_telegram_bridge() -> TelegramBridge:
                 Path(os.getenv("LLM_ROUTING_TELEGRAM_STATE", APP_DIR / "telegram_state.json")),
                 lambda payload: route_prompt(SimpleNamespace(headers={}, client_address=("telegram", 0)), payload),
                 history_path=Path(os.getenv("LLM_ROUTING_TELEGRAM_HISTORY", APP_DIR / "telegram_messages.json")),
-                identity=telegram_router_identity, memory_path=MEMORY_DB_PATH,
+                identity=telegram_router_identity, memory_path=MEMORY_DB_PATH, document_library=get_document_library,
             )
         return TELEGRAM_BRIDGE
 
@@ -4157,7 +4157,7 @@ function renderTelegramMessages(data) {
   document.getElementById('telegram_history_archives').textContent =
     `보관 폴더: ${data.archive_path || '-'}\\n파일당 최대 ${mib(data.archive_file_limit || 2097152)} MiB\\n` +
     (archives.map(file => `${file.name}: ${Number(file.bytes).toLocaleString()} B`).join('\\n') || '아직 TXT 보관 파일이 없습니다.');
-  const states = {received:'수신', processing:'처리 중', reply_pending:'회신 대기', replying:'분할 회신 중', replied:'회신 완료', awaiting_ocr:'OCR 확인 대기', ocr_confirmation:'OCR 확인 응답', cancelled:'요청 취소', error:'오류', rejected:'허용 안 됨', ignored:'처리 제외'};
+  const states = {received:'수신', processing:'처리 중', reply_pending:'회신 대기', replying:'분할 회신 중', replied:'회신 완료', awaiting_ocr:'OCR 확인 대기', ocr_confirmation:'OCR 확인 응답', cancelled:'요청 취소', awaiting_file:'저장 원본 선택 대기', file_selection:'원본 선택 응답', error:'오류', rejected:'허용 안 됨', ignored:'처리 제외'};
   const delivery = {pending:'전송 대기', partial:'일부 전송', sent:'전송 완료', retrying:'전송 재시도', failed:'전송 실패', cancelled:'전송 취소', interrupted:'처리 중단'};
   document.getElementById('telegram_messages').innerHTML = (data.items || []).map(item =>
     `<article class="history-item"><div class="history-item-header">

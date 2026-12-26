@@ -108,8 +108,9 @@ def split_reply(text: str, limit: int = 3800) -> list[str]:
 class TelegramBridge:
     def __init__(self, config_path: Path, state_path: Path,
                  route: Callable[[dict[str, Any]], dict[str, Any]], *,
-                 history_path: Path | None = None, memory_path: Path | None = None, identity: Callable[[], dict[str, Any]] | None = None):
+                 history_path: Path | None = None, memory_path: Path | None = None, document_library: Callable | None = None, identity: Callable[[], dict[str, Any]] | None = None):
         self.config_path, self.state_path, self.route = config_path, state_path, route
+        self.document_library = document_library
         self.photo_memory = PhotoMemory(memory_path or state_path.parent / 'reliable_layer/data/explicit_memory.sqlite3')
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -665,7 +666,7 @@ class TelegramBridge:
             mention = re.match(r'^@+' + re.escape(self._username) + r'(?=\s|$)', text, re.I) if self._username else None
             if mention:
                 text = text[mention.end():].strip()
-            elif (addressed_command or (text.lower() in OCR_CHOICES and
+            elif (addressed_command or (re.fullmatch(r'파일선택\s+(?:\d+|취소)', text) and self._ocr_key(message) in self._state(self._bot_id).get('file_choices', {})) or (text.lower() in OCR_CHOICES and
                     self._ocr_key(message) in self._state(self._bot_id).get('ocr_requests', {}))):
                 pass
             elif str((message.get('reply_to_message') or {}).get('from', {}).get('id', '')) != self._bot_id:
@@ -681,7 +682,7 @@ class TelegramBridge:
                         '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
                         '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
                         '사진 + 기억해: 원본과 OCR 기억 · 사진 검색 검색어: 관련 원본 회신\n'
-                        '기억해 내용 · 기억내용 · 기억내용 원본 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
+                        '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호\n기억해 내용 · 기억내용 · 기억내용 원본 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
             return self._pending_reply(message, history_id, response, authorized_request=False)
         if user_id not in config['allowed_user_ids']:
             with self._lock:
@@ -697,6 +698,8 @@ class TelegramBridge:
         elif command.startswith('/'):
             error = '알 수 없는 명령입니다. /ask 질문 또는 일반 텍스트를 보내세요. 사용법: /help'
             return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
+        if re.fullmatch(r'파일선택\s+(?:\d+|취소)', text):
+            return self._select_stored_file(config, message, history_id, text)
         attachment = message.get('document') or (message.get('photo') or [None])[-1]
         if not attachment and REMEMBER_COMMAND.fullmatch(text):
             request = self._take_ocr(self._ocr_key(message)) if self._ocr_key(message) in self._state(self._bot_id).get('ocr_requests', {}) else None
@@ -726,6 +729,68 @@ class TelegramBridge:
             error = '질문 또는 PDF·HWPX·이미지·UTF-8 텍스트 파일을 보내세요.'
             return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
         return self._generate(config, message, history_id, text)
+
+    def _stored_files(self, config, message, history_id, text, selected=None):
+        if self.document_library is None:
+            return None, None
+        library = self.document_library()
+        groups = library.resolve(text)['groups']
+        selected = list(selected or [])
+        available = {row['id'] for group in groups for row in group['candidates']}
+        if set(selected)-available:
+            raise ValueError('선택한 원본이 삭제되었습니다. 파일을 다시 업로드하세요.')
+        for group in groups:
+            candidates = group['candidates']
+            if not candidates:
+                raise ValueError(group['name']+': 원본이 삭제되었거나 없습니다. 파일을 다시 업로드하세요.')
+            chosen = [row for row in candidates if row['id'] in selected]
+            if chosen:
+                continue
+            if len(candidates)==1:
+                selected.append(candidates[0]['id'])
+                continue
+            state = self._state(self._bot_id)
+            choices = state.setdefault('file_choices', {})
+            choices = {key:value for key,value in choices.items() if value['deadline']>time.time()}
+            if len(choices)>=128 and self._ocr_key(message) not in choices:
+                raise ValueError('파일 선택 대기가 많습니다. 잠시 후 다시 요청하세요.')
+            choices[self._ocr_key(message)] = {'message':message,'history_id':history_id,'text':text,
+                'selected':selected, 'options':[row['id'] for row in candidates], 'deadline':time.time()+600}
+            state['file_choices'] = choices
+            atomic_json(self.state_path,state)
+            lines = [f"같은 이름의 원본이 여러 개입니다: {group['name']}"]
+            for index,row in enumerate(candidates,1):
+                stamp = time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(row['created_at']))
+                lines.append(f"{index}. 업로드 {stamp} · {row['bytes']} bytes · ID {row['id']}")
+            lines.append('파일선택 1 처럼 번호를 보내세요. 취소: 파일선택 취소 (10분간 유효)')
+            pending = self._pending_reply(message,history_id,'\n'.join(lines))
+            pending['final_status'] = 'awaiting_file'
+            return None,pending
+        if not groups:
+            return None,None
+        files,_ = library.reuse(text,selected)
+        return files,None
+
+    def _select_stored_file(self, config, message, history_id, text):
+        key = self._ocr_key(message)
+        state = self._state(self._bot_id)
+        request = state.setdefault('file_choices',{}).get(key)
+        if request is None:
+            return self._pending_reply(message,history_id,'대기 중인 파일 선택이 없습니다. 파일명을 포함해 다시 요청하세요.')
+        value = text.split()[1]
+        if request['deadline']<=time.time() or value=='취소':
+            del state['file_choices'][key]
+            atomic_json(self.state_path,state)
+            self._update_message(request['history_id'],status='cancelled')
+            return self._pending_reply(message,history_id,'파일 선택을 취소했거나 유효 시간이 만료되었습니다. 파일명을 포함해 다시 요청하세요.')
+        number = int(value)-1
+        if not 0<=number<len(request['options']):
+            return self._pending_reply(message,history_id,'목록에 있는 파일 번호를 입력하세요. 예: 파일선택 1')
+        del state['file_choices'][key]
+        atomic_json(self.state_path,state)
+        self._update_message(history_id,status='file_selection',response='선택한 원본으로 요청을 처리합니다.')
+        return self._generate(config,request['message'],request['history_id'],request['text'],
+            stored_selected=[*request['selected'],request['options'][number]])
 
     def _photo_request(self, config, message, history_id, text, attachment=None):
         owner = f"telegram:{self._bot_id}:{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
@@ -827,7 +892,7 @@ class TelegramBridge:
                 self._runtime['replied'] += 1
 
     def _generate(self, config: dict[str, Any], message: dict[str, Any], history_id: str,
-                  text: str, attachments: dict[str, Any] | None = None) -> dict[str, Any]:
+                  text: str, attachments: dict[str, Any] | None = None, stored_selected=None) -> dict[str, Any]:
         owner = f"telegram:{self._bot_id}:{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
         self._set_runtime(status='generating', last_activity=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
         self._update_message(history_id, status='processing')
@@ -847,6 +912,16 @@ class TelegramBridge:
                 if (not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids']
                         or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
                     raise RuntimeError('설정 또는 허용 목록 변경으로 기억 요청을 취소했습니다.')
+            if not attachments and not is_memory_command(text):
+                files, choice = self._stored_files(config,message,history_id,text,stored_selected)
+                if choice:
+                    return choice
+                if files:
+                    payload['files'] = files
+            current = self.settings()
+            if (not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids']
+                    or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
+                raise RuntimeError('설정 또는 허용 목록 변경으로 요청을 취소했습니다.')
             payload = RoutingRequest(payload)
             def progress(text):
                 current = self.settings()

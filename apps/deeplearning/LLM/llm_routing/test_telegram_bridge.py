@@ -53,6 +53,70 @@ class TelegramBridgeTests(unittest.TestCase):
     def mock_download(self):
         self.bridge.download_file = Mock(return_value={'name': 'report.pdf', 'content_base64': 'JVBERi0='})
 
+    def stored_library(self):
+        import base64
+        from document_library import DocumentLibrary
+        library = DocumentLibrary(Path(self.temp.name) / 'documents', Mock(return_value={'response':'done'}))
+        ids = []
+        for content in (b'one', b'two'):
+            with patch.object(library, '_launch'):
+                job = library.submit({'files':[{'name':'출장.txt','content_base64':base64.b64encode(content).decode()}]})['job']['id']
+            library._run(job, {})
+            ids.append(job)
+        self.bridge.document_library = lambda: library
+        return library, ids
+
+    def test_stored_duplicate_selection_survives_restart(self):
+        import unicodedata
+        library, _ = self.stored_library()
+        self.poll(self.update(unicodedata.normalize('NFD','출장.txt')+' 요약'))
+        self.route.assert_not_called()
+        self.assertIn('파일선택 1', self.sent[-1]['text'])
+        self.bridge = TelegramBridge(self.bridge.config_path, self.bridge.state_path, self.route,
+                                     document_library=lambda: library)
+        self.bridge.api = Mock(side_effect=self.fake_api)
+        self.poll(self.update('파일선택 2', 2))
+        self.assertEqual(self.route.call_args.args[0]['files'][0]['content_base64'], 'dHdv')
+        self.assertFalse(read_json(self.bridge.state_path)['file_choices'])
+
+    def test_stored_deleted_selection_requires_reupload(self):
+        library, ids = self.stored_library()
+        self.poll(self.update('출장.txt 요약'))
+        library.delete(ids[1], confirmed=True, mode='source')
+        self.poll(self.update('파일선택 2', 2))
+        self.route.assert_not_called()
+        self.assertIn('다시 업로드', self.sent[-1]['text'])
+
+    def test_stored_unique_original_and_missing_original(self):
+        library, ids = self.stored_library()
+        library.delete(ids[1], confirmed=True, mode='source')
+        self.poll(self.update('출장.txt 요약'))
+        self.assertEqual(self.route.call_args.args[0]['files'][0]['content_base64'], 'b25l')
+        self.route.reset_mock()
+        library.delete(ids[0], confirmed=True, mode='source')
+        self.poll(self.update('출장.txt 요약', 2))
+        self.route.assert_not_called()
+        self.assertIn('다시 업로드', self.sent[-1]['text'])
+
+    def test_stored_selection_is_scoped_to_topic_and_expires(self):
+        self.stored_library()
+        self.poll(self.update('@router_bot 출장.txt 요약', chat=-42, kind='supergroup', message_thread_id=10))
+        self.poll(self.update('파일선택 1', 2, chat=-42, kind='supergroup', message_thread_id=11))
+        self.route.assert_not_called()
+        with patch('telegram_bridge.time.time', return_value=10**12):
+            self.poll(self.update('파일선택 1', 3, chat=-42, kind='supergroup', message_thread_id=10))
+        self.route.assert_not_called()
+        self.assertIn('만료', self.sent[-1]['text'])
+
+    def test_stored_selection_cancel_and_invalid_number(self):
+        self.stored_library()
+        self.poll(self.update('출장.txt 요약'))
+        self.poll(self.update('파일선택 9', 2))
+        self.assertIn('목록에 있는', self.sent[-1]['text'])
+        self.poll(self.update('파일선택 취소', 3))
+        self.route.assert_not_called()
+        self.assertFalse(read_json(self.bridge.state_path)['file_choices'])
+
     def test_upload_decline_preserves_prompt_and_does_not_route_confirmation(self):
         self.mock_download()
         self.bridge.save({'target_id': 'chosen', 'model': 'vision'})
