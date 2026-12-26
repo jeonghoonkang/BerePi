@@ -607,3 +607,29 @@ python3 telegram_ip_docker.py --telegram-config /home/tinyos/bot.conf --executab
 
 Docker 조회 권한이나 실행 환경에 문제가 있으면 그 안내를 함께 보냅니다.
 긴 보고서는 여러 메시지로 나누고, 전송 실패 시 종료 코드 1을 반환합니다.
+
+## Raspberry Pi 전원 감시
+
+정기 보고 시 별도 설정 없이 `vcgencmd get_throttled`를 조회해 WebDAV 문서와
+Telegram 캡션에 전원 상태를 표시합니다. Raspberry Pi 외 장비는 생략합니다.
+현재 저전압(bit 0)과 부팅 이후 저전압 이력(bit 16)을 구분합니다.
+이력만으로 발생 횟수나 갑작스러운 종료 원인을 알 수는 없습니다.
+
+보고 사이에도 기록하려면 이 디렉터리에서 다음 명령을 실행하세요.
+
+```bash
+python3 Power_check.py --once
+python3 Power_check.py
+```
+
+두 번째 명령은 계속 실행됩니다. 재부팅 후 자동 시작하려면 해당 사용자
+`crontab -e`에 아래 한 줄을 실제 절대 경로로 바꿔 등록하세요. 중복 실행은 피하세요.
+
+```cron
+@reboot /usr/bin/python3 /absolute/path/to/pulsedav/Power_check.py
+```
+
+10초마다 검사하며 정상 시 30분마다, 저전압 중에는 10초마다 기록합니다.
+상태 변화와 복구도 감지 즉시 기록합니다. 로그는 같은 폴더의
+`power_check.log`에 한국 시각으로 저장하며 2 MB 단위로 백업 3개를 유지합니다.
+조회 실패 시 실행 계정의 PATH에서 `vcgencmd get_throttled` 실행 여부를 확인하세요.

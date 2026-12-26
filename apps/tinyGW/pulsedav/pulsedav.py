@@ -17,6 +17,7 @@ from pathlib import Path
 
 from update_settings import write_private_settings
 from time_utils import SEOUL
+from Power_check import power_report
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlparse
@@ -1272,6 +1273,8 @@ def format_markdown(settings: dict[str, Any], snapshot: dict[str, Any], is_first
         f"- 상태 메세지: {prefix}up 이후 {minutes}분 "
         f"({booted_at:%Y-%m-%d %H:%M} KST부터, {days}일 {hours}시간 동작중)"
     )
+    if snapshot.get("power"):
+        lines.append(f"- 전원: {snapshot['power']}")
     boots = snapshot.get("recent_boot_times", [])
     lines.append("- 최근 부팅 시각 (최대 3개, 최신순):")
     if boots:
@@ -1376,6 +1379,7 @@ def collect_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
         "collected_at": datetime.now(SEOUL).strftime("%Y-%m-%d %H:%M:%S %Z"),
         "uptime_minutes": uptime_minutes(),
         "recent_boot_times": recent_boot_times(),
+        "power": power_report(),
         "cpu": get_cpu_info(),
         "network": {
             "internal_ip": internal_ip,
@@ -1509,6 +1513,8 @@ def send_telegram_report(settings: dict[str, Any], markdown: str, file_name: str
             print("[pulsedav] Telegram 전송 완료")
             return {'status': 'sent'}
         caption = telegram_host_info(snapshot)
+        if snapshot and snapshot.get("power"):
+            caption += f"\n전원: {snapshot['power']}"
         memo = node_memo(settings)
         if memo:
             caption += f'\n📝 메모: {memo}'
