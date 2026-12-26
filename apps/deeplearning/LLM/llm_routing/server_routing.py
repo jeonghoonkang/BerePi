@@ -2051,7 +2051,7 @@ def get_telegram_bridge() -> TelegramBridge:
                 Path(os.getenv("LLM_ROUTING_TELEGRAM_STATE", APP_DIR / "telegram_state.json")),
                 lambda payload: route_prompt(SimpleNamespace(headers={}, client_address=("telegram", 0)), payload),
                 history_path=Path(os.getenv("LLM_ROUTING_TELEGRAM_HISTORY", APP_DIR / "telegram_messages.json")),
-                identity=telegram_router_identity,
+                identity=telegram_router_identity, memory_path=MEMORY_DB_PATH,
             )
         return TELEGRAM_BRIDGE
 
@@ -3605,6 +3605,7 @@ INDEX_HTML = """<!doctype html>
     </div>
     <div class="panel" style="margin-top:14px">
       <h3 style="margin-top:0">Telegram에서 테스트하기</h3>
+      <p>사진 기억: 캡처·사진의 설명에 <code>기억해 영수증</code>을 입력하면 원본과 OCR 내용을 저장합니다. <code>사진 검색 영수증</code> 또는 <code>사진 내용에서 영수증 검색해줘</code>로 관련 사진을 회신받으세요. 이미지 지원 모델이 필요합니다.</p>
       <ol><li>BotFather에서 만든 봇 토큰을 저장하고 <strong>저장된 토큰 연결 확인</strong> → <strong>수신 시작</strong>을 누릅니다.</li>
         <li>위의 <strong>텔레그램에서 봇 열기</strong> 링크로 봇을 열고 <code>/id</code>를 보냅니다. 회신된 ID와 메모를 <strong>허용 사용자 ID 관리</strong>에 입력하고 <strong>추가</strong>를 누릅니다.</li>
         <li>봇에게 <code>/ask 다른 내용 없이 ok만 회신해 주세요</code>를 보내세요. 아래 형식의 회신과 이 페이지의 수신·회신 내역을 확인합니다.</li>

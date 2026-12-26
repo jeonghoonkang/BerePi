@@ -267,6 +267,62 @@ class TelegramBridgeTests(unittest.TestCase):
         self.route.assert_not_called()
         self.assertEqual(self.sent, [])
 
+    def test_photo_memory_caption_and_search_upload_original(self):
+        import base64
+        image = b'\x89PNG\r\n\x1a\noriginal image bytes'
+        self.bridge.download_file = Mock(return_value={'name': 'capture.png', 'content_base64': base64.b64encode(image).decode()})
+        self.route.return_value = {'response': '영수증 금액 12345', 'target_host': 'vision-server'}
+        self.poll(self.file_update(name='capture.png', caption='기억해 영수증'))
+        self.assertTrue(self.route.call_args.args[0]['ocr_reply'])
+        self.assertFalse(self.route.call_args.args[0]['use_memory'])
+        self.assertIn('기억했습니다', self.sent[-1]['text'])
+        owner = 'telegram:123456:42:42:0'
+        items = self.bridge.photo_memory.search(owner, '영수증 12345')
+        self.assertEqual(len(items), 1)
+        self.assertEqual(self.bridge.photo_memory.path(owner, items[0]['metadata']['image_id']).read_bytes(), image)
+        self.assertEqual(self.bridge.photo_memory.search('another-owner', '영수증'), [])
+        self.bridge._send_saved_photo = Mock()
+        self.route.reset_mock()
+        self.poll(self.update('사진 검색 12345', 2))
+        self.route.assert_not_called()
+        self.assertIsNotNone(read_json(self.bridge.state_path)['pending'])
+        self.bridge.poll_once()
+        self.bridge._send_saved_photo.assert_called_once()
+        self.assertIsNone(read_json(self.bridge.state_path)['pending'])
+
+    def test_photo_followup_remember_and_failed_ocr_cleanup(self):
+        import base64
+        self.bridge.download_file = Mock(return_value={'name': 'photo.jpg', 'content_base64': base64.b64encode(b'\xff\xd8\xffimage').decode()})
+        self.poll(self.file_update(caption=''))
+        self.route.side_effect = RuntimeError('vision unavailable')
+        self.poll(self.update('기억해', 2))
+        self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
+        self.assertIn('vision unavailable', self.sent[-1]['text'])
+        self.assertEqual(list(self.bridge.photo_memory.root.rglob('*.jpg')), [])
+
+    def test_saved_photo_multipart_contains_original_and_chat_context(self):
+        image = b'\xff\xd8\xfforiginal'
+        owner = 'telegram:123456:42:42:0'
+        image_id = self.bridge.photo_memory.save_image(owner, image)
+        pending = {'photos': [image_id], 'photo_next': 0, 'photo_owner': owner,
+                   'chat_id': -100, 'thread_id': 7, 'reply_to': 2}
+        with patch('telegram_bridge.urllib.request.urlopen') as open_url:
+            open_url.return_value.__enter__.return_value = BytesIO(b'{"ok": true}')
+            self.bridge._send_saved_photo(TOKEN, pending)
+            request = open_url.call_args.args[0]
+            self.assertTrue(request.full_url.endswith('/sendPhoto'))
+            self.assertIn(image, request.data)
+            self.assertIn(b'message_thread_id', request.data)
+            self.assertIn(b'reply_parameters', request.data)
+
+    def test_photo_search_parser_and_unsafe_image_id(self):
+        from photo_memory import search_query
+        self.assertEqual(search_query('사진 내용에서 영수증 검색해줘'), '영수증')
+        self.assertEqual(search_query('사진 검색 카드'), '카드')
+        self.assertIsNone(search_query('일반 질문'))
+        with self.assertRaises(ValueError):
+            self.bridge.photo_memory.path('owner', '../secret')
+
     def test_memory_commands_send_notice_before_processing_and_final_result(self):
         commands = ('기억해 내일 회의', '기억해: 보고서 작성', '기억내용', '기억 내용',
                     '기억내용 원본', '기억 내용 원본', '저장킬 회의', '저장킬 확인 ' + 'a' * 32, '기억킬 회의', '기억킬 확인 ' + 'a' * 32, '기억킬 취소 ' + 'a' * 32,

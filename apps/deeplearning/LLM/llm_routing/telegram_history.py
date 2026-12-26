@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 from contextlib import contextmanager
 import fcntl
 import json
@@ -27,6 +28,7 @@ class TelegramHistory:
         self.max_items, self.max_archive_bytes, self.max_total_bytes = max_items, max_archive_bytes, max_total_bytes
         if max_items < 1 or max_archive_bytes < 256 or max_total_bytes < 1024:
             raise ValueError('Telegram 내역 보관 한도가 너무 작습니다.')
+        self._last_expiry_check = 0.0
         self._lock = threading.RLock()
         self._archive_pattern = re.compile(re.escape(self.path.stem) + r'\.(\d{6,})\.txt')
 
@@ -115,9 +117,11 @@ class TelegramHistory:
             offset = end
 
     def _commit(self, data: dict[str, Any], items: list[dict[str, Any]],
-                events: list[tuple[str, dict[str, Any]]] | None = None) -> None:
+                events: list[tuple[str, dict[str, Any]]] | None = None, *, replace_archives: bool = False) -> None:
         original = copy.deepcopy(data)
         try:
+            if replace_archives:
+                data['archives'] = []
             overflow = max(0, len(items) - self.max_items)
             archived = [('snapshot', item) for item in items[:overflow]]
             data['items'] = list(items[overflow:])
@@ -162,6 +166,44 @@ class TelegramHistory:
                     buffer = ''
         return latest
 
+    def expire_ignored_groups(self, *, force: bool = False) -> None:
+        with self._guard():
+            if not force and self._last_expiry_check and time.monotonic() - self._last_expiry_check < 3600:
+                return
+            data = self._load()
+            cutoff = time.time() - 8 * 24 * 3600
+            def expired(item):
+                if item.get('status') != 'ignored' or item.get('error') != '그룹에서 봇 멘션 또는 답장으로 요청하세요.':
+                    return False
+                try:
+                    received = dt.datetime.fromisoformat(item['received_at'].replace('Z', '+00:00'))
+                    return received.tzinfo is not None and received.timestamp() <= cutoff
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    return False
+            latest, buffer = {}, ''
+            for entry in data['archives']:
+                with (self.archive_dir / entry['name']).open(encoding='utf-8') as stream:
+                    for fragment in stream:
+                        buffer += fragment
+                        if not buffer.endswith('\n'):
+                            continue
+                        try:
+                            item = json.loads(buffer).get('item')
+                            if isinstance(item, dict) and item.get('id'):
+                                latest[item['id']] = item
+                        except (ValueError, AttributeError):
+                            pass
+                        buffer = ''
+            # Active snapshots take precedence over older archive events.
+            current = {item['id']: item for item in data['items']}
+            removed = {key for key, item in {**latest, **current}.items() if expired(item)}
+            if removed:
+                items = [item for item in data['items'] if item['id'] not in removed]
+                rewrite = bool(removed.intersection(latest))
+                events = [('snapshot', item) for key, item in latest.items() if key not in removed and key not in current] if rewrite else None
+                self._commit(data, items, events, replace_archives=rewrite)
+            self._last_expiry_check = time.monotonic()
+
     def record(self, item: dict[str, Any]) -> None:
         with self._guard():
             data = self._load()
@@ -203,6 +245,7 @@ class TelegramHistory:
                 self._commit(data, items)
 
     def page(self, page: int = 1) -> dict[str, Any]:
+        self.expire_ignored_groups()
         with self._guard():
             data = self._load()
             items = list(reversed(data['items']))

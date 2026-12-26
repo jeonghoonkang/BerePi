@@ -26,6 +26,19 @@ class TelegramHistoryTests(unittest.TestCase):
                 pass
         return events
 
+    def test_ignored_group_expiry_removes_active_and_archived_only(self):
+        from unittest.mock import patch
+        history = TelegramHistory(self.path, atomic_json, max_items=2)
+        reason = '그룹에서 봇 멘션 또는 답장으로 요청하세요.'
+        for identifier, date, status in [('old', '2020-01-01T00:00:00Z', 'ignored'),
+                                          ('normal', '2020-01-01T00:00:00Z', 'replied'),
+                                          ('recent', '2099-01-01T00:00:00Z', 'ignored'),
+                                          ('old-active', '2020-01-01T00:00:00Z', 'ignored')]:
+            history.record({'id': identifier, 'received_at': date, 'status': status, 'error': reason})
+        history.expire_ignored_groups(force=True)
+        self.assertEqual([item['id'] for item in history.page()['items']], ['recent'])
+        self.assertEqual([event['item']['id'] for event in self.events(history)], ['normal'])
+
     def test_recent_three_hundred_messages_pagination_archives_and_restart(self):
         for i in range(305):
             self.history.record({'id': str(i), 'text': f'수신 {i}', 'response': f'회신 {i}', 'status': 'replied'})

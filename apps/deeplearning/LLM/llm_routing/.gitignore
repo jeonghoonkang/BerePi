@@ -23,3 +23,5 @@ telegram_state.messages.json
 telegram_state.messages.json.lock
 telegram_state.messages_archive/
 .telegram-*
+
+*_photos/
