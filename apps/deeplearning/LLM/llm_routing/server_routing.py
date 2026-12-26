@@ -41,6 +41,8 @@ from telegram_bridge import TelegramBridge
 from server_restart import RestartManager
 from types import SimpleNamespace
 from attachment_inputs import prepare_attachments
+from service_activity import ServiceActivity, activity_payload
+from document_library import DocumentLibrary
 from pdf_summary import plan_pdf_summary, summarize_pdf
 from concurrent.futures import ThreadPoolExecutor
 
@@ -94,6 +96,7 @@ CLIENT_STATS: dict[str, dict[str, Any]] = {}
 TARGET_RUNTIME: dict[str, dict[str, Any]] = {}
 RECENT_ACCESS: list[dict[str, Any]] = []
 AUTH_SESSIONS: dict[str, float] = {}
+SERVICE_ACTIVITY = ServiceActivity()
 TARGET_QUEUES: dict[str, queue.Queue["PromptJob"]] = {}
 TARGET_WORKERS: dict[str, threading.Thread] = {}
 MODEL_DISPATCH_COUNTS: dict[str, int] = {}
@@ -206,6 +209,7 @@ class PromptJob:
     done: threading.Event = field(default_factory=threading.Event)
     result: dict[str, Any] | None = None
     error: Exception | None = None
+    activity_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 class QueueFullError(Exception):
@@ -1652,12 +1656,14 @@ def target_worker(target_id: str, q: queue.Queue[PromptJob]) -> None:
     while True:
         job = q.get()
         job.started_at = time.time()
+        SERVICE_ACTIVITY.start(job.activity_id)
         sync_queue_metric(target_id)
         try:
             job.result = execute_prompt(job.target, job.payload, job.client)
         except Exception as exc:  # noqa: BLE001
             job.error = exc
         finally:
+            SERVICE_ACTIVITY.finish(job.activity_id, job.error)
             job.done.set()
             q.task_done()
             sync_queue_metric(target_id)
@@ -1718,11 +1724,13 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             # The selected route owns the Bedrock model. Ignore a model name
             # left in a legacy Ollama/OpenAI request.
             bedrock_payload["model"] = target.model
+            SERVICE_ACTIVITY.backend(target.model)
             normalized = BedrockClient().converse(bedrock_payload, effective_timeout)
         elif target.api_type == "google_ai_studio":
             gcp_payload = dict(payload)
             gcp_payload["model"] = target.model
             gcp_client = GoogleAIStudioClient()
+            SERVICE_ACTIVITY.backend(target.model)
             normalized = gcp_client.generate(gcp_payload, effective_timeout)
             normalized["base_url"] = gcp_client.base_url
             normalized["endpoint_url"] = gcp_client.endpoint_url
@@ -1735,6 +1743,7 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             if dispatched_model:
                 backend_request["model"] = dispatched_model
             url, backend_payload = build_backend_payload(target, backend_request, attachments_prepared=True)
+            SERVICE_ACTIVITY.backend(dispatched_model)
             data = request_json(
                 url,
                 backend_payload,
@@ -1960,9 +1969,11 @@ def dispatch_prompt_to_target(
     job_payload["timeout"] = backend_timeout
     job_payload["request_timeout"] = wait_timeout
     job = PromptJob(target=target, payload=job_payload, client=client)
+    SERVICE_ACTIVITY.queue(job.activity_id, target, job.payload, client, selected_gpu_device(target))
     try:
         q.put_nowait(job)
     except queue.Full as exc:
+        SERVICE_ACTIVITY.cancel(job.activity_id)
         sync_queue_metric(target.id)
         raise QueueFullError(
             f"Queue is full for target {target.name}. max_per_target={QUEUE_MAX_PER_TARGET}",
@@ -2012,7 +2023,7 @@ def summarize_memory_response(
     result: dict[str, Any] = {}
     batches = memory_summary_batches(local["memory"]["items"])
     for batch in batches:
-        result = route_prompt(handler, memory_summary_payload(payload, batch), selected_target)
+        result = route_prompt(handler, activity_payload(memory_summary_payload(payload, batch), feature="memory_summary", stage="저장된 기억 요약"), selected_target)
         summary = str(result.get("response") or "").strip()
         if not summary:
             raise RuntimeError("LLM이 기억 요약을 반환하지 않았습니다. 저장된 원본은 유지됩니다.")
@@ -2044,6 +2055,19 @@ def telegram_router_identity() -> dict[str, Any]:
         network = local_network_info()
         address = network.get("primary_ip") or next(iter(network.get("ipv4_addresses") or []), "")
     return {"ip": address or (HOST if HOST not in {"0.0.0.0", "::", ""} else "확인 불가"), "port": PORT}
+
+
+DOCUMENT_LIBRARY = None
+
+
+def get_document_library():
+    global DOCUMENT_LIBRARY
+    with STATE_LOCK:
+        if DOCUMENT_LIBRARY is None:
+            DOCUMENT_LIBRARY = DocumentLibrary(
+                Path(os.getenv("LLM_ROUTING_DOCUMENT_DIR", APP_DIR / "document_library_data")),
+                lambda payload: route_prompt(SimpleNamespace(headers={}, client_address=("documents", 0)), payload))
+        return DOCUMENT_LIBRARY
 
 
 def get_telegram_bridge() -> TelegramBridge:
@@ -2220,16 +2244,18 @@ def compare_prompt(handler: BaseHTTPRequestHandler, payload: dict[str, Any]) -> 
     results: list[dict[str, Any]] = []
     jobs: list[PromptJob] = []
     for target in targets:
-        item_payload = dict(payload)
+        item_payload = activity_payload(payload, feature="compare")
         item_payload["target_id"] = target.id
         item_payload["client_id"] = str(payload.get("client_id") or "web-ui-compare")
         q = target_queue(target.id)
         job = PromptJob(target=target, payload=item_payload, client=item_payload["client_id"])
+        SERVICE_ACTIVITY.queue(job.activity_id, target, job.payload, job.client, selected_gpu_device(target))
         try:
             q.put_nowait(job)
             jobs.append(job)
             sync_queue_metric(target.id)
         except queue.Full as exc:
+            SERVICE_ACTIVITY.cancel(job.activity_id)
             sync_queue_metric(target.id)
             results.append(
                 {
@@ -3374,6 +3400,7 @@ INDEX_HTML = """<!doctype html>
     <button data-tab="service">서비스</button>
     <button data-tab="local">로컬머신</button>
     <button data-tab="test">프롬프트 테스트</button>
+    <button data-tab="documents">파일 요약·추출</button>
     <button data-tab="history">히스토리</button>
     <button data-tab="memory">기억</button>
     <button data-tab="telegram">텔레그램</button>
@@ -3421,6 +3448,12 @@ INDEX_HTML = """<!doctype html>
   </section>
   <section id="service">
     <div class="grid" id="serviceMetrics"></div>
+    <h3>현재 LLM 요청과 실행 GPU</h3>
+    <p>이 라우터를 통과하는 요청의 대기·전처리·모델 실행 상태를 표시합니다. GPU는 라우터 선택 설정 기준이며, 서버 자동 선택의 실제 할당 GPU는 확인되지 않을 수 있습니다.</p>
+    <div id="service_activity_status" role="status" aria-live="polite"></div>
+    <div style="overflow:auto"><table><thead><tr><th>기능·단계</th><th>서버·GPU</th><th>실행 모델</th><th>상태</th><th>모델 시작</th><th>경과·큐 대기</th><th>요청 프롬프트</th></tr></thead><tbody id="service_activity_rows"></tbody></table></div>
+    <h3>LLM 기능 리스트</h3><table><thead><tr><th>기능</th><th>설명</th><th>처리 중</th><th>대기</th></tr></thead><tbody id="service_feature_rows"></tbody></table>
+    <details><summary>최근 완료·오류 요청 (최대 50건)</summary><div id="service_activity_recent"></div></details>
     <h3>모델 동작 상태</h3>
     <table>
       <thead>
@@ -3552,6 +3585,32 @@ INDEX_HTML = """<!doctype html>
       <details style="margin-top:10px"><summary>저장 파일별 용량</summary><div id="memory_files" class="history-paths"></div></details>
     </div>
     <div id="memory_items" class="history-items" style="margin-top:14px"></div>
+  </section>
+  <section id="documents">
+    <div class="panel">
+      <h2>파일 요약·정보 추출</h2>
+      <p>PDF·HWPX·이미지·UTF-8 텍스트 파일을 업로드해 요약하거나 원하는 정보를 추출합니다. 파일당 최대 20MiB입니다. 스캔 PDF·이미지에는 비전 모델이 필요합니다.</p>
+      <div class="form-grid">
+        <label>파일<input id="doc_file" type="file" accept=".pdf,.hwpx,.png,.jpg,.jpeg,.gif,.webp,.txt,.md,.csv,.json,.log,.yaml,.yml"></label>
+        <label>작업<select id="doc_task"><option value="summary">전체 요약</option><option value="extract">정보 추출</option></select></label>
+        <label>LLM 대상<select id="doc_target"><option value="">자동 선택</option></select></label>
+        <label>모델 (비우면 기본값)<input id="doc_model" placeholder="서버에 설치된 모델 이름"></label>
+        <label>호출 제한 시간 (초)<input id="doc_timeout" type="number" min="10" max="1800" value="180"></label>
+      </div>
+      <label>요약 조건 또는 추출할 항목<textarea id="doc_instruction" maxlength="12000" placeholder="예: 날짜, 담당자, 금액, 마감일을 표로 추출하고 근거 페이지를 표시해 주세요."></textarea></label>
+      <div class="test-toolbar"><button id="doc_submit" class="primary" onclick="submitDocument()">업로드·처리 시작</button><button onclick="loadDocumentLibrary()">새로고침</button></div>
+      <div id="doc_status" role="status" aria-live="polite"></div>
+      <pre id="doc_progress" style="white-space:pre-wrap"></pre>
+      <h3>처리 결과</h3><pre id="doc_result" style="white-space:pre-wrap;max-height:600px;overflow:auto"></pre>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h3>저장된 요약·추출 결과</h3>
+      <p>최근 1,000건까지, TXT 파일당 최대 2MiB·전체 500MiB를 보관합니다. 한도를 넘으면 오래된 결과부터 정리합니다. 업로드 원본은 총 10GiB 한도에서 오래된 파일부터 삭제합니다. 처리 중인 원본은 보호합니다.</p>
+      <div id="doc_storage" class="history-paths"></div>
+      <div class="test-toolbar"><button id="doc_prev" onclick="loadDocumentPage(docPage-1)">이전</button><span id="doc_page"></span><button id="doc_next" onclick="loadDocumentPage(docPage+1)">다음</button></div>
+      <div style="overflow:auto"><table><thead><tr><th>파일</th><th>작업</th><th>저장 시각</th><th>결과·원본</th></tr></thead><tbody id="doc_rows"></tbody></table></div>
+      <h3>진행 중·실패 작업</h3><div id="doc_jobs"></div>
+    </div>
   </section>
   <section id="telegram">
     <div class="panel">
@@ -3776,6 +3835,8 @@ for (const btn of document.querySelectorAll('nav button')) {
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
     if (btn.dataset.tab === 'memory') openMemoryTab();
     if (btn.dataset.tab === 'telegram') loadTelegramSettings();
+    if (btn.dataset.tab === 'documents') loadDocumentLibrary();
+    if (btn.dataset.tab === 'service') loadServiceActivity();
   };
 }
 function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -5450,6 +5511,8 @@ for (const id of ['host','port','api_type','access_id','password']) {
   });
 }
 </script>
+<script src="/document_library.js"></script>
+<script src="/service_activity.js"></script>
 </body>
 </html>
 """
@@ -5599,7 +5662,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_path = urllib.parse.urlparse(self.path)
         request_path = parsed_path.path.rstrip("/") or "/"
-        if request_path in {"/connection_monitor.js", "/response_renderer.js", "/pdf_prompt.js", "/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs", "/vendor/mermaid/mermaid.min.js"}:
+        if request_path in {"/service_activity.js", "/document_library.js", "/connection_monitor.js", "/response_renderer.js", "/pdf_prompt.js", "/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs", "/vendor/mermaid/mermaid.min.js"}:
             body = (APP_DIR / request_path.lstrip("/")).read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/javascript; charset=utf-8")
@@ -5657,6 +5720,49 @@ class RoutingHandler(BaseHTTPRequestHandler):
                     self.write_json({"ok": False, "error": "not found"}, HTTPStatus.NOT_FOUND)
             except (ValueError, RuntimeError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
+            return
+        if request_path == "/api/service/activity":
+            if not self.require_auth():
+                return
+            self.write_json(SERVICE_ACTIVITY.snapshot())
+            return
+        if request_path.startswith("/api/documents"):
+            if not self.require_auth():
+                return
+            try:
+                library = get_document_library()
+                query = urllib.parse.parse_qs(parsed_path.query)
+                if request_path == "/api/documents":
+                    self.write_json(library.page(int((query.get("page") or ["1"])[0])))
+                elif match := re.fullmatch(r"/api/documents/jobs/([0-9a-f]{32})", request_path):
+                    self.write_json(library.job(match[1]))
+                elif match := re.fullmatch(r"/api/documents/results/([0-9a-f]{32})(/download)?", request_path):
+                    result = library.result(match[1])
+                    if not match[2]:
+                        self.write_json(result)
+                    else:
+                        body = result["result"]["text"].encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.send_header("Content-Disposition", f'attachment; filename="{match[1]}.txt"')
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(body)
+                elif match := re.fullmatch(r"/api/documents/uploads/([0-9a-f]{32})", request_path):
+                    source = library.source(match[1])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(source["name"], safe=""))
+                    self.send_header("Content-Length", str(len(source["content"])))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(source["content"])
+                else:
+                    self.write_json({"ok": False, "error": "잘못된 문서 경로입니다."}, 404)
+            except (ValueError, OSError) as exc:
+                self.write_json({"ok": False, "error": str(exc)}, 400)
             return
         if request_path == "/api/telegram":
             if not self.require_auth():
@@ -5727,6 +5833,19 @@ class RoutingHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            if urllib.parse.urlparse(self.path).path.rstrip("/") == "/api/documents/jobs":
+                if not self.require_auth():
+                    return
+                origin = self.headers.get("Origin")
+                if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
+                    self.write_json({"ok": False, "error": "허용되지 않은 요청 출처입니다."}, 403)
+                    return
+                if int(self.headers.get("Content-Length") or 0) > 28 * 1024 * 1024:
+                    self.close_connection = True
+                    self.write_json({"ok": False, "error": "파일은 최대 20MiB입니다."}, 413)
+                    return
+                self.write_json(get_document_library().submit(self.read_json()), 202)
+                return
             payload = self.read_json()
             request_path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
             numbered_generate = re.fullmatch(

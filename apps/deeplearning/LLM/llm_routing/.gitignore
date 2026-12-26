@@ -25,3 +25,5 @@ telegram_state.messages_archive/
 .telegram-*
 
 *_photos/
+
+document_library_data/

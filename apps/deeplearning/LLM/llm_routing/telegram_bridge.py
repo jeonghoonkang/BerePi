@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from pdf_summary import RoutingRequest, error_detail
 from photo_memory import PhotoMemory, search_query
+from service_activity import activity_payload
 from telegram_history import TelegramHistory
 from attachment_inputs import MAX_BYTES
 from memory_commands import is_memory_command, RECALL_COMMANDS, REMEMBER_COMMAND
@@ -752,6 +753,7 @@ class TelegramBridge:
             for key in ('target_id', 'model'):
                 if config[key]:
                     payload[key] = config[key]
+            payload = activity_payload(payload, feature='image_ocr', stage='사진 기억 OCR')
             result = self.route(payload)
             ocr = str(result.get('response') or '').strip()
             if result.get('ok') is False or result.get('error') or not ocr:

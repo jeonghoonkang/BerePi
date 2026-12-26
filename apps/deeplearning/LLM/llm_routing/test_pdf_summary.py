@@ -122,6 +122,17 @@ class PDFSummaryTests(unittest.TestCase):
         self.assertIn('TimeoutError', detail)
         self.assertNotIn('private-value', detail)
 
+    def test_document_extraction_preserves_every_range_without_lossy_summary(self):
+        payload = pdf_summary.RoutingRequest(self.payload(21))
+        payload.document_task = 'extract'
+        generate = Mock(side_effect=[{'response': 'amount: 123'}, {'response': 'amount: 456'}])
+        result, _ = self.summarize(payload, generate)
+        self.assertEqual(generate.call_count, 2)
+        self.assertIn('amount: 123', result['response'])
+        self.assertIn('amount: 456', result['response'])
+        self.assertIn('정보 추출', result['response'])
+        self.assertTrue(result['pdf_summary']['complete'])
+
     def test_boundaries_20_21_40_41(self):
         for count, expected in ((20, None), (21, [(1, 20), (21, 21)]),
                                 (40, [(1, 20), (21, 40)]), (41, [(1, 20), (21, 40), (41, 41)])):
