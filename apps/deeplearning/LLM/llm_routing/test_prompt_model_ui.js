@@ -20,6 +20,7 @@ function setup() {
     {id:'spark', host:'192.168.1.20', port:26000, model:'qwen3.8-flash-next:125b-a6b-q4_K_M'},
   ];
   const context = vm.createContext({
+    resolveStoredDocumentFiles:async payload=>payload,
     document: {getElementById(id) {
       return elements[id] ||= {value:'', textContent:'', innerHTML:'', disabled:false, checked:id === 'image_continue', options:[{textContent:'Mac'}], selectedIndex:0, focus() {}, addEventListener() {}};
     }, querySelectorAll:() => []},

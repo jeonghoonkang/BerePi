@@ -200,6 +200,40 @@ class DocumentLibraryTests(unittest.TestCase):
         self.assertEqual(self.library.result(identifier)['result']['text'], 'existing')
         self.assertTrue(self.library.source(identifier)['content'])
 
+    def test_filename_reuse_unicode_duplicates_and_removed_original(self):
+        import unicodedata
+        name='출장보고서.hwpx'
+        first=self.finish('first', {'files':[{'name':unicodedata.normalize('NFD',name),'content_base64':base64.b64encode(b'one').decode()}]})
+        prompt=name+' 내용을 추출해 주세요'
+        files, ids=self.library.reuse(prompt)
+        self.assertEqual(ids,[first])
+        self.assertEqual(base64.b64decode(files[0]['content_base64']),b'one')
+        second=self.finish('second', {'files':[{'name':name,'content_base64':base64.b64encode(b'two').decode()}]})
+        with self.assertRaisesRegex(ValueError,'여러 개'): self.library.reuse(prompt)
+        self.assertEqual(self.library.reuse(prompt,[second])[1],[second])
+        self.library.delete(first,confirmed=True,mode='source')
+        self.library.delete(second,confirmed=True,mode='source')
+        with self.assertRaisesRegex(ValueError,'재.*업로드|다시 업로드'): self.library.reuse(prompt)
+
+    def test_admin_prompt_reuses_original_but_api_request_does_not(self):
+        self.finish('saved')
+        target=routing.LLMTarget(id='test',name='test',host='localhost',port=1)
+        handler=type('Handler',(),{'headers':{},'client_address':('test',0),'is_authenticated':lambda self:True})()
+        with patch.object(routing,'get_document_library',return_value=self.library), patch.object(routing,'choose_target',return_value=target), patch.object(routing,'prompt_failover_targets',return_value=[target]), patch.object(routing,'with_memory_context',side_effect=lambda body,path:body), patch.object(routing,'dispatch_prompt_to_target',return_value={'response':'done'}) as dispatch:
+            routing.route_prompt(handler,{'prompt':'document.txt의 내용을 추출'})
+            self.assertEqual(base64.b64decode(dispatch.call_args.args[1]['files'][0]['content_base64']),b'original text')
+            handler.is_authenticated=lambda:False
+            routing.route_prompt(handler,{'prompt':'document.txt 내용을 추출'})
+            self.assertNotIn('files',dispatch.call_args.args[1])
+        with self.assertRaisesRegex(ValueError,'업로드'): self.library.reuse('missing.txt 내용을 요약')
+
+    def test_reprocess_by_name_reuses_same_original_without_duplicate_upload(self):
+        first=self.finish('first')
+        identifier=self.submit({'instruction':'document.txt 다시 요약해 주세요','task':'summary'})
+        self.library._run(identifier,{'timeout':180})
+        self.assertEqual(self.library.page()['upload_count'],1)
+        self.assertEqual(self.library.result(identifier)['result']['source_id'],first)
+
     def test_interrupted_job_and_default_limits(self):
         identifier = self.submit()
         with patch('document_library.os.kill', side_effect=ProcessLookupError):

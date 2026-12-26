@@ -34,7 +34,7 @@ from cloud_gcp import GoogleAIStudioClient
 from image_generation import ImageGenerationClient
 from connection_status import probe_target, summarize_candidates
 from memory_commands import (
-    handle_memory_command, with_memory_context, memory_summary_batches, memory_summary_payload,
+    handle_memory_command, with_memory_context, memory_summary_batches, memory_summary_payload, latest_user_text,
 )
 from memory_management import memory_page, memory_action
 from telegram_bridge import TelegramBridge
@@ -2109,6 +2109,12 @@ def route_prompt(
         if local["memory"].get("requires_summary"):
             return summarize_memory_response(handler, payload, local, selected_target)
         return local
+    if type(payload) is dict and not payload.get('files') and not payload.get('images') and callable(getattr(handler, 'is_authenticated', None)) and handler.is_authenticated():
+        library = get_document_library()
+        if library.resolve(latest_user_text(payload))['groups'] or payload.get('stored_file_ids'):
+            files, _ = library.reuse(latest_user_text(payload), payload.get('stored_file_ids'))
+            payload = copy.copy(payload)
+            payload['files'] = files
     pdf_plan = plan_pdf_summary(payload)
     if pdf_plan:
         def generate_pdf_chunk(chunk):
@@ -3601,6 +3607,7 @@ INDEX_HTML = """<!doctype html>
   <section id="documents">
     <div class="panel">
       <h2>파일 요약·정보 추출</h2>
+      <p>저장 원본 재사용: 파일 선택을 비우고 요청 내용에 파일명을 입력하세요. 같은 이름이 여러 개면 사용할 원본을 선택합니다.</p>
       <p>PDF·HWPX·이미지·UTF-8 텍스트 파일을 업로드해 요약하거나 원하는 정보를 추출합니다. 파일당 최대 20MiB입니다. 스캔 PDF·이미지에는 비전 모델이 필요합니다.</p>
       <div class="form-grid">
         <label>파일<input id="doc_file" type="file" accept=".pdf,.hwpx,.png,.jpg,.jpeg,.gif,.webp,.txt,.md,.csv,.json,.log,.yaml,.yml"></label>
@@ -5295,6 +5302,7 @@ async function sendPrompt() {
   setAnswer('');
   document.getElementById('test_result').textContent = 'Running...';
   try {
+    payload = await resolveStoredDocumentFiles(payload);
     let data = await sendPromptPages('/api/generate', payload);
     if (data.memory?.confirmation_required) {
       setAnswer(data.response || '삭제 대상을 확인해 주세요.');
@@ -5523,6 +5531,7 @@ for (const id of ['host','port','api_type','access_id','password']) {
   });
 }
 </script>
+<script src="/stored_documents.js"></script>
 <script src="/document_library.js"></script>
 <script src="/service_activity.js"></script>
 </body>
@@ -5674,7 +5683,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_path = urllib.parse.urlparse(self.path)
         request_path = parsed_path.path.rstrip("/") or "/"
-        if request_path in {"/service_activity.js", "/document_library.js", "/connection_monitor.js", "/response_renderer.js", "/pdf_prompt.js", "/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs", "/vendor/mermaid/mermaid.min.js"}:
+        if request_path in {"/stored_documents.js", "/service_activity.js", "/document_library.js", "/connection_monitor.js", "/response_renderer.js", "/pdf_prompt.js", "/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs", "/vendor/mermaid/mermaid.min.js"}:
             body = (APP_DIR / request_path.lstrip("/")).read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/javascript; charset=utf-8")
@@ -5845,6 +5854,14 @@ class RoutingHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            if urllib.parse.urlparse(self.path).path == "/api/documents/resolve":
+                if not self.require_auth(): return
+                if int(self.headers.get('Content-Length') or 0)>65536:
+                    self.close_connection = True
+                    self.write_json({'ok':False,'error':'프롬프트가 너무 큽니다.'},413)
+                    return
+                self.write_json(get_document_library().resolve(self.read_json().get('prompt','')))
+                return
             document_delete = re.fullmatch(r"/api/documents/results/([0-9a-f]{32})/delete", urllib.parse.urlparse(self.path).path.rstrip("/"))
             if document_delete:
                 if not self.require_auth():

@@ -69,15 +69,17 @@ async function submitDocument() {
   button.disabled = true;
   try {
     const file = document.getElementById('doc_file').files[0];
-    if (!file || !file.size || file.size > 20*1024*1024) throw new Error('비어 있지 않은 20MiB 이하 파일 하나를 선택하세요.');
+    if (file && (!file.size || file.size > 20*1024*1024)) throw new Error('비어 있지 않은 20MiB 이하 파일 하나를 선택하세요.');
     const task = document.getElementById('doc_task').value;
     const instruction = document.getElementById('doc_instruction').value.trim();
     if (task === 'extract' && !instruction) throw new Error('추출할 항목을 입력하세요.');
     documentStatus('파일을 업로드하고 있습니다.');
-    const payload = {task, instruction, target_id:document.getElementById('doc_target').value,
+    let payload = {task, instruction, target_id:document.getElementById('doc_target').value,
       model:document.getElementById('doc_model').value.trim(), timeout:Number(document.getElementById('doc_timeout').value),
-      files:[{name:file.name, content_base64:await promptFileBase64(file)}]};
+      files:file ? [{name:file.name, content_base64:await promptFileBase64(file)}] : []};
+    if (!file) payload = await resolveStoredDocumentFiles(payload);
     const data = await api('/api/documents/jobs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    if (file && document.getElementById('doc_file').files[0]===file) document.getElementById('doc_file').value='';
     localStorage.setItem('llmRoutingDocumentJob', data.job.id);
     await watchDocumentJob(data.job.id);
   } catch (error) { documentStatus(error.message || String(error)); }

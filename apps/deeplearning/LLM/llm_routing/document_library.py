@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -93,6 +94,52 @@ class DocumentLibrary:
     def _public_job(job):
         return {key: value for key, value in job.items() if key not in {'pid'}}
 
+    def resolve(self, prompt, selected=None):
+        text = unicodedata.normalize('NFC', str(prompt))
+        with self._guard():
+            data = self._load()
+            names = {}
+            for row in [*data['jobs'], *data['results'], *data['sources']]:
+                name = unicodedata.normalize('NFC', row['name'])
+                if re.search(r'(?<![\w])'+re.escape(name)+r'(?![A-Za-z0-9_.-])', text):
+                    names[name] = True
+            for match in re.finditer(r'([^\s\"<>]+\.(?:pdf|hwpx|png|jpe?g|gif|webp|txt|md|csv|json|log|yaml|yml))(?![A-Za-z0-9_.-])', text, re.I):
+                token = match.group(1).strip("'()[]")
+                if not any(name.endswith(token) for name in names):
+                    names[token] = True
+            groups = []
+            for name in sorted(names):
+                candidates = [dict(row) for row in data['sources'] if unicodedata.normalize('NFC', row['name'])==name
+                              and (self.sources/(row['id']+'.bin')).exists()]
+                groups.append({'name':name, 'candidates':candidates})
+            return {'ok':True, 'groups':groups}
+
+    def reuse(self, prompt, selected=None):
+        groups = self.resolve(prompt)['groups']
+        selected = selected or []
+        if not isinstance(selected, list) or len(selected)>10:
+            raise ValueError('저장 원본 선택은 최대 10개입니다.')
+        for identifier in selected: self._id(identifier)
+        files, used = [], []
+        for group in groups:
+            candidates = group['candidates']
+            if not candidates:
+                raise ValueError(group['name']+': 원본이 삭제되었습니다. 파일을 다시 업로드하세요.')
+            matches = [row for row in candidates if row['id'] in selected]
+            if len(candidates)>1 and len(matches)!=1:
+                raise ValueError(group['name']+': 동명 파일이 여러 개입니다. 사용할 원본을 선택하세요.')
+            row = matches[0] if matches else candidates[0]
+            try:
+                source = self.source(row['id'])
+            except (ValueError, OSError) as exc:
+                raise ValueError(group['name']+': 원본을 사용할 수 없습니다. 파일을 다시 업로드하세요.') from exc
+            files.append({'name':source['name'], 'content_base64':base64.b64encode(source['content']).decode()})
+            used.append(row['id'])
+        if set(selected)-set(used):
+            raise ValueError('프롬프트 파일명과 선택한 원본이 일치하지 않습니다.')
+        decode_files(files)
+        return files, used
+
     def submit(self, payload):
         task = payload.get('task', 'summary')
         if task not in {'summary', 'extract'}:
@@ -103,6 +150,10 @@ class DocumentLibrary:
         if task == 'extract' and not instruction:
             raise ValueError('추출할 항목을 입력하세요. 예: 날짜, 담당자, 금액을 표로 정리')
         files = payload.get('files')
+        reuse_id = None
+        if not files:
+            files, used = self.reuse(instruction, payload.get('stored_file_ids'))
+            reuse_id = used[0] if len(used)==1 else None
         if not isinstance(files, list) or len(files) != 1:
             raise ValueError('한 번에 파일 하나를 선택하세요.')
         _, name, content = decode_files(files)[0]
@@ -125,23 +176,27 @@ class DocumentLibrary:
             if len(active) >= 4:
                 raise ValueError('처리 중인 문서가 많습니다. 완료 후 다시 시도하세요.')
             pinned = {job['source_id'] for job in active}
-            while sum(row['bytes'] for row in data['sources']) + len(content) > self.upload_limit:
+            if reuse_id and not any(row['id']==reuse_id for row in data['sources']):
+                raise ValueError('원본이 삭제되었습니다. 다시 업로드하세요.')
+            while sum(row['bytes'] for row in data['sources']) + (0 if reuse_id else len(content)) > self.upload_limit:
                 old = next((row for row in data['sources'] if row['id'] not in pinned), None)
                 if old is None:
                     raise ValueError('처리 중인 원본이 보관 한도를 사용하고 있습니다. 잠시 후 다시 시도하세요.')
                 data['sources'].remove(old)
                 data['pruned_uploads'] += 1
             path = self.sources/(identifier + '.bin')
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
+            if not reuse_id:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
             source = {'id': identifier, 'name': name, 'bytes': len(content), 'created_at': time.time()}
-            job = {'id': identifier, 'source_id': identifier, 'name': name, 'task': task,
+            job = {'id': identifier, 'source_id': reuse_id or identifier, 'name': name, 'task': task,
                    'instruction': instruction, 'status': 'queued', 'progress': '처리 대기', 'error': '',
                    'created_at': source['created_at'], 'pid': os.getpid()}
-            data['sources'].append(source)
+            if not reuse_id:
+                data['sources'].append(source)
             waiting = [row for row in data['jobs'] if row['status'] in {'queued', 'running'}]
             finished = [row for row in data['jobs'] if row['status'] not in {'queued', 'running'}]
             data['jobs'] = [*finished[-(999-len(waiting)):], *waiting, job]
@@ -178,7 +233,7 @@ class DocumentLibrary:
         try:
             self._update_job(identifier, status='running', started_at=started_at, progress='파일 내용을 읽고 있습니다.')
             job = self.job(identifier)['job']
-            source = self.source(identifier)
+            source = self.source(job['source_id'])
             prompt = ('첨부 파일 전체의 핵심 내용과 주요 수치·결론을 한국어로 요약하세요.' if job['task'] == 'summary'
                       else '첨부 파일에서 다음 요청에 해당하는 정보를 추출하세요. 찾을 수 없는 항목은 없다고 표시하고 추측하지 마세요.')
             prompt += '\n사용자 요청: ' + job['instruction']
