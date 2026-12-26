@@ -110,3 +110,11 @@ test('source-only deletion retains displayed TXT and saved job',async()=>{
  assert.equal(h.element('doc_result').textContent,'preserved answer');
  assert.equal(h.saved.get('llmRoutingDocumentJob'),h.id);
 });
+
+test('saved results show start end elapsed and model-to-GPU mappings',async()=>{
+ const h=setup();h.page.items=[{id:h.id,source_id:h.id,name:'file',task:'summary',created_at:1020,started_at:1000,finished_at:1015,duration_seconds:15,
+ model_usage:[{model:'model-a',gpu:'GPU 0: 5090',gpu_basis:'configured',host:'192.0.2.1',port:8082},{model:'model-b',gpu:'GPU 1: 4090',gpu_basis:'configured',host:'192.0.2.2',port:8082}]}];
+ await h.context.loadDocumentPage();const html=h.element('doc_rows').innerHTML;
+ assert.match(html,/15\.0초/);assert.match(html,/model-a → GPU 0: 5090/);assert.match(html,/model-b → GPU 1: 4090/);
+ assert.doesNotMatch(html,/미기록/);
+});

@@ -173,8 +173,10 @@ class DocumentLibrary:
                 self._save(data)
 
     def _run(self, identifier, options):
+        started_at, started_clock = time.time(), time.monotonic()
+        executions = []
         try:
-            self._update_job(identifier, status='running', progress='파일 내용을 읽고 있습니다.')
+            self._update_job(identifier, status='running', started_at=started_at, progress='파일 내용을 읽고 있습니다.')
             job = self.job(identifier)['job']
             source = self.source(identifier)
             prompt = ('첨부 파일 전체의 핵심 내용과 주요 수치·결론을 한국어로 요약하세요.' if job['task'] == 'summary'
@@ -189,14 +191,30 @@ class DocumentLibrary:
             body = activity_payload(body, feature='document_extract' if job['task']=='extract' else 'document_summary', stage='파일 전처리·모델 호출')
             body.document_task = job['task']
             body.progress = lambda text: self._update_job(identifier, progress=text)
-            result = self.route(body)
+            def observe(entry):
+                keys = ('model', 'gpu', 'host', 'port', 'gpu_basis')
+                if not any(all(item.get(key)==entry.get(key) for key in keys) for item in executions):
+                    executions.append(dict(entry))
+                    self._update_job(identifier, model_usage=list(executions))
+            body.execution_observer = observe
+            result = dict(self.route(body))
+            if not executions:
+                target = result.get('llm_dispatch_target') or {}
+                executions.append({'model': result.get('model') or target.get('model') or '',
+                    'gpu': target.get('selected_gpu_device') or result.get('selected_gpu_label') or '',
+                    'gpu_basis': 'configured' if target.get('selected_gpu') or target.get('selected_gpu_label') else 'server-auto' if target else 'unknown',
+                    'host': result.get('target_host') or target.get('target_host') or '',
+                    'port': result.get('target_port') or target.get('target_port') or ''})
+            result['execution'] = {'started_at': started_at, 'finished_at': time.time(),
+                'duration_seconds': max(0, time.monotonic()-started_clock), 'model_usage': list(executions)}
             text = str(result.get('response') or '').strip()
             if result.get('ok') is False or result.get('error') or not text:
                 raise RuntimeError(str(result.get('error') or '빈 문서 처리 응답입니다.'))
             partial = result.get('pdf_summary', {}).get('complete') is False
             self._store_result(identifier, text, result, partial)
         except Exception as exc:
-            self._update_job(identifier, status='error', error=error_detail(exc), progress='처리에 실패했습니다.')
+            self._update_job(identifier, status='error', error=error_detail(exc), progress='처리에 실패했습니다.',
+                finished_at=time.time(), duration_seconds=max(0, time.monotonic()-started_clock), model_usage=list(executions))
 
     def _store_result(self, identifier, text, result, partial=False):
         content = text.encode('utf-8')
@@ -223,11 +241,12 @@ class DocumentLibrary:
                     offset = end
                 entry = {'id': identifier, 'source_id': job['source_id'], 'name': job['name'], 'task': job['task'],
                     'instruction': job['instruction'], 'created_at': time.time(), 'bytes': len(content), 'chunks': chunks,
-                    'model': result.get('model', ''), 'partial': partial}
+                    'model': result.get('model', ''), 'partial': partial, **result.get('execution', {})}
                 data['results'].append(entry)
                 while len(data['results']) > self.result_limit or sum(row['bytes'] for row in data['results']) > self.text_limit:
                     data['results'].pop(0)
                     data['pruned_results'] += 1
+                job.update(**result.get('execution', {}))
                 job.update(status='partial' if partial else 'done', progress='일부 완료: 최종 통합 실패' if partial else '처리 완료', result_id=identifier)
                 self._save(data)
             except Exception:

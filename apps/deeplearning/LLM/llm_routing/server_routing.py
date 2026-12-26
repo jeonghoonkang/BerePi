@@ -1698,6 +1698,7 @@ def reserve_model_dispatch(target: LLMTarget, requested_timeout: int) -> tuple[i
 
 
 def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> dict[str, Any]:
+    execution_observer = getattr(payload, "execution_observer", None)
     payload = prepare_attachments(payload)
     requested_timeout = int(payload.get("timeout") or DEFAULT_TIMEOUT_SECONDS)
     effective_timeout, model_dispatch_attempt = reserve_model_dispatch(
@@ -1712,6 +1713,17 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
         metric.queue_state = queue_state_text(metric.active_requests, metric.pending_queue)
         store_metric(target.id, metric)
 
+    def record_model_start(model):
+        SERVICE_ACTIVITY.backend(model)
+        if execution_observer:
+            try:
+                execution_observer({'model': model or target.model, 'target_name': target.name,
+                    'host': target.host, 'port': target.port, 'gpu': selected_gpu_device(target),
+                    'gpu_basis': 'configured' if target.selected_gpu or target.selected_gpu_label else 'server-auto',
+                    'started_at': time.time()})
+            except Exception:
+                pass
+
     started = time.time()
     requested_model = str(payload.get("model") or target.model or "").strip()
     dispatched_model = target.model
@@ -1724,13 +1736,13 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             # The selected route owns the Bedrock model. Ignore a model name
             # left in a legacy Ollama/OpenAI request.
             bedrock_payload["model"] = target.model
-            SERVICE_ACTIVITY.backend(target.model)
+            record_model_start(target.model)
             normalized = BedrockClient().converse(bedrock_payload, effective_timeout)
         elif target.api_type == "google_ai_studio":
             gcp_payload = dict(payload)
             gcp_payload["model"] = target.model
             gcp_client = GoogleAIStudioClient()
-            SERVICE_ACTIVITY.backend(target.model)
+            record_model_start(target.model)
             normalized = gcp_client.generate(gcp_payload, effective_timeout)
             normalized["base_url"] = gcp_client.base_url
             normalized["endpoint_url"] = gcp_client.endpoint_url
@@ -1743,7 +1755,7 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             if dispatched_model:
                 backend_request["model"] = dispatched_model
             url, backend_payload = build_backend_payload(target, backend_request, attachments_prepared=True)
-            SERVICE_ACTIVITY.backend(dispatched_model)
+            record_model_start(dispatched_model)
             data = request_json(
                 url,
                 backend_payload,
@@ -3608,7 +3620,7 @@ INDEX_HTML = """<!doctype html>
       <p>최근 1,000건까지, TXT 파일당 최대 2MiB·전체 500MiB를 보관합니다. 한도를 넘으면 오래된 결과부터 정리합니다. 업로드 원본은 총 10GiB 한도에서 오래된 파일부터 삭제합니다. 처리 중인 원본은 보호합니다.</p>
       <div id="doc_storage" class="history-paths"></div>
       <div class="test-toolbar"><button id="doc_prev" onclick="loadDocumentPage(docPage-1)">이전</button><span id="doc_page"></span><button id="doc_next" onclick="loadDocumentPage(docPage+1)">다음</button></div>
-      <div style="overflow:auto"><table><thead><tr><th>파일</th><th>작업</th><th>저장 시각</th><th>결과·원본</th></tr></thead><tbody id="doc_rows"></tbody></table></div>
+      <div style="overflow:auto"><table><thead><tr><th>파일</th><th>작업</th><th>저장 시각</th><th>실행 시작</th><th>실행 종료</th><th>소요 시간</th><th>사용 모델</th><th>GPU·서버</th><th>결과·원본</th></tr></thead><tbody id="doc_rows"></tbody></table></div>
       <h3>진행 중·실패 작업</h3><div id="doc_jobs"></div>
     </div>
   </section>

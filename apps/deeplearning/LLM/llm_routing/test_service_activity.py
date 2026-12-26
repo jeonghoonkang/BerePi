@@ -108,7 +108,9 @@ class ServiceActivityTests(unittest.TestCase):
         self.assertEqual(self.activity.snapshot()['recent'][0]['status'], 'done')
 
     def test_worker_tracks_model_resolved_by_real_backend_dispatch(self):
-        job = routing.PromptJob(self.target, {'prompt':'test', 'model':'actual-model'}, 'client')
+        body = activity_payload({'prompt':'test', 'model':'actual-model'})
+        body.execution_observer = Mock()
+        job = routing.PromptJob(self.target, body, 'client')
         self.activity.queue(job.activity_id, self.target, job.payload, job.client, 'GPU 0')
         q = Mock()
         q.get.side_effect = [job, SystemExit]
@@ -123,6 +125,9 @@ class ServiceActivityTests(unittest.TestCase):
             with self.assertRaises(SystemExit): routing.target_worker(self.target.id, q)
         self.assertIsNone(job.error)
         self.assertEqual(self.activity.snapshot()['recent'][0]['model'], 'actual-model')
+        body.execution_observer.assert_called_once()
+        self.assertEqual(body.execution_observer.call_args.args[0]['model'], 'actual-model')
+        self.assertEqual(body.execution_observer.call_args.args[0]['gpu_basis'], 'configured')
 
     def test_activity_endpoint_requires_admin_even_with_api_auth(self):
         server = ThreadingHTTPServer(('127.0.0.1',0), routing.RoutingHandler)

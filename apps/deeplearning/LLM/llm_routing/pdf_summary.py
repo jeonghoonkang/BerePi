@@ -130,6 +130,9 @@ def summarize_pdf(payload: dict[str, Any], documents: list[dict[str, Any]],
         nonlocal total_dispatches, last_result
         try:
             body = activity_payload(body, feature=getattr(payload, 'activity_feature', '') or 'pdf_summary', stage=label)
+            observer = getattr(payload, 'execution_observer', None)
+            if observer:
+                body.execution_observer = observer
             result = generate(body)
             if not isinstance(result, dict) or result.get('ok') is False or result.get('error'):
                 raise RuntimeError(str(result.get('error') if isinstance(result, dict) else '잘못된 LLM 응답'))

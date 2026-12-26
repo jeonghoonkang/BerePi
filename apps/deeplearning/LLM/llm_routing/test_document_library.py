@@ -51,6 +51,24 @@ class DocumentLibraryTests(unittest.TestCase):
         self.assertEqual(restarted.source(identifier)['content'], b'original text')
         self.assertTrue(all(path.stat().st_mode & 0o077 == 0 for path in self.library.texts.iterdir()))
 
+    def test_execution_times_and_multiple_model_gpu_pairs_persist(self):
+        def route(body):
+            first = {'model':'model-a', 'gpu':'GPU 0: 5090', 'gpu_basis':'configured', 'host':'192.0.2.1', 'port':8082}
+            second = {'model':'model-b', 'gpu':'GPU 1: 4090', 'gpu_basis':'configured', 'host':'192.0.2.2', 'port':8082}
+            body.execution_observer(first)
+            body.execution_observer(second)
+            body.execution_observer(first)
+            return {'response':'final result', 'model':'model-b'}
+        self.route.side_effect = route
+        identifier = self.submit()
+        self.library._run(identifier, {})
+        row = DocumentLibrary(self.root, Mock()).result(identifier)['result']
+        self.assertGreater(row['started_at'], 0)
+        self.assertGreaterEqual(row['finished_at'], row['started_at'])
+        self.assertGreaterEqual(row['duration_seconds'], 0)
+        self.assertEqual([item['model'] for item in row['model_usage']], ['model-a','model-b'])
+        self.assertEqual(row['model_usage'][1]['gpu'], 'GPU 1: 4090')
+
     def test_utf8_split_and_reconstruction(self):
         text = '한글🙂\n' * 15
         row = self.library.result(self.finish(text))['result']

@@ -2,6 +2,8 @@ let docPage = 1;
 let docWatchTimer = null;
 let docResultSequence = 0;
 const docSize = bytes => `${(Number(bytes || 0)/1048576).toFixed(2)} MiB`;
+const docDate = value => value ? new Date(Number(value)*1000).toLocaleString() : '미기록';
+const docDuration = value => value == null ? '미기록' : `${Math.floor(Number(value)/3600)}시간 ${Math.floor(Number(value)%3600/60)}분 ${(Number(value)%60).toFixed(1)}초`;
 function documentStatus(text) { document.getElementById('doc_status').textContent = text; }
 async function loadDocumentPage(page = 1) {
   try {
@@ -13,8 +15,11 @@ async function loadDocumentPage(page = 1) {
     document.getElementById('doc_storage').textContent = `결과 TXT ${docSize(data.text_bytes)} / ${docSize(data.text_limit)} · 파일당 최대 ${docSize(data.chunk_limit)} · 원본 ${data.upload_count}개, ${docSize(data.upload_bytes)} / ${docSize(data.upload_limit)} · 자동 정리 원본 ${data.pruned_uploads}개 / 결과 ${data.pruned_results}건`;
     document.getElementById('doc_rows').innerHTML = data.items.map(row => {
       if (!/^[0-9a-f]{32}$/.test(row.id) || !/^[0-9a-f]{32}$/.test(row.source_id)) return '';
-      return `<tr><td>${esc(row.name)}${row.partial ? ' · 최종 통합 미완료' : ''}</td><td>${row.task === 'extract' ? '정보 추출' : '요약'}</td><td>${esc(new Date(row.created_at*1000).toLocaleString())}</td><td><button onclick="openDocumentResult('${row.id}')">보기</button> <button class="danger" onclick="deleteDocumentResult('${row.id}')">전체 삭제</button> <button ${row.source_available?'':'disabled'} onclick="deleteDocumentResult('${row.id}', 'source')">원본만 삭제</button> <a href="/api/documents/results/${row.id}/download">TXT 다운로드</a> ${row.source_available ? `<a href="/api/documents/uploads/${row.source_id}">원본 다운로드</a>` : '원본 자동 정리됨'}</td></tr>`;
-    }).join('') || '<tr><td colspan="4">저장된 결과가 없습니다.</td></tr>';
+      const usage = row.model_usage || [{model:row.model}];
+      const models = [...new Set(usage.map(item=>item.model).filter(Boolean))].map(esc).join('<br>') || '미기록';
+      const gpus = row.model_usage?.length ? [...new Set(usage.map(item=>`${item.model ? item.model+' → ' : ''}${item.gpu_basis==='configured' ? (item.gpu || 'GPU 미기록') : item.gpu_basis==='server-auto' ? '서버 자동 선택'+(item.gpu ? ' ('+item.gpu+')' : '') : 'GPU 미기록'}${item.host ? ' · '+item.host+(item.port ? ':'+item.port : '') : ''}`))].map(esc).join('<br>') : '미기록';
+      return `<tr><td>${esc(row.name)}${row.partial ? ' · 최종 통합 미완료' : ''}</td><td>${row.task === 'extract' ? '정보 추출' : '요약'}</td><td>${esc(docDate(row.created_at))}</td><td>${esc(docDate(row.started_at))}</td><td>${esc(docDate(row.finished_at))}</td><td>${esc(docDuration(row.duration_seconds))}</td><td>${models}</td><td>${gpus || '미기록'}</td><td><button onclick="openDocumentResult('${row.id}')">보기</button> <button class="danger" onclick="deleteDocumentResult('${row.id}')">전체 삭제</button> <button ${row.source_available?'':'disabled'} onclick="deleteDocumentResult('${row.id}', 'source')">원본만 삭제</button> <a href="/api/documents/results/${row.id}/download">TXT 다운로드</a> ${row.source_available ? `<a href="/api/documents/uploads/${row.source_id}">원본 다운로드</a>` : '원본 자동 정리됨'}</td></tr>`;
+    }).join('') || '<tr><td colspan="9">저장된 결과가 없습니다.</td></tr>';
     document.getElementById('doc_jobs').innerHTML = data.jobs.map(job => /^[0-9a-f]{32}$/.test(job.id) ? `<div><button onclick="watchDocumentJob('${job.id}')">상태 보기</button> ${esc(job.name)} · ${esc(job.status)} · ${esc(job.error || job.progress)}</div>` : '').join('') || '진행 중이거나 실패한 작업이 없습니다.';
     return data;
   } catch (error) { documentStatus(error.message || String(error)); }
