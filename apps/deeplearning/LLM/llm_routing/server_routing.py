@@ -3620,7 +3620,7 @@ INDEX_HTML = """<!doctype html>
       <div class="test-toolbar"><button id="doc_submit" class="primary" onclick="submitDocument()">업로드·처리 시작</button><button onclick="loadDocumentLibrary()">새로고침</button></div>
       <div id="doc_status" role="status" aria-live="polite"></div>
       <pre id="doc_progress" style="white-space:pre-wrap"></pre>
-      <h3>처리 결과</h3><pre id="doc_result" style="white-space:pre-wrap;max-height:600px;overflow:auto"></pre>
+      <h3>처리 결과 <small id="doc_result_finished" style="font-weight:normal;color:var(--muted)"></small></h3><pre id="doc_result" style="white-space:pre-wrap;max-height:600px;overflow:auto"></pre>
     </div>
     <div class="panel" style="margin-top:14px">
       <h3>저장된 요약·추출 결과</h3>

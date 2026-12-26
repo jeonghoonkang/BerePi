@@ -37,7 +37,10 @@ async function openDocumentResult(id) {
   const sequence = ++docResultSequence;
   try {
     const data = await api(`/api/documents/results/${id}`);
-    if (sequence === docResultSequence) document.getElementById('doc_result').textContent = data.result.text;
+    if (sequence === docResultSequence) {
+      document.getElementById('doc_result').textContent = data.result.text;
+      document.getElementById('doc_result_finished').textContent = `· 종료 시간: ${docDate(data.result.finished_at)}`;
+    }
   } catch (error) { if (sequence === docResultSequence) documentStatus(error.message || String(error)); }
 }
 let docWatchedId = '';
@@ -104,6 +107,7 @@ async function deleteDocumentResult(id, mode='all') {
     if (mode==='all') {
       ++docResultSequence;
       document.getElementById('doc_result').textContent = '';
+      document.getElementById('doc_result_finished').textContent = '';
     }
     await loadDocumentPage(docPage);
     documentStatus(data.message || '삭제했습니다.');
