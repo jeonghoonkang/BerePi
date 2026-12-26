@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 import attachment_inputs as attachments
 from service_activity import activity_payload
+from token_usage import output_tokens
 
 SUMMARY_INPUT_CHARS = 12_000
 FINAL_INPUT_CHARS = 16_000
@@ -111,6 +112,8 @@ def summarize_pdf(payload: dict[str, Any], documents: list[dict[str, Any]],
     context_files = [item for item in payload.get('files', []) if id(item) not in pdf_ids]
     notes: list[str] = []
     total_dispatches = 0
+    total_output_tokens = 0
+    output_tokens_known = True
     processed_pages = 0
     parts = 0
     last_result: dict[str, Any] = {}
@@ -127,7 +130,7 @@ def summarize_pdf(payload: dict[str, Any], documents: list[dict[str, Any]],
     notify('문서 분할 처리를 시작합니다.')
 
     def ask(body: dict[str, Any], label: str) -> str:
-        nonlocal total_dispatches, last_result
+        nonlocal total_dispatches, last_result, total_output_tokens, output_tokens_known
         try:
             body = activity_payload(body, feature=getattr(payload, 'activity_feature', '') or 'pdf_summary', stage=label)
             observer = getattr(payload, 'execution_observer', None)
@@ -146,6 +149,9 @@ def summarize_pdf(payload: dict[str, Any], documents: list[dict[str, Any]],
             failure.target = getattr(exc, 'target', None)
             failure.dispatch_count = getattr(exc, 'dispatch_count', 0)
             raise failure from exc
+        count = output_tokens(result)
+        output_tokens_known = output_tokens_known and count is not None
+        total_output_tokens += count or 0
         last_result = result
         total_dispatches += int(result.get('llm_dispatch_count', 1))
         return response
@@ -205,7 +211,7 @@ def summarize_pdf(payload: dict[str, Any], documents: list[dict[str, Any]],
     if extracting:
         notify('전체 구간의 정보 추출 완료. 원문 필드 보존을 위해 구간별 결과를 합쳐 회신합니다.')
         return {**last_result, 'response': f'PDF 정보 추출 ({processed_pages}페이지 · {parts}개 구간)\n\n' + '\n\n'.join(notes),
-                'llm_dispatch_count': total_dispatches, 'response_seconds': time.monotonic()-started,
+                'llm_dispatch_count': total_dispatches, 'pdf_output_tokens': total_output_tokens if output_tokens_known else None, 'response_seconds': time.monotonic()-started,
                 'pdf_summary': {'complete': True, 'pages': processed_pages, 'parts': parts, 'ranges': ranges}}
     reduce_notes()
     final_body = RoutingRequest(stage_payload(payload,
@@ -237,7 +243,7 @@ def summarize_pdf(payload: dict[str, Any], documents: list[dict[str, Any]],
                  + '\n\n'.join(notes) + '\n\n최종 오류:\n' + errors[-1])
         notify('최종 통합 실패. 완료된 구간 요약과 상세 오류를 회신합니다.')
     return {**last_result, 'response': f'PDF {"전체 요약" if complete else "구간 결과 (최종 통합 미완료)"} ({processed_pages}페이지 · {parts}개 구간)\n\n{final}',
-            'llm_dispatch_count': total_dispatches,
+            'llm_dispatch_count': total_dispatches, 'pdf_output_tokens': total_output_tokens if output_tokens_known else None,
             'response_seconds': time.monotonic() - started,
             'pdf_summary': {'complete': complete, 'final_attempts': attempt, 'errors': errors, 'pages': processed_pages, 'parts': parts,
                             'files': [{'name': doc['name'], 'pages': doc['pages']} for doc in documents],

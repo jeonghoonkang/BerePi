@@ -35,6 +35,18 @@ class DocumentLibraryTests(unittest.TestCase):
         self.assertEqual(self.library.job(identifier)['job']['status'], 'done')
         return identifier
 
+    def test_measured_output_tokens_persist_in_result_job_and_list(self):
+        for raw, expected in (({'usage':{'completion_tokens':1234}},1234),
+                              ({'eval_count':0},0), ({'usage':{'output_tokens':31}},31), ({},None)):
+            with self.subTest(raw=raw):
+                self.route.return_value = {'response':'answer', 'raw':raw}
+                identifier = self.submit()
+                self.library._run(identifier, {})
+                restarted = DocumentLibrary(self.root, Mock())
+                self.assertEqual(restarted.result(identifier)['result']['output_tokens'],expected)
+                self.assertEqual(restarted.job(identifier)['job']['output_tokens'],expected)
+                self.assertEqual(next(row for row in restarted.page()['items'] if row['id']==identifier)['output_tokens'],expected)
+
     def test_extraction_progress_and_restart(self):
         def route(body):
             self.assertFalse(body['use_memory'])

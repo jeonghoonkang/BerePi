@@ -3,6 +3,7 @@ let docWatchTimer = null;
 let docResultSequence = 0;
 const docSize = bytes => `${(Number(bytes || 0)/1048576).toFixed(2)} MiB`;
 const docDate = value => value ? new Date(Number(value)*1000).toLocaleString() : '미기록';
+const docTokens = value => Number.isInteger(value) && value >= 0 ? `${value.toLocaleString()} 토큰` : '미기록';
 const docDuration = value => value == null ? '미기록' : `${Math.floor(Number(value)/3600)}시간 ${Math.floor(Number(value)%3600/60)}분 ${(Number(value)%60).toFixed(1)}초`;
 function documentStatus(text) { document.getElementById('doc_status').textContent = text; }
 async function loadDocumentPage(page = 1) {
@@ -18,8 +19,8 @@ async function loadDocumentPage(page = 1) {
       const usage = row.model_usage || [{model:row.model}];
       const models = [...new Set(usage.map(item=>item.model).filter(Boolean))].map(esc).join('<br>') || '미기록';
       const gpus = row.model_usage?.length ? [...new Set(usage.map(item=>`${item.model ? item.model+' → ' : ''}${item.gpu_basis==='configured' ? (item.gpu || 'GPU 미기록') : item.gpu_basis==='server-auto' ? '서버 자동 선택'+(item.gpu ? ' ('+item.gpu+')' : '') : 'GPU 미기록'}${item.host ? ' · '+item.host+(item.port ? ':'+item.port : '') : ''}`))].map(esc).join('<br>') : '미기록';
-      return `<tr><td>${esc(row.name)}${row.partial ? ' · 최종 통합 미완료' : ''}</td><td>${row.task === 'extract' ? '정보 추출' : '요약'}</td><td>${esc(docDate(row.created_at))}</td><td>${esc(docDate(row.started_at))}</td><td>${esc(docDate(row.finished_at))}</td><td>${esc(docDuration(row.duration_seconds))}</td><td>${models}</td><td>${gpus || '미기록'}</td><td><button onclick="openDocumentResult('${row.id}')">보기</button> <button class="danger" onclick="deleteDocumentResult('${row.id}')">전체 삭제</button> <button ${row.source_available?'':'disabled'} onclick="deleteDocumentResult('${row.id}', 'source')">원본만 삭제</button> <a href="/api/documents/results/${row.id}/download">TXT 다운로드</a> ${row.source_available ? `<a href="/api/documents/uploads/${row.source_id}">원본 다운로드</a>` : '원본 자동 정리됨'}</td></tr>`;
-    }).join('') || '<tr><td colspan="9">저장된 결과가 없습니다.</td></tr>';
+      return `<tr><td>${esc(row.name)}${row.partial ? ' · 최종 통합 미완료' : ''}</td><td>${row.task === 'extract' ? '정보 추출' : '요약'}</td><td>${esc(docDate(row.created_at))}</td><td>${esc(docDate(row.started_at))}</td><td>${esc(docDate(row.finished_at))}</td><td>${esc(docDuration(row.duration_seconds))}</td><td>${esc(docTokens(row.output_tokens))}</td><td>${models}</td><td>${gpus || '미기록'}</td><td><button onclick="openDocumentResult('${row.id}')">보기</button> <button class="danger" onclick="deleteDocumentResult('${row.id}')">전체 삭제</button> <button ${row.source_available?'':'disabled'} onclick="deleteDocumentResult('${row.id}', 'source')">원본만 삭제</button> <a href="/api/documents/results/${row.id}/download">TXT 다운로드</a> ${row.source_available ? `<a href="/api/documents/uploads/${row.source_id}">원본 다운로드</a>` : '원본 자동 정리됨'}</td></tr>`;
+    }).join('') || '<tr><td colspan="10">저장된 결과가 없습니다.</td></tr>';
     document.getElementById('doc_jobs').innerHTML = data.jobs.map(job => /^[0-9a-f]{32}$/.test(job.id) ? `<div><button onclick="watchDocumentJob('${job.id}')">상태 보기</button> ${esc(job.name)} · ${esc(job.status)} · ${esc(job.error || job.progress)}</div>` : '').join('') || '진행 중이거나 실패한 작업이 없습니다.';
     return data;
   } catch (error) { documentStatus(error.message || String(error)); }
@@ -39,7 +40,7 @@ async function openDocumentResult(id) {
     const data = await api(`/api/documents/results/${id}`);
     if (sequence === docResultSequence) {
       document.getElementById('doc_result').textContent = data.result.text;
-      document.getElementById('doc_result_finished').textContent = `· 종료 시간: ${docDate(data.result.finished_at)}`;
+      document.getElementById('doc_result_finished').textContent = `· 종료 시간: ${docDate(data.result.finished_at)} · 출력 토큰: ${docTokens(data.result.output_tokens)}`;
     }
   } catch (error) { if (sequence === docResultSequence) documentStatus(error.message || String(error)); }
 }

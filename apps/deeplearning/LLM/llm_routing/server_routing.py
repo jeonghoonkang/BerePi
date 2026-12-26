@@ -3627,7 +3627,7 @@ INDEX_HTML = """<!doctype html>
       <p>최근 1,000건까지, TXT 파일당 최대 2MiB·전체 500MiB를 보관합니다. 한도를 넘으면 오래된 결과부터 정리합니다. 업로드 원본은 총 10GiB 한도에서 오래된 파일부터 삭제합니다. 처리 중인 원본은 보호합니다.</p>
       <div id="doc_storage" class="history-paths"></div>
       <div class="test-toolbar"><button id="doc_prev" onclick="loadDocumentPage(docPage-1)">이전</button><span id="doc_page"></span><button id="doc_next" onclick="loadDocumentPage(docPage+1)">다음</button></div>
-      <div style="overflow:auto"><table><thead><tr><th>파일</th><th>작업</th><th>저장 시각</th><th>실행 시작</th><th>실행 종료</th><th>소요 시간</th><th>사용 모델</th><th>GPU·서버</th><th>결과·원본</th></tr></thead><tbody id="doc_rows"></tbody></table></div>
+      <div style="overflow:auto"><table><thead><tr><th>파일</th><th>작업</th><th>저장 시각</th><th>실행 시작</th><th>실행 종료</th><th>소요 시간</th><th>출력 토큰</th><th>사용 모델</th><th>GPU·서버</th><th>결과·원본</th></tr></thead><tbody id="doc_rows"></tbody></table></div>
       <h3>진행 중·실패 작업</h3><div id="doc_jobs"></div>
     </div>
   </section>

@@ -50,6 +50,15 @@ class PDFSummaryTests(unittest.TestCase):
         generate = generate or Mock(side_effect=lambda body: {'response': '결과 ' + str(len(self.commands)), 'llm_dispatch_count': 1})
         return pdf_summary.summarize_pdf(payload, pdf_summary.plan_pdf_summary(payload), generate), generate
 
+    def test_output_tokens_sum_chunks_and_final_and_preserve_unknown(self):
+        generate = Mock(return_value={'response':'summary','raw':{'usage':{'completion_tokens':10}}})
+        result, _ = self.summarize(self.payload(21), generate)
+        self.assertEqual(result['pdf_output_tokens'],30)
+        generate = Mock(side_effect=[{'response':'first','raw':{'eval_count':10}},
+                                     {'response':'second'}, {'response':'final','raw':{'eval_count':5}}])
+        result, _ = self.summarize(self.payload(21),generate)
+        self.assertIsNone(result['pdf_output_tokens'])
+
     def test_45_pages_are_processed_once_and_combined_with_original_request(self):
         payload = self.payload()
         original = copy.deepcopy(payload)

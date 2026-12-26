@@ -17,6 +17,7 @@ from pathlib import Path
 from attachment_inputs import decode_files
 from pdf_summary import RoutingRequest, error_detail
 from service_activity import activity_payload
+from token_usage import output_tokens
 
 
 class DocumentLibrary:
@@ -261,7 +262,8 @@ class DocumentLibrary:
                     'host': result.get('target_host') or target.get('target_host') or '',
                     'port': result.get('target_port') or target.get('target_port') or ''})
             result['execution'] = {'started_at': started_at, 'finished_at': time.time(),
-                'duration_seconds': max(0, time.monotonic()-started_clock), 'model_usage': list(executions)}
+                'duration_seconds': max(0, time.monotonic()-started_clock), 'model_usage': list(executions),
+                'output_tokens': result.get('pdf_output_tokens') if 'pdf_output_tokens' in result else output_tokens(result)}
             text = str(result.get('response') or '').strip()
             if result.get('ok') is False or result.get('error') or not text:
                 raise RuntimeError(str(result.get('error') or '빈 문서 처리 응답입니다.'))
