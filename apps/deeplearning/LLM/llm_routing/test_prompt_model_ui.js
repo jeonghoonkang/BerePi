@@ -681,6 +681,8 @@ test('memory photo links use each item owner and disappear after original deleti
   const item={user_id:'telegram:1&2',id:'photo',metadata:{kind:'photo_ocr'},original_bytes:20};
   h.context.renderMemoryPage({items:[item]});
   const html=h.get('memory_items').innerHTML;
+  assert.match(html,/사진 썸네일/);
+  assert.match(html,/OCR 선택/);
   assert.match(html,/data-preview-url=.*telegram%3A1%262/);
   assert.match(html,/download=1.*원본 다운로드/);
   h.context.renderMemoryPage({items:[{...item,original_bytes:null}]});

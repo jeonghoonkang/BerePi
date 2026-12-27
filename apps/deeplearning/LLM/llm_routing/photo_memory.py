@@ -162,6 +162,24 @@ class PhotoMemory:
             self._write(meta,json.dumps({'owner':owner,'image_id':image.name,'memory_id':item['id'],
                 'created_at':item['created_at'],'text_bytes':len(content)}).encode())
 
+    def delete_ocr(self, owner, memory_id):
+        with self._guard():
+            self._sync_owner(owner)
+            store = ExplicitMemoryStore(self.memory_path)
+            for path, row in self._records():
+                if row['owner'] != owner or row['memory_id'] != memory_id:
+                    continue
+                image = self.path(owner, row['image_id'])
+                if not image.is_file():
+                    self._remove((path, row))
+                    return
+                store.erase_ocr(owner, memory_id)
+                for text in image.parent.glob(image.name+'.*.txt'):
+                    text.unlink(missing_ok=True)
+                self._write(path, json.dumps(dict(row, text_bytes=0)).encode())
+                return
+            raise ValueError('사진 기억을 찾을 수 없습니다.')
+
     def discard(self, owner, image_id):
         with self._guard():
             image = self.path(owner,image_id)

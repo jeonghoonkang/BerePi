@@ -64,7 +64,7 @@ def handle_memory_command(payload: dict[str, Any], path: Path) -> dict[str, Any]
         memory = {"action": "remember", "id": memory_id, "persisted": True}
     elif recall:
         raw = text in RAW_RECALL_COMMANDS
-        items = store.list_for_user(owner, limit=None)
+        items = [row for row in store.list_for_user(owner, limit=None) if row["content"]]
         # Quote every line so saved text is rendered as data, including multiline tasks.
         blocks = [f"{i}. " + item["content"].replace("\n", "\n   ")
                   for i, item in enumerate(reversed(items), 1)]
@@ -155,6 +155,8 @@ def with_memory_context(payload: dict[str, Any], path: Path, *, limit: int = 20,
     for item in items:
         if remaining <= 0:
             break
+        if not item["content"]:
+            continue
         content = item["content"][:remaining]
         contents.append(content)
         remaining -= len(content)

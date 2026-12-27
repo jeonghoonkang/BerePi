@@ -14,6 +14,27 @@ class MemoryManagementTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "memory.sqlite3"
 
+    def test_filtered_content_deletion_preserves_photo(self):
+        from photo_memory import PhotoMemory
+        photos = PhotoMemory(self.path, chunk_bytes=8)
+        image = photos.save_image('a', b'\xff\xd8\xffimage')
+        mid = photos.remember('a', image, 'OCR content')
+        store = ExplicitMemoryStore(self.path)
+        for n in range(26):
+            tid = store.remember('b', str(n))
+        self.assertEqual(memory_page(self.path, '', browse=True, kind='photo')['items'][0]['id'], mid)
+        self.assertEqual(memory_page(self.path, '', browse=True, kind='text')['total_count'], 26)
+        body = dict(action='delete_selected_content', user_id='a', memory_id=mid)
+        with self.assertRaises(ValueError):
+            memory_action(self.path, body)
+        memory_action(self.path, dict(body, confirmed=True))
+        self.assertEqual(photos.search('a','content'), [])
+        self.assertEqual(photos.search('a','')[0]['content'], '')
+        self.assertTrue(photos.path('a',image).exists())
+        self.assertFalse(list(photos.root.glob('*/*.txt')))
+        memory_action(self.path, dict(body, confirmed=True, user_id='b', memory_id=tid))
+        self.assertEqual(memory_page(self.path, 'b')['total_count'],25)
+
     def test_admin_photo_preview_and_download(self):
         import http.client
         import threading

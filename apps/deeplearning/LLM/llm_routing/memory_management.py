@@ -11,12 +11,16 @@ from reliable_layer.memory import ExplicitMemoryStore
 MEMORY_PAGE_SIZE = 25
 
 
-def memory_page(path: Path, owner: str, page: int = 1, *, browse=False) -> dict[str, Any]:
+def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='all') -> dict[str, Any]:
     if not browse and not owner.strip():
         raise ValueError("기억 ID가 필요합니다.")
     store = ExplicitMemoryStore(path)
     snapshot = store.admin_snapshot(owner.strip() or None) if browse else store.snapshot_for_user(owner)
     items = snapshot.pop("items")
+    if kind not in ('all','photo','text'):
+        raise ValueError('잘못된 기억 필터입니다.')
+    if kind != 'all':
+        items = [item for item in items if (item['metadata'].get('kind') == 'photo_ocr') == (kind == 'photo')]
     pages = max(1, (len(items) + MEMORY_PAGE_SIZE - 1) // MEMORY_PAGE_SIZE)
     page = max(1, min(page, pages))
     offset = (page - 1) * MEMORY_PAGE_SIZE
@@ -51,6 +55,19 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if not owner:
         raise ValueError("기억 ID가 필요합니다.")
     action = str(payload.get("action") or "")
+    if action == "delete_selected_content":
+        if payload.get("confirmed") is not True:
+            raise ValueError("선택 삭제를 확인하세요.")
+        store = ExplicitMemoryStore(path)
+        mid = payload.get("memory_id")
+        item = next((row for row in store.list_for_user(owner, None) if row["id"] == mid), None)
+        if not item or item["metadata"].get("ocr_deleted"):
+            raise ValueError("삭제할 내용이 없습니다.")
+        if item["metadata"].get("kind") == "photo_ocr":
+            PhotoMemory(path).delete_ocr(owner, mid)
+        else:
+            store.delete(owner, mid)
+        return {"ok": True}
     if action == "delete_photo_original":
         if payload.get("confirmed") is not True:
             raise ValueError("사진 원본 삭제를 먼저 확인하세요.")

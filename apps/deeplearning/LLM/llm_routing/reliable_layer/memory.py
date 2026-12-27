@@ -213,6 +213,8 @@ class ExplicitMemoryStore:
     def _recover_deletions(self) -> None:
         for owner, intent_id, intent in self._documents("deletion"):
             changed = self._remove_documents(owner, intent["targets"])
+            if "photo_stub" in intent:
+                self._write_document("memory", owner, intent["targets"][0][1], intent["photo_stub"])
             changed.update(self._remove_documents(owner, [("deletion", intent_id)]))
             self._compact_files(changed, force=True)
 
@@ -222,6 +224,20 @@ class ExplicitMemoryStore:
         intent_id = uuid.uuid4().hex
         self._write_document("deletion", owner, intent_id, {"targets": targets})
         self._recover_deletions()
+
+    def erase_ocr(self, owner, memory_id):
+        with self._guard():
+            doc = next((row for _, key, row in self._documents("memory", owner)
+                        if key == memory_id and row["metadata"].get("kind") == "photo_ocr"), None)
+            if doc is None:
+                raise ValueError("사진 기억을 찾을 수 없습니다.")
+            doc["content"] = ""
+            doc["metadata"]["ocr_deleted"] = True
+            doc["updated_at"] = time.time()
+            # Recover the same photo ID even if replacement spans several shards.
+            self._write_document("deletion", owner, uuid.uuid4().hex, {
+                "targets": [("memory", memory_id)], "photo_stub": doc})
+            self._recover_deletions()
 
     def _migrate_legacy(self) -> None:
         """Keep the original tables until every original row is durably copied."""

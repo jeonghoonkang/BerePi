@@ -3697,6 +3697,11 @@ INDEX_HTML = """<!doctype html>
     </div>
     <div class="panel" style="margin-top:14px">
       <div class="history-page-toolbar">
+        <label>유형 <select id="memory_kind" onchange="loadMemoryPage(1)">
+          <option value="all">전체</option><option value="photo">사진</option><option value="text">텍스트</option>
+        </select></label>
+        <button class="memory-write" onclick="deleteMemorySelection()">선택한 TXT·OCR 삭제</button>
+        <span id="memory_selection_status" role="status"></span>
         <button id="memory_prev" onclick="loadMemoryPage(memoryPage - 1)" disabled>이전</button>
         <span id="memory_page_info" class="history-page-info">1 / 1 페이지</span>
         <button id="memory_next" onclick="loadMemoryPage(memoryPage + 1)" disabled>다음</button>
@@ -4429,13 +4434,15 @@ function memorySize(bytes) {
 }
 function memoryPhotoControls(item, owner) {
   const url = `/api/memories/photo?user_id=${encodeURIComponent(owner)}&memory_id=${encodeURIComponent(item.id)}`;
-  return `<button data-preview-url="${esc(url)}" aria-expanded="false">미리보기</button>
+  return `<button data-preview-url="${esc(url)}" aria-expanded="false" style="padding:4px">
+    <img loading="lazy" decoding="async" src="${esc(url)}" alt="사진 썸네일" width="120" height="90" style="display:block;object-fit:contain">
+    <span>미리보기</span></button>
     <a class="memory-download" href="${esc(url)}&amp;download=1" download>원본 다운로드</a>`;
 }
 function toggleMemoryPhoto(button) {
   const box = button.closest('article').querySelector('.memory-preview');
   box.hidden = !box.hidden;
-  button.textContent = box.hidden ? '미리보기' : '미리보기 닫기';
+  button.querySelector('span').textContent = box.hidden ? '미리보기' : '미리보기 닫기';
   button.setAttribute('aria-expanded', String(!box.hidden));
   box.replaceChildren();
   if (box.hidden) return;
@@ -4470,6 +4477,8 @@ function renderMemoryPage(data) {
   document.getElementById('memory_files').textContent = files.map(file => `${file.name}: ${memorySize(file.bytes)}`).join('\\n');
   document.getElementById('memory_items').innerHTML = (data.items || []).map(item =>
     `<article class="history-item"><div class="history-item-header">
+      ${item.metadata?.ocr_deleted ? '<span>OCR 삭제됨</span>' :
+        `<label><input type="checkbox" class="memory-write" style="width:auto;min-height:0" data-content-id="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}"> ${item.metadata?.kind==='photo_ocr'?'OCR':'TXT'} 선택</label>`}
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
       <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
       ${item.metadata?.kind !== 'photo_ocr' ? '' : item.original_bytes == null ? '<span>원본 없음</span>' :
@@ -4486,7 +4495,7 @@ async function loadMemoryPage(page = 1) {
   const sequence = ++memoryRequestSequence;
   document.getElementById('memory_count_info').textContent = '기억 불러오는 중...';
   try {
-    const data = await api(`/api/memories?user_id=${encodeURIComponent(filterId)}&page=${Math.max(1, Number(page || 1))}&browse=1`);
+    const data = await api(`/api/memories?user_id=${encodeURIComponent(filterId)}&page=${Math.max(1, Number(page || 1))}&browse=1&kind=${encodeURIComponent(document.getElementById('memory_kind').value||'all')}`);
     if (sequence !== memoryRequestSequence || document.getElementById('memory_owner').value.trim() !== owner) return;
     renderMemoryPage(data);
   } catch (err) {
@@ -4498,6 +4507,7 @@ function setMemoryBusy(busy) {
   memoryBusy = busy;
   document.getElementById('memory_owner').disabled = busy;
   document.getElementById('memory_filter').disabled = busy;
+  document.getElementById('memory_kind').disabled = busy;
   document.querySelectorAll('#memory .memory-write').forEach(button => { button.disabled = busy; });
 }
 async function runMemoryAction(action, memoryId = '') {
@@ -4527,6 +4537,29 @@ async function runMemoryAction(action, memoryId = '') {
   } catch (err) {
     document.getElementById('memory_status').textContent = `처리 실패: ${err.message || err}`;
   } finally {
+    setMemoryBusy(false);
+  }
+}
+async function deleteMemorySelection() {
+  if (memoryBusy) return;
+  const rows = [...document.querySelectorAll('#memory_items [data-content-id]:checked')];
+  const status = document.getElementById('memory_selection_status');
+  if (!rows.length) { status.textContent = '삭제할 TXT 또는 OCR을 선택하세요.'; return; }
+  const list = rows.map(row=>row.dataset.owner+' · '+row.closest('article').querySelector('.history-content').textContent.slice(0,60));
+  if (!window.confirm(`선택한 ${rows.length}건을 삭제할까요? 텍스트 기억은 삭제하고 사진은 원본을 남긴 채 OCR 내용과 TXT만 삭제합니다.\\n${list.join('\\n')}`)) return;
+  setMemoryBusy(true);
+  let done = 0;
+  try {
+    for (const row of rows) {
+      await api('/api/memories',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'delete_selected_content',user_id:row.dataset.owner,memory_id:row.dataset.contentId,confirmed:true})});
+      done++;
+    }
+    status.textContent = `${done}건 삭제 완료`;
+  } catch (error) {
+    status.textContent = `${done}건 삭제 후 중단 · ${error.message}`;
+  } finally {
+    await loadMemoryPage(memoryPage);
     setMemoryBusy(false);
   }
 }
@@ -6084,7 +6117,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
             try:
                 owner = str((query.get("user_id") or query.get("client_id") or [""])[0]).strip()
                 page = int((query.get("page") or ["1"])[0])
-                self.write_json(memory_page(MEMORY_DB_PATH, owner, page, browse=query.get("browse") == ["1"]))
+                self.write_json(memory_page(MEMORY_DB_PATH, owner, page, browse=query.get("browse") == ["1"], kind=query.get("kind", ["all"])[0]))
             except (TypeError, ValueError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
@@ -6294,7 +6327,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(get_telegram_bridge().test_connection())
                 return
             if request_path == "/api/memories":
-                if payload.get("action") == "delete_photo_original":
+                if payload.get("action") in {"delete_photo_original", "delete_selected_content"}:
                     origin = self.headers.get("Origin")
                     if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
                         self.write_json({"error": "허용되지 않은 요청 출처입니다."}, 403)
