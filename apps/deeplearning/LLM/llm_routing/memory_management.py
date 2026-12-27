@@ -36,6 +36,16 @@ def memory_page(path: Path, owner: str, page: int = 1, *, browse=False) -> dict[
                       for i, item in enumerate(items[offset:offset + MEMORY_PAGE_SIZE])]}
 
 
+def memory_photo(path: Path, owner: str, memory_id: str) -> Path:
+    if not owner.strip() or not memory_id:
+        raise ValueError("기억 ID와 항목 번호가 필요합니다.")
+    items = ExplicitMemoryStore(path).list_for_user(owner, None)
+    item = next((row for row in items if row["id"] == memory_id), None)
+    if not item or item["metadata"].get("kind") != "photo_ocr":
+        raise ValueError("해당 기억 ID에서 사진을 찾을 수 없습니다.")
+    return PhotoMemory(path).path(owner, item["metadata"]["image_id"])
+
+
 def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     owner = memory_owner(payload)
     if not owner:
@@ -44,11 +54,8 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if action == "delete_photo_original":
         if payload.get("confirmed") is not True:
             raise ValueError("사진 원본 삭제를 먼저 확인하세요.")
-        items = ExplicitMemoryStore(path).list_for_user(owner, None)
-        item = next((row for row in items if row["id"] == payload.get("memory_id")), None)
-        if not item or item["metadata"].get("kind") != "photo_ocr":
-            raise ValueError("해당 기억 ID에서 사진을 찾을 수 없습니다.")
-        PhotoMemory(path).discard(owner, item["metadata"]["image_id"])
+        image = memory_photo(path, owner, payload.get("memory_id"))
+        PhotoMemory(path).discard(owner, image.name)
         return {"ok": True, "response": "사진 원본만 삭제했습니다. OCR TXT와 기억은 유지됩니다."}
     if action == "remember":
         return handle_memory_command({"user_id": owner, "prompt": "기억해 " + str(payload.get("content") or "")}, path)

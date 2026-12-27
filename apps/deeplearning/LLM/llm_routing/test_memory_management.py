@@ -14,6 +14,42 @@ class MemoryManagementTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "memory.sqlite3"
 
+    def test_admin_photo_preview_and_download(self):
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        from photo_memory import PhotoMemory
+        photos = PhotoMemory(self.path)
+        content = b'\x89PNG\r\n\x1a\noriginal'
+        image = photos.save_image('a', content)
+        mid = photos.remember('a', image, 'OCR')
+        def get(owner='a', download=0):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            conn.request('GET', f'/api/memories/photo?user_id={owner}&memory_id={mid}&download={download}')
+            response = conn.getresponse()
+            body = response.read()
+            conn.close()
+            return response.status, response.headers, body
+        with ThreadingHTTPServer(('127.0.0.1', 0), routing.RoutingHandler) as server, patch.object(
+                routing, 'MEMORY_DB_PATH', self.path), patch.object(routing.RoutingHandler, 'is_authenticated') as auth:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                auth.return_value = False
+                self.assertEqual(get()[0], 401)
+                auth.return_value = True
+                self.assertEqual(get('b')[0], 404)
+                for mode, disposition in enumerate(('inline', 'attachment')):
+                    status, headers, body = get(download=mode)
+                    self.assertEqual((status, body), (200, content))
+                    self.assertEqual(headers['Content-Type'], 'image/png')
+                    self.assertTrue(headers['Content-Disposition'].startswith(disposition))
+                photos.discard('a', image)
+                self.assertEqual(get()[0], 404)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_photo_original_only_is_owner_scoped_and_confirmed(self):
         from photo_memory import PhotoMemory
         photos = PhotoMemory(self.path)

@@ -37,7 +37,7 @@ from connection_status import probe_target, summarize_candidates
 from memory_commands import (
     handle_memory_command, with_memory_context, memory_summary_batches, memory_summary_payload, latest_user_text,
 )
-from memory_management import memory_page, memory_action
+from memory_management import memory_page, memory_action, memory_photo
 from reliable_layer.memory import ExplicitMemoryStore
 from telegram_bridge import TelegramBridge, atomic_json
 from server_restart import RestartManager
@@ -3462,7 +3462,8 @@ INDEX_HTML = """<!doctype html>
     .ocr-preview { min-height:220px; margin-top:12px; padding:10px; display:grid; place-items:center; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--muted); overflow:auto; }
     .ocr-preview img { display:block; max-width:100%; max-height:520px; object-fit:contain; }
     .ocr-result { min-height:420px; max-height:620px; }
-    button { min-height:36px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; font-weight:700; padding:0 12px; }
+    .memory-download { display:inline-flex;align-items:center;text-decoration:none;color:var(--accent); }
+    button, .memory-download { min-height:36px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; font-weight:700; padding:0 12px; }
     button.primary { color:#fff; background:var(--accent); border-color:var(--accent); }
     button.danger { color:#fff; background:var(--bad); border-color:var(--bad); }
     .ok { color:var(--accent); font-weight:700; } .error { color:var(--bad); font-weight:700; } .warn { color:var(--warn); font-weight:700; }
@@ -4426,6 +4427,27 @@ function changeMemoryOwner() {
 function memorySize(bytes) {
   return Number(bytes) === 0 ? '0 B' : `${(Number(bytes) / 1024 / 1024).toFixed(3)} MiB (${Number(bytes).toLocaleString()} B)`;
 }
+function memoryPhotoControls(item, owner) {
+  const url = `/api/memories/photo?user_id=${encodeURIComponent(owner)}&memory_id=${encodeURIComponent(item.id)}`;
+  return `<button data-preview-url="${esc(url)}" aria-expanded="false">미리보기</button>
+    <a class="memory-download" href="${esc(url)}&amp;download=1" download>원본 다운로드</a>`;
+}
+function toggleMemoryPhoto(button) {
+  const box = button.closest('article').querySelector('.memory-preview');
+  box.hidden = !box.hidden;
+  button.textContent = box.hidden ? '미리보기' : '미리보기 닫기';
+  button.setAttribute('aria-expanded', String(!box.hidden));
+  box.replaceChildren();
+  if (box.hidden) return;
+  const image = document.createElement('img');
+  image.alt = '저장된 사진 원본';
+  image.style.cssText = 'display:block;max-width:100%;max-height:65vh;margin:12px auto';
+  image.onerror = () => {
+    if (image.parentNode === box) box.textContent = '원본을 불러올 수 없습니다. 목록을 새로고침해 주세요.';
+  };
+  box.append(image);
+  image.src = button.dataset.previewUrl;
+}
 function renderMemoryPage(data) {
   memoryPage = Number(data.page || 1);
   memoryTotalPages = Number(data.total_pages || 1);
@@ -4452,9 +4474,10 @@ function renderMemoryPage(data) {
       <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
       ${item.metadata?.kind !== 'photo_ocr' ? '' : item.original_bytes == null ? '<span>원본 없음</span>' :
         `<span>원본 ${memorySize(item.original_bytes)}</span>
+        ${memoryPhotoControls(item, item.user_id || data.user_id)}
         <button class="memory-write" data-photo-original="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" ${memoryBusy ? 'disabled' : ''}>원본만 삭제</button>`}
       ${memoryBrowsing ? '' : `<button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>${item.metadata?.kind==='photo_ocr'?'기억 전체 삭제':'삭제'}</button>`}
-    </div><div class="history-content">${esc(item.content)}</div></article>`).join('') ||
+    </div><div class="memory-preview" hidden></div><div class="history-content">${esc(item.content)}</div></article>`).join('') ||
     '<div class="panel model-status">저장된 기억이 없습니다.</div>';
 }
 async function loadMemoryPage(page = 1) {
@@ -4523,6 +4546,8 @@ async function deletePhotoOriginal(button) {
   } finally { setMemoryBusy(false); }
 }
 document.getElementById('memory_items').addEventListener('click', event => {
+  const preview = event.target.closest('[data-preview-url]');
+  if (preview) return toggleMemoryPhoto(preview);
   const photo = event.target.closest('[data-photo-original]');
   if (photo) return deletePhotoOriginal(photo);
   const button = event.target.closest('[data-memory-delete]');
@@ -6029,6 +6054,28 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(get_telegram_bridge().users())
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        if request_path == "/api/memories/photo":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed_path.query)
+            try:
+                image = memory_photo(MEMORY_DB_PATH, query.get("user_id", [""])[0],
+                                     query.get("memory_id", [""])[0])
+                content = image.read_bytes()
+            except (OSError, ValueError):
+                self.write_json({"error": "사진 원본이 없습니다."}, 404)
+                return
+            disposition = "attachment" if query.get("download") == ["1"] else "inline"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/" + ("jpeg" if image.suffix == ".jpg" else image.suffix[1:]))
+            self.send_header("Content-Disposition", f'{disposition}; filename="{image.name}"')
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.end_headers()
+            self.wfile.write(content)
             return
         if request_path == "/api/memories":
             if not self.require_auth():

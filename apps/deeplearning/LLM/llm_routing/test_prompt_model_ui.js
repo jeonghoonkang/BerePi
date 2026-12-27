@@ -675,3 +675,14 @@ test('all memories view keeps the active owner and escapes IDs',async()=>{
   assert.doesNotMatch(h.get('memory_items').innerHTML,/data-memory-delete/);
   assert.equal(h.get('test_memory_user_id').value,'browser');
 });
+
+test('memory photo links use each item owner and disappear after original deletion',()=>{
+  const h=setup();
+  const item={user_id:'telegram:1&2',id:'photo',metadata:{kind:'photo_ocr'},original_bytes:20};
+  h.context.renderMemoryPage({items:[item]});
+  const html=h.get('memory_items').innerHTML;
+  assert.match(html,/data-preview-url=.*telegram%3A1%262/);
+  assert.match(html,/download=1.*원본 다운로드/);
+  h.context.renderMemoryPage({items:[{...item,original_bytes:null}]});
+  assert.doesNotMatch(h.get('memory_items').innerHTML,/data-preview-url|원본 다운로드/);
+});
