@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from photo_memory import PhotoMemory
 from memory_commands import handle_memory_command, memory_owner
 from reliable_layer.memory import ExplicitMemoryStore
 
@@ -19,6 +20,15 @@ def memory_page(path: Path, owner: str, page: int = 1, *, browse=False) -> dict[
     pages = max(1, (len(items) + MEMORY_PAGE_SIZE - 1) // MEMORY_PAGE_SIZE)
     page = max(1, min(page, pages))
     offset = (page - 1) * MEMORY_PAGE_SIZE
+    photos = PhotoMemory(path)
+    for item in items[offset:offset + MEMORY_PAGE_SIZE]:
+        meta = item["metadata"]
+        if meta.get("kind") == "photo_ocr":
+            try:
+                image = photos.path(item.get("user_id", owner.strip()), str(meta.get("image_id", "")))
+                item["original_bytes"] = image.stat().st_size if image.is_file() else None
+            except (ValueError, FileNotFoundError):
+                item["original_bytes"] = None
     return {"ok": True, **snapshot, "user_id": owner, "page": page, "total_pages": pages,
             "page_size": MEMORY_PAGE_SIZE, "total_count": len(items),
             "total_bytes": sum(file["bytes"] for file in snapshot["files"]),
@@ -31,6 +41,15 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if not owner:
         raise ValueError("기억 ID가 필요합니다.")
     action = str(payload.get("action") or "")
+    if action == "delete_photo_original":
+        if payload.get("confirmed") is not True:
+            raise ValueError("사진 원본 삭제를 먼저 확인하세요.")
+        items = ExplicitMemoryStore(path).list_for_user(owner, None)
+        item = next((row for row in items if row["id"] == payload.get("memory_id")), None)
+        if not item or item["metadata"].get("kind") != "photo_ocr":
+            raise ValueError("해당 기억 ID에서 사진을 찾을 수 없습니다.")
+        PhotoMemory(path).discard(owner, item["metadata"]["image_id"])
+        return {"ok": True, "response": "사진 원본만 삭제했습니다. OCR TXT와 기억은 유지됩니다."}
     if action == "remember":
         return handle_memory_command({"user_id": owner, "prompt": "기억해 " + str(payload.get("content") or "")}, path)
     if action in {"delete_confirm", "delete_cancel"}:
@@ -45,6 +64,8 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
         blocks = [f"{i}. {item['content']}" for i, item in enumerate(preview["items"], 1)]
         response = ("다음 기억을 삭제할까요? 아직 삭제하지 않았습니다.\n\n" + "\n\n".join(blocks)
                     if blocks else "해당하는 기억이 없습니다.")
+        if blocks:
+            response += "\n사진 기억이 포함되면 해당 원본 파일과 OCR TXT도 함께 삭제됩니다."
         return {"ok": True, "response": response, "memory": {
             "action": "delete_preview", "count": len(blocks), "items": preview["items"],
             "confirmation_required": bool(blocks), "confirmation_token": preview["token"]}}

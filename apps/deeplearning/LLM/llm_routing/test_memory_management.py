@@ -14,6 +14,24 @@ class MemoryManagementTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "memory.sqlite3"
 
+    def test_photo_original_only_is_owner_scoped_and_confirmed(self):
+        from photo_memory import PhotoMemory
+        photos = PhotoMemory(self.path)
+        image = photos.save_image('a', b'\xff\xd8\xffimage')
+        mid = photos.remember('a', image, '영수증')
+        self.assertEqual(memory_page(self.path, '', browse=True)['items'][0]['original_bytes'], 8)
+        body = dict(action='delete_photo_original', user_id='a', memory_id=mid)
+        with self.assertRaises(ValueError):
+            memory_action(self.path, body)
+        with self.assertRaises(ValueError):
+            memory_action(self.path, dict(body, confirmed=True, user_id='b'))
+        self.assertTrue(photos.path('a', image).exists())
+        memory_action(self.path, dict(body, confirmed=True))
+        row = memory_page(self.path, 'a')['items'][0]
+        self.assertIsNone(row['original_bytes'])
+        self.assertEqual(row['content'], '영수증')
+        self.assertEqual(next(photos.root.glob('*/*.txt')).read_text(), '영수증')
+
     def test_admin_browse_all_and_filtered(self):
         store = ExplicitMemoryStore(self.path)
         for i in range(25):

@@ -4450,7 +4450,10 @@ function renderMemoryPage(data) {
     `<article class="history-item"><div class="history-item-header">
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
       <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
-      ${memoryBrowsing ? '' : `<button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>삭제</button>`}
+      ${item.metadata?.kind !== 'photo_ocr' ? '' : item.original_bytes == null ? '<span>원본 없음</span>' :
+        `<span>원본 ${memorySize(item.original_bytes)}</span>
+        <button class="memory-write" data-photo-original="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" ${memoryBusy ? 'disabled' : ''}>원본만 삭제</button>`}
+      ${memoryBrowsing ? '' : `<button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>${item.metadata?.kind==='photo_ocr'?'기억 전체 삭제':'삭제'}</button>`}
     </div><div class="history-content">${esc(item.content)}</div></article>`).join('') ||
     '<div class="panel model-status">저장된 기억이 없습니다.</div>';
 }
@@ -4504,7 +4507,24 @@ async function runMemoryAction(action, memoryId = '') {
     setMemoryBusy(false);
   }
 }
+async function deletePhotoOriginal(button) {
+  if (memoryBusy) return;
+  const {owner, photoOriginal} = button.dataset;
+  const preview = button.closest('article').querySelector('.history-content').textContent.slice(0,120);
+  if (!window.confirm(`${owner}의 사진 원본만 삭제할까요?\\n${preview}\\nOCR TXT와 기억은 유지됩니다. 삭제한 파일은 복구할 수 없습니다.`)) return;
+  setMemoryBusy(true);
+  try {
+    const result = await api('/api/memories', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'delete_photo_original', user_id:owner, memory_id:photoOriginal, confirmed:true})});
+    await loadMemoryPage(memoryPage);
+    document.getElementById('memory_status').textContent = result.response;
+  } catch (error) {
+    document.getElementById('memory_status').textContent = error.message;
+  } finally { setMemoryBusy(false); }
+}
 document.getElementById('memory_items').addEventListener('click', event => {
+  const photo = event.target.closest('[data-photo-original]');
+  if (photo) return deletePhotoOriginal(photo);
   const button = event.target.closest('[data-memory-delete]');
   if (button) runMemoryAction('delete_preview', button.dataset.memoryDelete);
 });
@@ -6227,6 +6247,11 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(get_telegram_bridge().test_connection())
                 return
             if request_path == "/api/memories":
+                if payload.get("action") == "delete_photo_original":
+                    origin = self.headers.get("Origin")
+                    if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
+                        self.write_json({"error": "허용되지 않은 요청 출처입니다."}, 403)
+                        return
                 if payload.get("action") == "summary":
                     owner = str(payload.get("user_id") or payload.get("client_id") or "").strip()
                     if not owner:
