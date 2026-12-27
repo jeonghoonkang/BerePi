@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import call_history
 import base64
 import copy
 import datetime as dt
@@ -210,6 +211,7 @@ class PromptJob:
     done: threading.Event = field(default_factory=threading.Event)
     result: dict[str, Any] | None = None
     error: Exception | None = None
+    history_source: str | None = None
     activity_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -903,7 +905,13 @@ def proxy_handler_for(target_id: str) -> type[BaseHTTPRequestHandler]:
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(length) if length > 0 else None
             try:
-                status, headers, response_body = proxy_request(target, self.command, self.path, body, dict(self.headers.items()))
+                try:
+                    status, headers, response_body = proxy_request(target, self.command, self.path, body, dict(self.headers.items()))
+                except Exception as exc:
+                    call_history.proxy(LOG_DIR / "calls.sqlite3", target, self.path, body, b"", exc)
+                    raise
+                call_history.proxy(LOG_DIR / "calls.sqlite3", target, self.path, body, response_body,
+                                   f"HTTP {status}" if status >= 400 else None)
                 record_access(
                     {
                         "client": self.client_address[0] if self.client_address else "unknown",
@@ -1439,9 +1447,9 @@ def scheduler_load(target: LLMTarget) -> tuple[int, int, float]:
     pending = q.qsize() if q else 0
     metric = metric_for(target.id)
     active = metric.active_requests
-    busy = 1 if active or pending else 0
-    weighted_load = (pending + active) / max(1, target.weight)
-    return busy, pending + active, weighted_load
+    # Unfinished jobs include preprocessing after dequeue and before model start.
+    load = max(pending + active, q.unfinished_tasks if isinstance(q, queue.Queue) else 0)
+    return int(load > 0), load, load / max(1, target.weight)
 
 
 def target_failover_open(target: LLMTarget) -> bool:
@@ -1490,10 +1498,9 @@ def save_routing_priorities(ranks):
 def least_loaded_target(targets: list[LLMTarget]) -> LLMTarget:
     global TARGET_CURSOR
     ranks = routing_priorities()
-    preferred = [target for target in targets if target.id in ranks]
-    if preferred:
-        return min(preferred, key=lambda target: ranks[target.id])
     scored = [(scheduler_load(target), target) for target in targets]
+    if ranks:
+        scored = [((load, ranks.get(target.id, 100000)), target) for load, target in scored]
     best_score = min(score for score, _ in scored)
     best = [target for score, target in scored if score == best_score]
     target = best[TARGET_CURSOR % len(best)]
@@ -1685,6 +1692,8 @@ def target_worker(target_id: str, q: queue.Queue[PromptJob]) -> None:
             job.error = exc
         finally:
             SERVICE_ACTIVITY.finish(job.activity_id, job.error)
+            call_history.record(LOG_DIR / "calls.sqlite3", job.target, job.payload, job.client,
+                                job.result, job.error, job.history_source)
             job.done.set()
             q.task_done()
             sync_queue_metric(target_id)
@@ -1922,7 +1931,8 @@ def prompt_failover_targets(initial_target: LLMTarget) -> list[LLMTarget]:
         + enabled_targets[:initial_index]
     )
     ranks = routing_priorities()
-    ordered.sort(key=lambda target: ranks.get(target.id, 100000))
+    if ranks:
+        ordered.sort(key=lambda target: (scheduler_load(target), ranks.get(target.id, 100000)))
     candidates = [initial_target]
     attempted_models = {model_dispatch_key(initial_target)}
     for target in ordered:
@@ -2030,6 +2040,8 @@ def dispatch_prompt_to_target(
     job_payload["timeout"] = backend_timeout
     job_payload["request_timeout"] = wait_timeout
     job = PromptJob(target=target, payload=job_payload, client=client)
+    if isinstance(handler, RoutingHandler) and not handler.is_authenticated():
+        job.history_source = "api"
     SERVICE_ACTIVITY.queue(job.activity_id, target, job.payload, client, selected_gpu_device(target))
     try:
         q.put_nowait(job)
@@ -3531,7 +3543,7 @@ INDEX_HTML = """<!doctype html>
     <div id="service_activity_status" role="status" aria-live="polite"></div>
     <div style="overflow:auto"><table><thead><tr><th>기능·단계</th><th>서버·GPU</th><th>실행 모델</th><th>상태</th><th>모델 시작</th><th>경과·큐 대기</th><th>요청 프롬프트</th></tr></thead><tbody id="service_activity_rows"></tbody></table></div>
     <h3>자동 라우팅 순서</h3>
-    <p>사용 가능한 대상 중 1순위부터 선택합니다. 빈칸은 지정한 순위 뒤에 배치합니다. 모두 비우고 저장하면 기존 부하 기준으로 자동 선택합니다. 요청에서 직접 지정한 대상이 우선합니다.</p>
+    <p>실행·전처리·대기 요청이 없는 대상 중 1순위부터 선택합니다. 빈칸은 지정한 순위 뒤에 배치합니다. 모두 바쁘면 부하가 가장 낮은 대상을 선택하고 부하가 같으면 순위를 따릅니다. 모두 비우고 저장하면 기존 부하 기준으로 자동 선택합니다. 요청에서 직접 지정한 대상이 우선합니다.</p>
     <form id="routing_order" onsubmit="event.preventDefault();saveRoutingRanks()">
       <div style="overflow:auto"><table><thead><tr><th>순위</th><th>대상</th><th>모델</th><th>GPU</th><th>서버 주소</th></tr></thead><tbody id="routing_rank_rows"></tbody></table></div>
       <button class="primary" type="submit" id="routing_save" disabled>순위 저장</button>
@@ -3596,7 +3608,7 @@ INDEX_HTML = """<!doctype html>
           <input id="test_remember_history" type="checkbox" onchange="togglePromptHistory()"> 대화 히스토리 기억
         </label>
         <button id="test_clear_history" onclick="clearPromptHistory()" disabled>백업 포함 전체 지우기</button>
-        <span id="test_history_status" class="model-status">히스토리 사용 안 함</span>
+        <small>대화 문맥 설정과 별도로 모델 호출은 관리자 히스토리에 기록됩니다.</small><span id="test_history_status" class="model-status">히스토리 사용 안 함</span>
         <div id="test_history_paths" class="history-paths">히스토리 파일 경로 확인 중...</div>
       </div>
     </div>
@@ -3633,6 +3645,9 @@ INDEX_HTML = """<!doctype html>
   </section>
   <section id="history">
     <div class="panel">
+      <label for="history_source">호출 경로</label>
+      <select id="history_source" onchange="loadPromptHistoryPage(1)"><option value="">전체 LLM 호출</option><option value="web">웹 프롬프트</option><option value="telegram">텔레그램</option><option value="api">외부 API</option><option value="proxy">Ollama 프록시</option><option value="compare">모델 비교</option><option value="document_summary">문서 요약</option><option value="document_extract">문서 추출</option><option value="image_ocr">이미지 OCR</option><option value="memory_summary">기억 요약</option><option value="gcp">GCP</option><option value="bedrock">Bedrock</option><option value="pdf_summary">PDF 분할·통합</option><option value="legacy">웹 대화 기록 (기존 히스토리)</option></select>
+      <p class="model-status">통합 기록은 기능 적용 이후 최근 10,000건입니다. 분할·재시도는 각각 표시하며 호출 경로와 작업 종류 양쪽에서 조회할 수 있습니다.</p>
       <div class="history-page-toolbar">
         <button id="history_prev" onclick="changePromptHistoryPage(-1)" disabled>이전</button>
         <span id="history_page_info" class="history-page-info">1 / 1 페이지</span>
@@ -3655,7 +3670,12 @@ INDEX_HTML = """<!doctype html>
 <div id="memory_limits_status" role="status"></div></div>
     <div class="panel">
       <h2 style="margin-top:0">기억 관리</h2>
-      <label for="memory_owner">기억 ID</label>
+      <label for="memory_filter">저장된 기억 ID별 조회</label>
+      <select id="memory_filter" size="6" style="width:100%" onchange="browseMemories()"><option value="">전체 기억</option></select>
+      <div class="test-toolbar"><button onclick="browseMemories(true)">전체 기억 보기</button>
+        <button onclick="useMemoryFilter()" id="memory_use_filter" class="memory-write">선택한 ID 관리</button></div>
+      <p class="model-status">목록에서 ID를 선택하면 아래에 해당 기억만 표시됩니다. 저장·요약·삭제는 아래 관리 ID에 적용됩니다.</p>
+      <label for="memory_owner">관리할 기억 ID</label>
       <input id="memory_owner" placeholder="프롬프트 테스트와 같은 기억 ID" onchange="changeMemoryOwner()">
       <p class="model-status">기억해로 저장한 내용을 관리합니다. 대화 히스토리와 별도로 유지됩니다.</p>
       <label for="memory_content">기억할 내용</label>
@@ -4363,6 +4383,20 @@ async function saveTelegramSettings(enabled) {
 function stopTelegram() { return telegramAction('/api/telegram/settings', {enabled:false}); }
 function testTelegramConnection() { return telegramAction('/api/telegram/test', {}); }
 let memoryPage = 1;
+let memoryBrowsing = false;
+function browseMemories(all=false) {
+  if (memoryBusy) return;
+  memoryBrowsing = true;
+  if (all) document.getElementById('memory_filter').value = '';
+  document.getElementById('memory_items').innerHTML = '';
+  return loadMemoryPage(1);
+}
+function useMemoryFilter() {
+  const id = document.getElementById('memory_filter').value;
+  if (!id || memoryBusy) return;
+  document.getElementById('memory_owner').value = id;
+  return changeMemoryOwner();
+}
 let memoryTotalPages = 1;
 let memoryRequestSequence = 0;
 let memoryBusy = false;
@@ -4377,10 +4411,12 @@ function memoryOwnerId(inputId = 'test_memory_user_id') {
 function openMemoryTab() {
   document.getElementById('memory_owner').value =
     document.getElementById('test_memory_user_id').value.trim() || localStorage.getItem('llmRoutingMemoryUserId') || '';
-  changeMemoryOwner();
+  memoryOwnerId('memory_owner');
+  return browseMemories(true);
 }
 function changeMemoryOwner() {
   if (memoryBusy) return;
+  memoryBrowsing = false;
   memoryOwnerId('memory_owner');
   setMarkdownContent('memory_result', '');
   document.getElementById('memory_items').innerHTML = '';
@@ -4397,6 +4433,15 @@ function renderMemoryPage(data) {
   document.getElementById('memory_next').disabled = memoryPage >= memoryTotalPages;
   document.getElementById('memory_page_info').textContent = `${memoryPage} / ${memoryTotalPages} 페이지`;
   document.getElementById('memory_count_info').textContent = `저장 ${data.total_count || 0}개 · 페이지당 ${data.page_size || 25}개`;
+  if (data.owners) {
+    const filter = document.getElementById('memory_filter');
+    const total = data.owners.reduce((sum,row)=>sum+row.count,0);
+    filter.innerHTML = `<option value="">전체 기억 · ID ${data.owners.length}개 · ${total}건</option>` +
+      data.owners.map(row=>`<option value="${esc(row.id)}">${esc(row.id)} · ${row.count}건</option>`).join('');
+    filter.value = data.user_id || '';
+    document.getElementById('memory_count_info').textContent =
+      (data.user_id || '전체 기억') + ' · ' + document.getElementById('memory_count_info').textContent;
+  }
   const files = data.files || [];
   document.getElementById('memory_storage_info').textContent =
     `공유 저장소 전체: ${files.length}개 파일 · ${memorySize(data.total_bytes || 0)} · 파일당 최대 ${memorySize(data.max_file_bytes || 2097152)} · 빈 파일 ${files.filter(file => file.bytes === 0).length}개`;
@@ -4404,16 +4449,18 @@ function renderMemoryPage(data) {
   document.getElementById('memory_items').innerHTML = (data.items || []).map(item =>
     `<article class="history-item"><div class="history-item-header">
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
-      <button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>삭제</button>
+      <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
+      ${memoryBrowsing ? '' : `<button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>삭제</button>`}
     </div><div class="history-content">${esc(item.content)}</div></article>`).join('') ||
     '<div class="panel model-status">저장된 기억이 없습니다.</div>';
 }
 async function loadMemoryPage(page = 1) {
   const owner = memoryOwnerId('memory_owner');
+  const filterId = memoryBrowsing ? document.getElementById('memory_filter').value : owner;
   const sequence = ++memoryRequestSequence;
   document.getElementById('memory_count_info').textContent = '기억 불러오는 중...';
   try {
-    const data = await api(`/api/memories?user_id=${encodeURIComponent(owner)}&page=${Math.max(1, Number(page || 1))}`);
+    const data = await api(`/api/memories?user_id=${encodeURIComponent(filterId)}&page=${Math.max(1, Number(page || 1))}&browse=1`);
     if (sequence !== memoryRequestSequence || document.getElementById('memory_owner').value.trim() !== owner) return;
     renderMemoryPage(data);
   } catch (err) {
@@ -4424,6 +4471,7 @@ async function loadMemoryPage(page = 1) {
 function setMemoryBusy(busy) {
   memoryBusy = busy;
   document.getElementById('memory_owner').disabled = busy;
+  document.getElementById('memory_filter').disabled = busy;
   document.querySelectorAll('#memory .memory-write').forEach(button => { button.disabled = busy; });
 }
 async function runMemoryAction(action, memoryId = '') {
@@ -4510,12 +4558,32 @@ function renderPromptHistoryPage(data) {
       </article>`).join('')
     : '<div class="panel model-status">저장된 히스토리가 없습니다.</div>';
 }
+let historySequence = 0;
 async function loadPromptHistoryPage(page = 1) {
+  const sequence = ++historySequence;
+  const source = document.getElementById('history_source').value;
+  document.getElementById('history_items').innerHTML = '';
+  document.getElementById('history_file_paths').textContent = '';
   document.getElementById('history_count_info').textContent = '히스토리 불러오는 중...';
   try {
+    if (source !== 'legacy') {
+      const data = await api(`/api/call-history?source=${encodeURIComponent(source)}&page=${Math.max(1,Number(page)||1)}`);
+      if (sequence !== historySequence) return;
+      renderPromptHistoryPage({...data,items:[]});
+      document.getElementById('history_count_info').textContent = `총 ${data.total_count}건 · 페이지당 ${data.page_size}건`;
+      document.getElementById('history_file_paths').textContent = '';
+      document.getElementById('history_items').innerHTML = data.items.map(row=>`<article class="history-item">
+        <div class="history-item-header"><strong>#${Number(row.id)} · ${esc(row.route)}</strong>
+        <span>${esc(new Date(row.saved*1000).toLocaleString())}</span><span>${esc(row.target)} · ${esc(row.model)}</span></div>
+        <strong>프롬프트</strong><div class="history-content">${esc(row.prompt || '텍스트 없음')}</div>
+        <strong>${row.error?'오류':'회신'}</strong><div class="history-content">${esc(row.error || row.response)}</div>
+        </article>`).join('') || '<p>해당 경로의 호출 기록이 없습니다.</p>';
+      return;
+    }
     const data = await api(`/api/prompt-test-history/items?page=${Math.max(1, Number(page || 1))}`);
-    renderPromptHistoryPage(data);
+    if (sequence === historySequence) renderPromptHistoryPage(data);
   } catch (err) {
+    if (sequence !== historySequence) return;
     document.getElementById('history_count_info').textContent = `히스토리 조회 실패: ${String(err)}`;
   }
 }
@@ -4529,7 +4597,7 @@ function updatePromptHistoryStatus() {
   const detail = `현재 ${counts.current_count}/${counts.current_limit}개 · 백업 ${counts.backup_count}/${counts.backup_limit}개 · 합계 ${counts.total_count}/${counts.total_limit}개`;
   document.getElementById('test_history_status').textContent = enabled
     ? detail
-    : `히스토리 사용 안 함 · 저장 ${detail}`;
+    : `대화 문맥 사용 안 함 · 저장 ${detail}`;
   const currentPath = counts.current_path || '-';
   const backupPath = counts.backup_path || '-';
   document.getElementById('test_history_paths').textContent =
@@ -5949,7 +6017,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
             try:
                 owner = str((query.get("user_id") or query.get("client_id") or [""])[0]).strip()
                 page = int((query.get("page") or ["1"])[0])
-                self.write_json(memory_page(MEMORY_DB_PATH, owner, page))
+                self.write_json(memory_page(MEMORY_DB_PATH, owner, page, browse=query.get("browse") == ["1"]))
             except (TypeError, ValueError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
@@ -5959,6 +6027,16 @@ class RoutingHandler(BaseHTTPRequestHandler):
             if not self.require_auth():
                 return
             self.write_json(prompt_test_history_payload())
+            return
+        if request_path == "/api/call-history":
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed_path.query)
+            try:
+                self.write_json(call_history.page(LOG_DIR / "calls.sqlite3", query.get("source", [""])[0],
+                                                  int(query.get("page", ["1"])[0])))
+            except ValueError as exc:
+                self.write_json({"error": str(exc)}, 400)
             return
         if request_path == "/api/prompt-test-history/items":
             if not self.require_auth():

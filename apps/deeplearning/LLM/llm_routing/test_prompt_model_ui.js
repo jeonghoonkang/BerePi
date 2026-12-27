@@ -661,3 +661,17 @@ test('failed edit preserves the reference and duplicate submissions do not dispa
   assert.equal(h.get('image_new').disabled,false);
   assert.match(h.get('image_status').textContent,/edit failed/);
 });
+
+test('all memories view keeps the active owner and escapes IDs',async()=>{
+  const h=setup();
+  h.get('test_memory_user_id').value='browser';
+  h.context.api=async url=>{
+    assert.match(url,/user_id=&page=1&browse=1/);
+    return {owners:[{id:'<other>',count:1}],items:[{user_id:'<other>',content:'OCR',metadata:{kind:'photo_ocr'}}]};
+  };
+  await h.context.openMemoryTab();
+  assert.match(h.get('memory_filter').innerHTML,/&lt;other&gt;/);
+  assert.match(h.get('memory_items').innerHTML,/사진 OCR/);
+  assert.doesNotMatch(h.get('memory_items').innerHTML,/data-memory-delete/);
+  assert.equal(h.get('test_memory_user_id').value,'browser');
+});

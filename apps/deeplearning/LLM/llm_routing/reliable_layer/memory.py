@@ -296,6 +296,23 @@ class ExplicitMemoryStore:
             self._delete_documents(user_id.strip(), targets)
             return len(targets)
 
+    def admin_snapshot(self, owner=None):
+        with self._guard():
+            docs = self._documents("memory")
+            counts = {}
+            for key, _, _ in docs:
+                counts[key] = counts.get(key, 0) + 1
+            docs.sort(key=lambda row: (row[2]["updated_at"], row[2].get("order", 0), row[1]), reverse=True)
+            return {
+                "owners": [{"id": key, "count": counts[key]} for key in sorted(counts)],
+                "items": [{"user_id": key, "id": identifier, "content": doc["content"],
+                           "created_at": doc["created_at"], "updated_at": doc["updated_at"],
+                           "metadata": doc["metadata"]}
+                          for key, identifier, doc in docs if owner is None or owner == key],
+                "files": [{"name": path.name, "bytes": path.stat().st_size} for path in self.files()],
+                "max_file_bytes": self.max_file_bytes,
+            }
+
     def snapshot_for_user(self, user_id: str) -> dict[str, Any]:
         with self._guard():
             return {

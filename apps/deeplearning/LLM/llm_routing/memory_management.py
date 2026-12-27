@@ -10,10 +10,11 @@ from reliable_layer.memory import ExplicitMemoryStore
 MEMORY_PAGE_SIZE = 25
 
 
-def memory_page(path: Path, owner: str, page: int = 1) -> dict[str, Any]:
-    if not owner.strip():
+def memory_page(path: Path, owner: str, page: int = 1, *, browse=False) -> dict[str, Any]:
+    if not browse and not owner.strip():
         raise ValueError("기억 ID가 필요합니다.")
-    snapshot = ExplicitMemoryStore(path).snapshot_for_user(owner)
+    store = ExplicitMemoryStore(path)
+    snapshot = store.admin_snapshot(owner.strip() or None) if browse else store.snapshot_for_user(owner)
     items = snapshot.pop("items")
     pages = max(1, (len(items) + MEMORY_PAGE_SIZE - 1) // MEMORY_PAGE_SIZE)
     page = max(1, min(page, pages))

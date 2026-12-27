@@ -14,6 +14,18 @@ class MemoryManagementTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "memory.sqlite3"
 
+    def test_admin_browse_all_and_filtered(self):
+        store = ExplicitMemoryStore(self.path)
+        for i in range(25):
+            store.remember('browser', str(i))
+        store.remember('telegram', '사진 원문', {'kind':'photo_ocr'})
+        data = memory_page(self.path, '', browse=True)
+        self.assertEqual(data['owners'], [{'id':'browser','count':25},{'id':'telegram','count':1}])
+        self.assertEqual(data['items'][0]['user_id'], 'telegram')
+        self.assertEqual(memory_page(self.path, '', 2, browse=True)['items'][0]['content'], '0')
+        self.assertEqual(memory_page(self.path, 'telegram', browse=True)['total_count'], 1)
+        self.assertNotIn('owners', memory_page(self.path, 'browser'))
+
     def test_paginated_owner_list_and_storage_usage_including_zero_files(self):
         store = ExplicitMemoryStore(self.path)
         for i in range(30):

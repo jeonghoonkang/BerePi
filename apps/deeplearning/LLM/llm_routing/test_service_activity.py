@@ -42,14 +42,42 @@ class ServiceActivityTests(unittest.TestCase):
         other = routing.LLMTarget(id='other', name='Other', host='example.org', port=80, model='second')
         with tempfile.TemporaryDirectory() as root, patch.object(routing, 'CONFIG_PATH', Path(root)/'targets.json'), \
                 patch.object(routing, 'load_targets', return_value=[self.target, other]), \
-                patch.object(routing, 'scheduler_load', side_effect=lambda t: int(t is other)):
+                patch.object(routing, 'scheduler_load', return_value=(0, 0, 0)):
             routing.save_routing_priorities({'gpu-one': None, 'other': 1})
             with self.assertRaises(ValueError):
                 routing.save_routing_priorities({'gpu-one': 1, 'other': 1})
             self.assertIs(routing.least_loaded_target([self.target, other]), other)
             self.assertIs(routing.least_loaded_target([self.target]), self.target)
             routing.save_routing_priorities({'gpu-one': None, 'other': None})
-            self.assertIs(routing.least_loaded_target([self.target, other]), self.target)
+            with patch.object(routing, 'scheduler_load', side_effect=lambda t: (1,1,1) if t is other else (0,0,0)):
+                self.assertIs(routing.least_loaded_target([self.target, other]), self.target)
+
+    def test_auto_skips_busy_rank_and_restores_it_after_completion(self):
+        second = routing.LLMTarget(id='second', name='Second', host='other', port=80, model='b')
+        first = self.target
+        q = queue.Queue()
+        metrics = {t.id:routing.TargetMetrics() for t in (first,second)}
+        with patch.object(routing, 'TARGET_QUEUES', {first.id:q}), \
+                patch.object(routing, 'metric_for', side_effect=metrics.get), \
+                patch.object(routing, 'routing_priorities', return_value={first.id:1,second.id:2}):
+            def choose():
+                return routing.least_loaded_target([second, first])
+            self.assertIs(choose(), first)
+            q.put('work')
+            self.assertIs(choose(), second)
+            q.get()
+            self.assertIs(choose(), second)
+            q.task_done()
+            metrics[first.id].active_requests = 1
+            self.assertIs(choose(), second)
+            metrics[second.id].active_requests = 1
+            self.assertIs(choose(), first)
+            q.put('waiting')
+            self.assertIs(choose(), second)
+            q.get()
+            q.task_done()
+            metrics[first.id].active_requests = 0
+            self.assertIs(choose(), first)
 
     def test_priority_by_model_gpu_and_address(self):
         for model, gpu, port, duration, error in [
