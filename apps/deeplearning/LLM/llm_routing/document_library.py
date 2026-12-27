@@ -42,9 +42,70 @@ class DocumentLibrary:
             with os.fdopen(fd, 'a+b') as stream:
                 fcntl.flock(stream, fcntl.LOCK_EX)
                 try:
+                    settings = self.root/'limits.json'
+                    if settings.exists():
+                        from photo_memory import PhotoMemory
+                        for key,value in PhotoMemory._validate_limits(json.loads(settings.read_text())).items():
+                            setattr(self,key,value)
                     yield
                 finally:
                     fcntl.flock(stream, fcntl.LOCK_UN)
+
+    def limits(self):
+        with self._guard():
+            return {key:getattr(self,key) for key in ('result_limit','chunk_bytes','text_limit','upload_limit')}
+
+    def save_limits(self, values):
+        from photo_memory import PhotoMemory
+        values = PhotoMemory._validate_limits(values)
+        with self._guard():
+            data = self._load()
+            active = {job['source_id'] for job in data['jobs'] if job['status'] in {'queued','running'}}
+            if sum(row['bytes'] for row in data['sources'] if row['id'] in active) > values['upload_limit']:
+                raise ValueError('처리 중인 원본 용량보다 한도를 낮출 수 없습니다. 작업 완료 후 다시 설정하세요.')
+            while len(data['results']) > values['result_limit'] or sum(row['bytes'] for row in data['results']) > values['text_limit']:
+                data['results'].pop(0)
+                data['pruned_results'] += 1
+            while sum(row['bytes'] for row in data['sources']) > values['upload_limit']:
+                old = next(row for row in data['sources'] if row['id'] not in active)
+                data['sources'].remove(old)
+                data['pruned_uploads'] += 1
+            try:
+                for row in data['results']:
+                    if not any((self.texts/name).stat().st_size > values['chunk_bytes'] for name in row['chunks']):
+                        continue
+                    content = b''.join((self.texts/name).read_bytes() for name in row['chunks'])
+                    prefix, offset, chunks = uuid.uuid4().hex,0,[]
+                    while offset < len(content):
+                        end = min(offset+values['chunk_bytes'],len(content))
+                        while end<len(content) and end>offset and content[end]&0xc0==0x80:
+                            end -= 1
+                        name = f'{prefix}.{len(chunks):06d}.txt'
+                        fd = os.open(self.texts/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                        with os.fdopen(fd,'wb') as stream:
+                            stream.write(content[offset:end])
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        chunks.append(name)
+                        offset=end
+                    row['chunks']=chunks
+                self._save(data)
+                fd,name = tempfile.mkstemp(dir=self.root,prefix='.limits-')
+                try:
+                    with os.fdopen(fd,'w') as stream:
+                        json.dump(values,stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(name,self.root/'limits.json')
+                finally:
+                    if os.path.exists(name):
+                        os.unlink(name)
+                for key,value in values.items():
+                    setattr(self,key,value)
+                return values
+            except Exception:
+                self._cleanup(self._load())
+                raise
 
     def _load(self):
         if not self.index.exists():
@@ -142,6 +203,7 @@ class DocumentLibrary:
         return files, used
 
     def submit(self, payload):
+        self.limits()
         task = payload.get('task', 'summary')
         if task not in {'summary', 'extract'}:
             raise ValueError('요약 또는 정보 추출을 선택하세요.')
@@ -275,9 +337,9 @@ class DocumentLibrary:
 
     def _store_result(self, identifier, text, result, partial=False):
         content = text.encode('utf-8')
-        if len(content) > self.text_limit:
-            raise ValueError('결과 하나가 전체 TXT 보관 한도를 초과합니다.')
         with self._guard():
+            if len(content) > self.text_limit:
+                raise ValueError('결과 하나가 전체 TXT 보관 한도를 초과합니다.')
             data = self._load()
             job = next(row for row in data['jobs'] if row['id'] == identifier)
             chunks, offset = [], 0

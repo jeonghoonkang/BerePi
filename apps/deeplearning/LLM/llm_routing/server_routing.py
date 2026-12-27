@@ -37,11 +37,12 @@ from memory_commands import (
     handle_memory_command, with_memory_context, memory_summary_batches, memory_summary_payload, latest_user_text,
 )
 from memory_management import memory_page, memory_action
-from telegram_bridge import TelegramBridge
+from reliable_layer.memory import ExplicitMemoryStore
+from telegram_bridge import TelegramBridge, atomic_json
 from server_restart import RestartManager
 from types import SimpleNamespace
 from attachment_inputs import prepare_attachments
-from service_activity import ServiceActivity, activity_payload
+from service_activity import ServiceActivity, activity_payload, clean
 from document_library import DocumentLibrary
 from pdf_summary import plan_pdf_summary, summarize_pdf
 from concurrent.futures import ThreadPoolExecutor
@@ -1470,8 +1471,28 @@ def available_target_candidates(targets: list[LLMTarget]) -> list[LLMTarget]:
     return candidates
 
 
+def routing_priorities():
+    return load_json(CONFIG_PATH.with_suffix(".priorities.json"), {})
+
+
+def save_routing_priorities(ranks):
+    targets = {target.id for target in load_targets()}
+    if not isinstance(ranks, dict) or set(ranks) != targets:
+        raise ValueError("등록 대상이 변경되었습니다. 순위를 다시 불러오세요.")
+    assigned = {key: value for key, value in ranks.items() if value is not None}
+    if any(type(value) is not int or not 1 <= value <= 99999 for value in assigned.values()):
+        raise ValueError("순위에는 1~99999 사이의 정수를 입력하세요.")
+    if len(set(assigned.values())) != len(assigned):
+        raise ValueError("같은 순위를 여러 대상에 지정할 수 없습니다.")
+    atomic_json(CONFIG_PATH.with_suffix(".priorities.json"), assigned)
+
+
 def least_loaded_target(targets: list[LLMTarget]) -> LLMTarget:
     global TARGET_CURSOR
+    ranks = routing_priorities()
+    preferred = [target for target in targets if target.id in ranks]
+    if preferred:
+        return min(preferred, key=lambda target: ranks[target.id])
     scored = [(scheduler_load(target), target) for target in targets]
     best_score = min(score for score, _ in scored)
     best = [target for score, target in scored if score == best_score]
@@ -1762,7 +1783,11 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
                 effective_timeout,
                 headers=target_auth_headers(target),
             )
+            if data.get("error") or data.get("ok") is False:
+                raise RuntimeError(str(data.get("error") or "모델 실행 실패"))
             normalized = normalize_backend_response(target, data)
+        if normalized.get("error") or normalized.get("ok") is False or not str(normalized.get("response") or "").strip():
+            raise RuntimeError(str(normalized.get("error") or "모델이 빈 응답을 반환했습니다."))
         elapsed = time.time() - started
         with STATE_LOCK:
             metric = metric_for(target.id)
@@ -1896,18 +1921,42 @@ def prompt_failover_targets(initial_target: LLMTarget) -> list[LLMTarget]:
         enabled_targets[initial_index + 1 :]
         + enabled_targets[:initial_index]
     )
+    ranks = routing_priorities()
+    ordered.sort(key=lambda target: ranks.get(target.id, 100000))
     candidates = [initial_target]
     attempted_models = {model_dispatch_key(initial_target)}
     for target in ordered:
         model_key = model_dispatch_key(target)
         if model_key in attempted_models:
             continue
-        attempted_models.add(model_key)
         metric = metric_for(target.id)
         if metric.available_targets == 0 or target_failover_open(target):
             continue
+        attempted_models.add(model_key)
         candidates.append(target)
     return candidates
+
+
+FAILOVER_LOCK = threading.Lock()
+
+
+def failover_history():
+    return load_json(LOG_DIR / "failover.json", {"events": []})["events"]
+
+
+def record_failover(request_id, attempt, target, error="", following=None, model=None):
+    def describe(item):
+        return f"{item.model or item.name} · {selected_gpu_device(item)} · {item.host}:{item.port}"
+    event = {"time": now_text(), "request_id": request_id, "attempt": attempt,
+             "source": describe(target), "model": model or target.model,
+             "next": describe(following) if following else "",
+             "status": "retry" if following else "failed" if error else "success",
+             "error": clean(error, target.password)[:500]}
+    with FAILOVER_LOCK:
+        try:
+            atomic_json(LOG_DIR / "failover.json", {"events": [event, *failover_history()[:299]]})
+        except OSError as exc:
+            print(f"모델 전환 기록 저장 실패 {exc}", flush=True)
 
 
 def model_failure_fields(
@@ -2140,9 +2189,17 @@ def route_prompt(
     routing_messages: list[str] = []
     total_dispatch_count = 0
 
+    request_id = uuid.uuid4().hex
     for index, target in enumerate(candidates):
         try:
-            result = dispatch_prompt_to_target(handler, payload, target)
+            attempt_payload = payload
+            if index:
+                attempt_payload = copy.copy(payload)
+                attempt_payload["model"] = target.model
+                attempt_payload["target_id"] = target.id
+            result = dispatch_prompt_to_target(handler, attempt_payload, target)
+            if result.get("error") or result.get("ok") is False:
+                raise PromptDispatchError(str(result.get("error") or "모델 실행 실패"), 1, target)
         except (PromptDispatchError, QueueFullError) as exc:
             dispatch_count = (
                 exc.dispatch_count if isinstance(exc, PromptDispatchError) else 0
@@ -2151,8 +2208,10 @@ def route_prompt(
             failure, message = model_failure_fields(target, exc, index + 1)
             failures.append(failure)
             has_next_model = index + 1 < len(candidates)
+            following = candidates[index + 1] if has_next_model else None
+            record_failover(request_id, index + 1, target, message, following)
             if has_next_model:
-                message = f"{message} 다음 모델을 호출합니다."
+                message = f"{message} 다음 모델 {following.model or following.name}을 호출합니다."
             routing_messages.append(message)
             if has_next_model:
                 continue
@@ -2174,6 +2233,7 @@ def route_prompt(
         total_dispatch_count += int(result.get("llm_dispatch_count") or 1)
         result.update(dispatch_count_fields(total_dispatch_count))
         if failures:
+            record_failover(request_id, index + 1, target, model=result.get("model"))
             result["failover_applied"] = True
             result["model_failures"] = failures
             result["routing_messages"] = routing_messages
@@ -3470,6 +3530,20 @@ INDEX_HTML = """<!doctype html>
     <p>이 라우터를 통과하는 요청의 대기·전처리·모델 실행 상태를 표시합니다. GPU는 라우터 선택 설정 기준이며, 서버 자동 선택의 실제 할당 GPU는 확인되지 않을 수 있습니다.</p>
     <div id="service_activity_status" role="status" aria-live="polite"></div>
     <div style="overflow:auto"><table><thead><tr><th>기능·단계</th><th>서버·GPU</th><th>실행 모델</th><th>상태</th><th>모델 시작</th><th>경과·큐 대기</th><th>요청 프롬프트</th></tr></thead><tbody id="service_activity_rows"></tbody></table></div>
+    <h3>자동 라우팅 순서</h3>
+    <p>사용 가능한 대상 중 1순위부터 선택합니다. 빈칸은 지정한 순위 뒤에 배치합니다. 모두 비우고 저장하면 기존 부하 기준으로 자동 선택합니다. 요청에서 직접 지정한 대상이 우선합니다.</p>
+    <form id="routing_order" onsubmit="event.preventDefault();saveRoutingRanks()">
+      <div style="overflow:auto"><table><thead><tr><th>순위</th><th>대상</th><th>모델</th><th>GPU</th><th>서버 주소</th></tr></thead><tbody id="routing_rank_rows"></tbody></table></div>
+      <button class="primary" type="submit" id="routing_save" disabled>순위 저장</button>
+      <button type="button" onclick="loadRoutingRanks()">저장된 순위 불러오기</button>
+      <span id="routing_feedback" role="status"></span>
+    </form>
+    <details><summary>모델 전환 기록 (최근 50건)</summary>
+      <div id="service_failovers" style="max-height:380px;overflow:auto"></div>
+    </details>
+    <h3>처리 시간 기준 추천 순위</h3>
+    <p class="model-status">최근 종료된 요청 50건 중 성공한 모델 호출만 집계합니다. 큐 대기와 전처리는 제외합니다. 점수는 가장 짧은 평균 시간 ÷ 해당 평균 시간 × 100입니다. 요청 길이와 작업 종류에 따라 달라지며 추천 점수는 직접 저장한 순위에 영향을 주지 않습니다.</p>
+    <div style="overflow:auto"><table><thead><tr><th>순위</th><th>점수</th><th>모델</th><th>GPU</th><th>서버 주소</th><th>성공 건수</th><th>평균 시간</th><th>누적 시간</th></tr></thead><tbody id="service_priorities"></tbody></table></div>
     <h3>LLM 기능 리스트</h3><table><thead><tr><th>기능</th><th>설명</th><th>처리 중</th><th>대기</th></tr></thead><tbody id="service_feature_rows"></tbody></table>
     <details><summary>최근 완료·오류 요청 (최대 50건)</summary><div id="service_activity_recent"></div></details>
     <h3>모델 동작 상태</h3>
@@ -3571,6 +3645,14 @@ INDEX_HTML = """<!doctype html>
     <div id="history_items" class="history-items" style="margin-top:14px"></div>
   </section>
   <section id="memory">
+<div class="panel" style="margin-top:14px"><h3>해야 할 일 기억 보관 한도</h3><div class="form-grid"><label>기억 파일당 MiB<input id="memory_limit_max_file_bytes" type="number" min="0.0625" step="0.0625"></label><label>할 일 원문 전체 MiB (0: 무제한)<input id="memory_limit_total_text_bytes" type="number" min="0" step="1"></label></div>
+<p>할 일 원문 전체 한도는 모든 기억 ID의 텍스트 합계이며 사진 OCR은 제외합니다. 한도를 넘으면 새 저장을 거절하고 기존 할 일을 자동 삭제하지 않습니다. 파일당 한도는 사진 OCR도 포함하는 공용 기억 DB에 적용됩니다. 기존 파일보다 작게 낮추려면 먼저 확인 삭제로 파일 용량을 줄여야 합니다. 작은 파일과 빈 파일은 유지합니다. 변경할 때마다 접속 메인 암호를 다시 확인합니다.</p>
+<button id="memory_limits_save" onclick="showStorageLimitPassword('memory')">한도 변경</button>
+<button onclick="loadStorageLimits('memory')">현재 한도 조회</button>
+<form id="memory_limits_confirm" hidden onsubmit="event.preventDefault();saveStorageLimits('memory')">
+<label>접속 메인 암호<input id="memory_limits_password" type="password" autocomplete="current-password" required></label>
+<button id="memory_limits_apply" type="submit">암호 확인·적용</button><button type="button" onclick="cancelStorageLimitPassword('memory')">취소</button></form>
+<div id="memory_limits_status" role="status"></div></div>
     <div class="panel">
       <h2 style="margin-top:0">기억 관리</h2>
       <label for="memory_owner">기억 ID</label>
@@ -3605,6 +3687,14 @@ INDEX_HTML = """<!doctype html>
     <div id="memory_items" class="history-items" style="margin-top:14px"></div>
   </section>
   <section id="documents">
+<div class="panel" style="margin-top:14px"><h3>문서 요약·추출 보관 한도</h3><div class="form-grid"><label>보관 건수<input id="documents_limit_result_limit" type="number" min="1" step="1"></label><label>TXT 파일당 MiB<input id="documents_limit_chunk_bytes" type="number" min="1" step="1"></label><label>TXT 전체 MiB<input id="documents_limit_text_limit" type="number" min="1" step="1"></label><label>원본 전체 MiB<input id="documents_limit_upload_limit" type="number" min="1" step="1"></label></div>
+<p>한도를 낮추면 오래된 결과·원본부터 즉시 정리되며 복구할 수 없습니다. 큰 TXT는 새 한도에 맞춰 재분할합니다. 처리 중인 원본은 보호하며 그 용량보다 낮은 원본 한도는 적용하지 않습니다. 변경할 때마다 접속 메인 암호를 다시 확인합니다.</p>
+<button id="documents_limits_save" onclick="showStorageLimitPassword('documents')">한도 변경</button>
+<button onclick="loadStorageLimits('documents')">현재 한도 조회</button>
+<form id="documents_limits_confirm" hidden onsubmit="event.preventDefault();saveStorageLimits('documents')">
+<label>접속 메인 암호<input id="documents_limits_password" type="password" autocomplete="current-password" required></label>
+<button id="documents_limits_apply" type="submit">암호 확인·적용</button><button type="button" onclick="cancelStorageLimitPassword('documents')">취소</button></form>
+<div id="documents_limits_status" role="status"></div></div>
     <div class="panel">
       <h2>파일 요약·정보 추출</h2>
       <p>저장 원본 재사용: 파일 선택을 비우고 요청 내용에 파일명을 입력하세요. 같은 이름이 여러 개면 사용할 원본을 선택합니다.</p>
@@ -3624,7 +3714,7 @@ INDEX_HTML = """<!doctype html>
     </div>
     <div class="panel" style="margin-top:14px">
       <h3>저장된 요약·추출 결과</h3>
-      <p>최근 1,000건까지, TXT 파일당 최대 2MiB·전체 500MiB를 보관합니다. 한도를 넘으면 오래된 결과부터 정리합니다. 업로드 원본은 총 10GiB 한도에서 오래된 파일부터 삭제합니다. 처리 중인 원본은 보호합니다.</p>
+      <p>위에서 설정한 보관 건수·TXT 용량·원본 용량 한도에 따라 오래된 결과와 원본부터 정리합니다. 처리 중인 원본은 보호합니다.</p>
       <div id="doc_storage" class="history-paths"></div>
       <div class="test-toolbar"><button id="doc_prev" onclick="loadDocumentPage(docPage-1)">이전</button><span id="doc_page"></span><button id="doc_next" onclick="loadDocumentPage(docPage+1)">다음</button></div>
       <div style="overflow:auto"><table><thead><tr><th>파일</th><th>작업</th><th>저장 시각</th><th>실행 시작</th><th>실행 종료</th><th>소요 시간</th><th>출력 토큰</th><th>사용 모델</th><th>GPU·서버</th><th>결과·원본</th></tr></thead><tbody id="doc_rows"></tbody></table></div>
@@ -3695,8 +3785,26 @@ INDEX_HTML = """<!doctype html>
       <div id="telegram_messages" class="history-items" style="margin-top:12px"></div>
     </div>
     <div class="panel" style="margin-top:14px">
+      <h3 style="margin-top:0">사진 기억 보관 한도</h3>
+      <div class="grid">
+        <label>보관 건수<input id="photo_limit_count" type="number" min="1" max="100000"></label>
+        <label>TXT 파일당 MiB<input id="photo_limit_chunk" type="number" min="1" max="64"></label>
+        <label>TXT 전체 MiB<input id="photo_limit_text" type="number" min="1" max="1048576"></label>
+        <label>사진 원본 전체 MiB<input id="photo_limit_upload" type="number" min="1" max="104857600"></label>
+      </div>
+      <p>사진 보관소 전체에 적용됩니다. 한도를 낮추면 오래된 기억·TXT 또는 원본이 즉시 정리되며 복구할 수 없습니다. 처리 중 원본은 보호되며 다음 저장·조회 시 다시 정리합니다. 저장할 때마다 접속 메인 암호를 확인합니다.</p>
+      <button id="photo_limits_save" onclick="showPhotoLimitPassword()">한도 변경</button>
+      <button onclick="loadPhotoLimits()">현재 한도 조회</button>
+      <form id="photo_limits_confirm" hidden onsubmit="event.preventDefault();savePhotoLimits()">
+        <label>접속 메인 암호<input id="photo_limits_password" type="password" autocomplete="current-password" required></label>
+        <button id="photo_limits_apply" type="submit">암호 확인·적용</button>
+        <button type="button" onclick="cancelPhotoLimitPassword()">취소</button>
+      </form>
+      <div id="photo_limits_status" role="status"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
       <h3 style="margin-top:0">Telegram에서 테스트하기</h3>
-      <p>사진 기억: 캡처·사진의 설명에 <code>기억해 영수증</code>을 입력하면 원본과 OCR 내용을 저장합니다. <code>사진 검색 영수증</code> 또는 <code>사진 내용에서 영수증 검색해줘</code>로 관련 사진을 회신받으세요. 이미지 지원 모델이 필요합니다.</p>
+      <p>사진 기억: 캡처·사진의 설명에 <code>기억해 영수증</code>을 입력하면 원본과 OCR 내용을 저장합니다. <code>기억사진</code> 또는 <code>기억사진 영수증</code>으로 10장씩 조회합니다. <code>기억사진 페이지 2</code>로 다음 페이지를 봅니다. 보관 한도는 위의 사진 기억 보관 한도에서 확인·조정합니다. <code>기억사진 삭제 검색어</code> 또는 <code>기억사진 원본삭제 검색어</code>는 확인 코드 승인 후 실행합니다. 이미지 지원 모델이 필요합니다.</p>
       <ol><li>BotFather에서 만든 봇 토큰을 저장하고 <strong>저장된 토큰 연결 확인</strong> → <strong>수신 시작</strong>을 누릅니다.</li>
         <li>위의 <strong>텔레그램에서 봇 열기</strong> 링크로 봇을 열고 <code>/id</code>를 보냅니다. 회신된 ID와 메모를 <strong>허용 사용자 ID 관리</strong>에 입력하고 <strong>추가</strong>를 누릅니다.</li>
         <li>봇에게 <code>/ask 다른 내용 없이 ok만 회신해 주세요</code>를 보내세요. 아래 형식의 회신과 이 페이지의 수신·회신 내역을 확인합니다.</li>
@@ -3852,10 +3960,10 @@ for (const btn of document.querySelectorAll('nav button')) {
     document.getElementById(btn.dataset.tab).classList.add('active');
     if (btn.dataset.tab === 'imagegen') loadImageSettings();
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
-    if (btn.dataset.tab === 'memory') openMemoryTab();
+    if (btn.dataset.tab === 'memory') { openMemoryTab(); loadStorageLimits('memory'); }
     if (btn.dataset.tab === 'telegram') loadTelegramSettings();
-    if (btn.dataset.tab === 'documents') loadDocumentLibrary();
-    if (btn.dataset.tab === 'service') loadServiceActivity();
+    if (btn.dataset.tab === 'documents') { loadDocumentLibrary(); loadStorageLimits('documents'); }
+    if (btn.dataset.tab === 'service') { loadServiceActivity(); loadRoutingRanks(); }
   };
 }
 function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -4217,6 +4325,7 @@ async function loadTelegramSettings() {
     if (sequence === telegramSettingsSequence) {
       applyTelegramSettings(data);
       await loadTelegramMessages(1);
+      await loadPhotoLimits();
     }
     if (!telegramRefreshTimer) telegramRefreshTimer = window.setInterval(() => {
       if (document.getElementById('telegram').classList.contains('active') && !telegramBusy) refreshTelegramStatus();
@@ -5533,6 +5642,8 @@ for (const id of ['host','port','api_type','access_id','password']) {
 </script>
 <script src="/stored_documents.js"></script>
 <script src="/document_library.js"></script>
+<script src="/photo_memory_settings.js"></script>
+<script src="/storage_limits.js"></script>
 <script src="/service_activity.js"></script>
 </body>
 </html>
@@ -5683,7 +5794,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_path = urllib.parse.urlparse(self.path)
         request_path = parsed_path.path.rstrip("/") or "/"
-        if request_path in {"/stored_documents.js", "/service_activity.js", "/document_library.js", "/connection_monitor.js", "/response_renderer.js", "/pdf_prompt.js", "/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs", "/vendor/mermaid/mermaid.min.js"}:
+        if request_path in {"/storage_limits.js", "/photo_memory_settings.js", "/stored_documents.js", "/service_activity.js", "/document_library.js", "/connection_monitor.js", "/response_renderer.js", "/pdf_prompt.js", "/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs", "/vendor/mermaid/mermaid.min.js"}:
             body = (APP_DIR / request_path.lstrip("/")).read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/javascript; charset=utf-8")
@@ -5742,10 +5853,19 @@ class RoutingHandler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
             return
+        if request_path == "/api/service/priorities":
+            if not self.require_auth():
+                return
+            ranks = routing_priorities()
+            self.write_json({"ok": True, "targets": [
+                {"id": t.id, "name": t.name, "model": t.model, "gpu": selected_gpu_device(t),
+                 "host": t.host, "port": t.port, "enabled": t.enabled, "rank": ranks.get(t.id)}
+                for t in load_targets()]})
+            return
         if request_path == "/api/service/activity":
             if not self.require_auth():
                 return
-            self.write_json(SERVICE_ACTIVITY.snapshot())
+            self.write_json({**SERVICE_ACTIVITY.snapshot(), "failovers": failover_history()[:50]})
             return
         if request_path.startswith("/api/documents"):
             if not self.require_auth():
@@ -5784,6 +5904,17 @@ class RoutingHandler(BaseHTTPRequestHandler):
                     self.write_json({"ok": False, "error": "잘못된 문서 경로입니다."}, 404)
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, 400)
+            return
+        if request_path in {'/api/storage-limits/memory','/api/storage-limits/documents'}:
+            if not self.require_auth():
+                return
+            store = ExplicitMemoryStore(MEMORY_DB_PATH) if request_path.endswith('/memory') else get_document_library()
+            self.write_json({'ok':True,'limits':store.limits()})
+            return
+        if request_path == "/api/telegram/photo-limits":
+            if not self.require_auth():
+                return
+            self.write_json({'ok':True,'limits':get_telegram_bridge().photo_memory.limits()})
             return
         if request_path == "/api/telegram":
             if not self.require_auth():
@@ -5962,6 +6093,14 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 return
             if not self.require_auth():
                 return
+            if request_path == "/api/service/priorities":
+                origin = self.headers.get("Origin")
+                if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
+                    self.write_json({"ok": False, "error": "허용되지 않은 요청 출처입니다."}, 403)
+                    return
+                save_routing_priorities(payload.get("ranks"))
+                self.write_json({"ok": True})
+                return
             if request_path == "/api/server/restart":
                 manager = get_restart_manager()
                 result, launch = manager.prepare()
@@ -5970,6 +6109,27 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 finally:
                     if launch:
                         manager.launch(self.server.shutdown)
+                return
+            if request_path in {'/api/storage-limits/memory','/api/storage-limits/documents'}:
+                origin = self.headers.get('Origin')
+                if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
+                    self.write_json({'ok':False,'error':'허용되지 않은 요청 출처입니다.'},HTTPStatus.FORBIDDEN)
+                    return
+                if not valid_admin_password(str(payload.pop('password','') or '')):
+                    self.write_json({'ok':False,'error':'접속 메인 암호가 올바르지 않습니다.'},HTTPStatus.FORBIDDEN)
+                    return
+                store = ExplicitMemoryStore(MEMORY_DB_PATH) if request_path.endswith('/memory') else get_document_library()
+                self.write_json({'ok':True,'limits':store.save_limits(payload)})
+                return
+            if request_path == "/api/telegram/photo-limits":
+                origin = self.headers.get('Origin')
+                if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
+                    self.write_json({'ok':False,'error':'허용되지 않은 요청 출처입니다.'},HTTPStatus.FORBIDDEN)
+                    return
+                if not valid_admin_password(str(payload.pop('password', '') or '')):
+                    self.write_json({'ok':False,'error':'접속 메인 암호가 올바르지 않습니다.'}, HTTPStatus.FORBIDDEN)
+                    return
+                self.write_json({'ok':True,'limits':get_telegram_bridge().photo_memory.save_limits(payload)})
                 return
             if request_path == "/api/telegram/users":
                 self.write_json(get_telegram_bridge().manage_user(payload))

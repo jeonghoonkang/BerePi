@@ -26,6 +26,7 @@ class ExplicitMemoryStore:
         self.max_file_bytes = (max_file_bytes // 4096) * 4096
         if self.max_file_bytes < 65536:
             raise ValueError("Memory file limit must be at least 64 KiB.")
+        self.total_text_bytes = 0
         self.chunk_bytes = min(256 * 1024, self.max_file_bytes // 4)
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(str(self.path), threading.RLock())
@@ -47,11 +48,50 @@ class ExplicitMemoryStore:
         with self._lock, self.path.with_name(self.path.name + ".lock").open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
+                settings = self.path.with_name(self.path.name+'.limits.json')
+                if settings.exists():
+                    values = self._validate_limits(json.loads(settings.read_text()))
+                    self.max_file_bytes = values['max_file_bytes']
+                    self.total_text_bytes = values['total_text_bytes']
+                    self.chunk_bytes = min(256*1024,self.max_file_bytes//4)
                 if recover:
                     self._recover_deletions()
                 yield
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _validate_limits(values):
+        size,total = values.get('max_file_bytes'),values.get('total_text_bytes')
+        if isinstance(size,bool) or not isinstance(size,int) or not 65536 <= size <= 64*1024**2 or size%4096:
+            raise ValueError('기억 파일당 한도는 64KiB~64MiB이며 4KiB 배수여야 합니다.')
+        if isinstance(total,bool) or not isinstance(total,int) or not 0 <= total <= 1024**4:
+            raise ValueError('할 일 원문 전체 한도는 0(무제한)~1TiB 범위여야 합니다.')
+        return {'max_file_bytes':size,'total_text_bytes':total}
+
+    def limits(self):
+        with self._guard():
+            return {'max_file_bytes':self.max_file_bytes,'total_text_bytes':self.total_text_bytes}
+
+    def save_limits(self, values):
+        values = self._validate_limits(values)
+        with self._guard():
+            if any(path.stat().st_size > values['max_file_bytes'] for path in self.files()):
+                raise ValueError('새 파일당 한도보다 큰 기존 기억 파일이 있습니다. 기억 삭제로 파일 용량을 줄인 뒤 다시 설정하세요. 기존 기억은 변경하지 않았습니다.')
+            target = self.path.with_name(self.path.name+'.limits.json')
+            temporary = target.with_name(target.name+'.'+uuid.uuid4().hex+'.tmp')
+            try:
+                fd = os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                with os.fdopen(fd,'w') as stream:
+                    json.dump(values,stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary,target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self.max_file_bytes,self.total_text_bytes = values['max_file_bytes'],values['total_text_bytes']
+            self.chunk_bytes = min(256*1024,self.max_file_bytes//4)
+            return values
 
     @contextmanager
     def _connect(self, path: Path, *, enforce_limit: bool = True) -> Iterator[sqlite3.Connection]:
@@ -219,6 +259,11 @@ class ExplicitMemoryStore:
             raise ValueError("user_id and memory content are required.")
         memory_id, now = uuid.uuid4().hex, time.time()
         with self._guard():
+            if self.total_text_bytes and (metadata or {}).get('kind') != 'photo_ocr':
+                used = sum(len(doc['content'].encode('utf-8')) for _,_,doc in self._documents('memory')
+                           if doc.get('metadata',{}).get('kind') != 'photo_ocr')
+                if used+len(content.encode('utf-8')) > self.total_text_bytes:
+                    raise ValueError('해야 할 일 원문 전체 보관 한도에 도달했습니다. 기억킬로 확인 삭제하거나 웹에서 한도를 늘려 주세요.')
             self._write_document("memory", owner, memory_id, {
                 "content": content, "metadata": metadata or {}, "created_at": now,
                 "updated_at": now, "order": time.time_ns(),

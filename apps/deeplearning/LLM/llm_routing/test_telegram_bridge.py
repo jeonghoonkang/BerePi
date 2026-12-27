@@ -340,6 +340,8 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertTrue(self.route.call_args.args[0]['ocr_reply'])
         self.assertFalse(self.route.call_args.args[0]['use_memory'])
         self.assertIn('기억했습니다', self.sent[-1]['text'])
+        self.assertIn('사진으로 저장하겠습니다.',self.sent[-2]['text'])
+        self.assertTrue(list(self.bridge.photo_memory.root.glob('*/*.txt')))
         owner = 'telegram:123456:42:42:0'
         items = self.bridge.photo_memory.search(owner, '영수증 12345')
         self.assertEqual(len(items), 1)
@@ -353,6 +355,21 @@ class TelegramBridgeTests(unittest.TestCase):
         self.bridge.poll_once()
         self.bridge._send_saved_photo.assert_called_once()
         self.assertIsNone(read_json(self.bridge.state_path)['pending'])
+
+    def test_remembered_photo_command_returns_images_without_model_and_guides_deleted_original(self):
+        owner = 'telegram:123456:42:42:0'
+        image_id = self.bridge.photo_memory.save_image(owner,b'\xff\xd8\xffimage')
+        self.bridge.photo_memory.remember(owner,image_id,'영수증 1000','기억해 영수증')
+        self.bridge._send_saved_photo = Mock()
+        self.poll(self.update('기억사진'))
+        self.route.assert_not_called()
+        self.assertIn('1건',self.sent[-1]['text'])
+        self.bridge.poll_once()
+        self.bridge._send_saved_photo.assert_called_once()
+        self.bridge.photo_memory.path(owner,image_id).unlink()
+        self.poll(self.update('기억사진 영수증',2))
+        self.assertIn('다시 업로드',self.sent[-1]['text'])
+        self.route.assert_not_called()
 
     def test_photo_followup_remember_and_failed_ocr_cleanup(self):
         import base64

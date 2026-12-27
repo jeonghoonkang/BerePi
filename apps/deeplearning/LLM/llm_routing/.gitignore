@@ -27,3 +27,5 @@ telegram_state.messages_archive/
 *_photos/
 
 document_library_data/
+
+llm_targets.priorities.json

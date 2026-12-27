@@ -80,7 +80,11 @@ def handle_memory_command(payload: dict[str, Any], path: Path) -> dict[str, Any]
             if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{32}", parts[1]):
                 raise ValueError("미리보기에 표시된 '기억킬 확인 확인코드' 또는 '기억킬 취소 확인코드'를 입력하세요.")
             cancelled = parts[0] == "취소"
+            from photo_memory import PhotoMemory
+            PhotoMemory(path).cleanup(owner)
             count = store.confirm_deletion(owner, parts[1], cancel=cancelled)
+            if not cancelled:
+                PhotoMemory(path).cleanup(owner)
             response = "기억 삭제를 취소했습니다." if cancelled else f"확인한 기억 {count}개를 삭제했습니다."
             memory = {"action": "delete_cancelled" if cancelled else "deleted", "count": count}
         else:

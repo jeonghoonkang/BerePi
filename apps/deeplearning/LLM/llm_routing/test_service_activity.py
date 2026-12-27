@@ -1,4 +1,6 @@
 import http.client
+import tempfile
+from pathlib import Path
 import json
 import queue
 import threading
@@ -18,6 +20,50 @@ class ServiceActivityTests(unittest.TestCase):
         self.activity = ServiceActivity()
         self.target = routing.LLMTarget(id='gpu-one', name='GPU Server', host='192.0.2.1', port=8082,
             model='default-model', selected_gpu='0', selected_gpu_label='GPU 0: RTX 5090', password='private-secret')
+
+    def test_ranked_failover_changes_model_and_records_outcome(self):
+        targets = [self.target] + [routing.LLMTarget(id=name, name=name, model=name,
+                   host='example.org', port=80) for name in ('third','second')]
+        with tempfile.TemporaryDirectory() as root, patch.object(routing, 'LOG_DIR', Path(root)), \
+                patch.object(routing, 'load_targets', return_value=targets), \
+                patch.object(routing, 'routing_priorities', return_value={'second':2,'third':3}), \
+                patch.object(routing, 'choose_target', return_value=self.target), \
+                patch.object(routing, 'dispatch_prompt_to_target', side_effect=[
+                    routing.PromptDispatchError('private-secret timeout',1,self.target),
+                    {'ok':False,'error':'backend error'}, {'ok':True,'model':'third','response':'done'}]) as dispatch:
+            routing.route_prompt(Mock(headers={}), {'prompt':'question','model':'first'})
+            self.assertEqual([call.args[1]['model'] for call in dispatch.call_args_list], ['first','second','third'])
+            history = routing.failover_history()
+            self.assertEqual([e['status'] for e in history], ['success','retry','retry'])
+            self.assertEqual(len({e['request_id'] for e in history}),1)
+            self.assertNotIn('private-secret',str(history))
+
+    def test_manual_order_and_reset(self):
+        other = routing.LLMTarget(id='other', name='Other', host='example.org', port=80, model='second')
+        with tempfile.TemporaryDirectory() as root, patch.object(routing, 'CONFIG_PATH', Path(root)/'targets.json'), \
+                patch.object(routing, 'load_targets', return_value=[self.target, other]), \
+                patch.object(routing, 'scheduler_load', side_effect=lambda t: int(t is other)):
+            routing.save_routing_priorities({'gpu-one': None, 'other': 1})
+            with self.assertRaises(ValueError):
+                routing.save_routing_priorities({'gpu-one': 1, 'other': 1})
+            self.assertIs(routing.least_loaded_target([self.target, other]), other)
+            self.assertIs(routing.least_loaded_target([self.target]), self.target)
+            routing.save_routing_priorities({'gpu-one': None, 'other': None})
+            self.assertIs(routing.least_loaded_target([self.target, other]), self.target)
+
+    def test_priority_by_model_gpu_and_address(self):
+        for model, gpu, port, duration, error in [
+                ('a','A',80,1,None), ('a','A',80,3,None), ('a','A',80,20,'failed'),
+                ('b','A',80,4,None), ('a','B',80,2,None), ('a','A',81,8,None)]:
+            self.target.port = port
+            self.activity.queue('id', self.target, {}, 'client', gpu)
+            self.activity.start('id')
+            with patch('service_activity.time.monotonic', side_effect=[100,100+duration]):
+                self.activity.backend(model)
+                self.activity.finish('id', error)
+        rows = self.activity.snapshot()['priorities']
+        self.assertEqual([(r['rank'],r['score']) for r in rows], [(1,100),(1,100),(3,50),(4,25)])
+        self.assertEqual((rows[0]['count'], rows[0]['total_seconds']), (2,4))
 
     def test_lifecycle_real_model_start_and_monotonic_elapsed(self):
         body = activity_payload({'prompt':'latest question', 'model':'requested'}, feature='document_extract', stage='21–40페이지')

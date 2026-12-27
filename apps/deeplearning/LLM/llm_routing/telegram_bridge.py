@@ -681,7 +681,7 @@ class TelegramBridge:
                         '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
                         '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
                         '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
-                        '사진 + 기억해: 원본과 OCR 기억 · 사진 검색 검색어: 관련 원본 회신\n'
+                        '사진 + 기억해: 원본과 OCR TXT 기억 · 기억사진 [검색어]: 관련 원본 회신\n'
                         '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호\n기억해 내용 · 기억내용 · 기억내용 원본 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
             return self._pending_reply(message, history_id, response, authorized_request=False)
         if user_id not in config['allowed_user_ids']:
@@ -794,19 +794,32 @@ class TelegramBridge:
 
     def _photo_request(self, config, message, history_id, text, attachment=None):
         owner = f"telegram:{self._bot_id}:{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
-        self._acknowledge_memory(config, message, history_id, text)
+        self._acknowledge_memory(config, message, history_id, text, photo=attachment is not None)
         image_id = None
         try:
             current = self.settings()
             if not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids'] or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids']):
                 raise ValueError('허용 설정 변경으로 사진 요청을 취소했습니다.')
+            deletion = self.photo_memory.deletion_command(owner, text)
+            if deletion is not None:
+                return self._pending_reply(message, history_id, deletion)
             query = search_query(text)
             if query is not None:
+                page_match = re.search(r'(?:^|\s)페이지\s+(\d+)$', query)
+                page = max(1,int(page_match[1])) if page_match else 1
+                if page_match:
+                    query = query[:page_match.start()].strip()
                 matches = self.photo_memory.search(owner, query)
-                response = f'사진 검색 결과: {len(matches)}건' + ''.join(
-                    f"\n\n{i}. {item['content']}" for i, item in enumerate(matches, 1))
+                pages = max(1,(len(matches)+9)//10)
+                page = min(page,pages)
+                shown = matches[(page-1)*10:page*10]
+                available = [item for item in shown if self.photo_memory.path(owner,item['metadata']['image_id']).is_file()]
+                response = f'기억사진 검색 결과: {len(matches)}건 · {page}/{pages}페이지 (페이지당 10건)' + ''.join(
+                    f"\n\n{i}. {item['content'][:1000]}" + ('' if item in available else '\n원본이 삭제·정리되었습니다. 다시 업로드하세요.')
+                    for i, item in enumerate(shown,(page-1)*10+1))
+                response += '\n\n조회: 기억사진 [검색어] 페이지 번호\n삭제: 기억사진 삭제 검색어 · 원본만 삭제: 기억사진 원본삭제 검색어 (확인 후 실행)'
                 pending = self._pending_reply(message, history_id, response)
-                pending['photos'] = [item['metadata']['image_id'] for item in matches]
+                pending['photos'] = [item['metadata']['image_id'] for item in available]
                 pending['photo_owner'] = owner
                 pending['photo_next'] = 0
                 return pending
@@ -831,7 +844,7 @@ class TelegramBridge:
             return self._pending_reply(message, history_id, '사진 원본과 OCR 내용을 기억했습니다.\n\n' + ocr, metadata=result)
         except Exception as exc:
             if image_id:
-                self.photo_memory.path(owner, image_id).unlink(missing_ok=True)
+                self.photo_memory.discard(owner, image_id)
             error = self.safe_error(exc, config['bot_token'])
             return self._pending_reply(message, history_id, '사진 기억 요청 오류: ' + error, error=error)
 
@@ -860,12 +873,16 @@ class TelegramBridge:
         except urllib.error.HTTPError as exc:
             raise TelegramAPIError('사진 전송 HTTP 오류', code=exc.code) from None
 
-    def _acknowledge_memory(self, config: dict[str, Any], message: dict[str, Any], history_id: str, text: str) -> None:
+    def _acknowledge_memory(self, config: dict[str, Any], message: dict[str, Any], history_id: str, text: str, *, photo=False) -> None:
         response = ('기억 내용을 확인 중입니다. 잠시 기다려 주세요. 확인 후 다시 회신하겠습니다.'
                     if text in RECALL_COMMANDS else
                     '기억하겠습니다. 저장 중이니 잠시 기다려 주세요. 완료 후 다시 회신하겠습니다.'
                     if REMEMBER_COMMAND.fullmatch(text) else
                     '기억 명령을 접수했습니다. 처리 중이니 잠시 기다려 주세요. 결과는 완료 후 다시 회신하겠습니다.')
+        if photo:
+            response = '사진으로 저장하겠습니다. 원본과 OCR 내용을 별도 파일로 저장 중입니다. 잠시 기다려 주세요.'
+        elif search_query(text) is not None:
+            response = '기억한 사진을 확인 중입니다. 잠시 기다려 주세요.'
         if text.startswith(('기억킬', '저장킬')):
             response = '삭제 요청을 확인 중입니다. 잠시 기다려 주세요. 사용자 확인 후에만 삭제합니다.'
             if re.match(r'^(?:기억킬|저장킬)[\s:：,]+확인\s', text):

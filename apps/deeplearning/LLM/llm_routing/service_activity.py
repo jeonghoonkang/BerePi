@@ -112,6 +112,31 @@ class ServiceActivity:
         with self.lock:
             self.current.pop(identifier, None)
 
+    def _priorities(self):
+        fields = ('model', 'host', 'port', 'gpu', 'gpu_selection', 'gpu_basis')
+        groups = {}
+        for row in self.recent:
+            if row['status'] != 'done' or row['model_started_at'] is None:
+                continue
+            key = tuple(row[field] for field in fields)
+            group = groups.setdefault(key, dict(zip(fields, key), count=0, total_seconds=0))
+            group['count'] += 1
+            group['total_seconds'] += row['duration_seconds']
+        for group in groups.values():
+            group['average_seconds'] = group['total_seconds'] / group['count']
+        ranked = sorted(groups.values(), key=lambda g: g['average_seconds'])
+        previous = None
+        for index, group in enumerate(ranked, 1):
+            # Use millisecond resolution to avoid division by zero on very fast calls.
+            elapsed = max(0.001, round(group['average_seconds'], 3))
+            if elapsed != previous:
+                rank = index
+                previous = elapsed
+            if index == 1:
+                fastest = elapsed
+            group.update(rank=rank, score=round(100 * fastest / elapsed, 2))
+        return ranked
+
     def snapshot(self):
         now = time.monotonic()
         def public(row):
@@ -124,7 +149,7 @@ class ServiceActivity:
             return item
         with self.lock:
             rows = [public(row) for row in self.current.values()]
-            return {'ok': True, 'requests': rows, 'recent': [public(row) for row in reversed(self.recent)],
+            return {'ok': True, 'requests': rows, 'priorities': self._priorities(), 'recent': [public(row) for row in reversed(self.recent)],
                 'features': [{'id': key, 'name': name, 'description': description,
                     'active': sum(row['feature']==key and row['status']!='queued' for row in rows),
                     'queued': sum(row['feature']==key and row['status']=='queued' for row in rows)}

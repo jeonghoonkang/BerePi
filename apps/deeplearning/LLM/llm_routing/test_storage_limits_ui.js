@@ -1,0 +1,36 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const vm=require('node:vm');
+const fs=require('node:fs');
+function setup(){
+ const elements=new Map(),calls=[];
+ const element=id=>{if(!elements.has(id))elements.set(id,{value:'',hidden:true,disabled:false,textContent:'',focus(){}});return elements.get(id);};
+ const policies={memory:{max_file_bytes:2097152,total_text_bytes:0},documents:{result_limit:1000,chunk_bytes:2097152,text_limit:524288000,upload_limit:10737418240}};
+ let fail=false;
+ const context=vm.createContext({document:{getElementById:element},api:async(path,options)=>{calls.push({path,options});if(fail)throw Error('암호 오류');return {limits:policies[path.split('/').pop()]};}});
+ vm.runInContext(fs.readFileSync(__dirname+'/storage_limits.js','utf8'),context);
+ return {context,element,calls,setFailure:value=>fail=value};
+}
+for(const kind of ['memory','documents']){
+ test(kind+' limits require a fresh password for each write and clear it on success',async()=>{
+  const h=setup();await h.context.loadStorageLimits(kind);
+  h.context.showStorageLimitPassword(kind);
+  h.element(kind+'_limits_password').value='main-secret';
+  await h.context.saveStorageLimits(kind);
+  const body=JSON.parse(h.calls[1].options.body);
+  assert.equal(body.password,'main-secret');
+  assert.equal(h.element(kind+'_limits_password').value,'');
+  assert.equal(h.element(kind+'_limits_confirm').hidden,true);
+  h.context.showStorageLimitPassword(kind);
+  await h.context.saveStorageLimits(kind);
+  assert.equal(h.calls.length,2);
+ });
+ test(kind+' limits retain editable settings after a bad password',async()=>{
+  const h=setup();await h.context.loadStorageLimits(kind);h.context.showStorageLimitPassword(kind);
+  h.element(kind+'_limits_password').value='wrong';h.setFailure(true);
+  await h.context.saveStorageLimits(kind);
+  assert.equal(h.element(kind+'_limits_password').value,'');
+  assert.equal(h.element(kind+'_limits_apply').disabled,false);
+  assert.match(h.element(kind+'_limits_status').textContent,/암호 오류/);
+ });
+}
