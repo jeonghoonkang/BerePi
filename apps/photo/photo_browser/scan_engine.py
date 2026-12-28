@@ -173,6 +173,13 @@ class ScanEngine:
                 else:
                     capture.update(date_key='unknown', date_basis='unknown', filesystem_modified_at=None)
             sha256 = digest(path, control=self.check)
+            if old is None:
+                candidates = getattr(self, 'relocations', {}).get((sha256, stat.st_size), [])
+                if len(candidates) == 1:
+                    # Only an absent path in this source can be a move. Copies at
+                    # still-present paths and ambiguous matches retain distinct IDs.
+                    old = candidates.pop()
+                    capture = copy.deepcopy(old['capture'])
             item = copy.deepcopy(old) if old else {'media_id': uid(), 'classification': {'category_id': source.get('category', 'family'), 'owner_id': source.get('owner_id', 'default'), 'person_ids': [], 'events': [], 'tags': []}, 'locations': [], 'lifecycle': {'status': 'active'}, 'revision': 0}
             if item['lifecycle']['status'] == 'source_unregistered':
                 item['lifecycle'] = {'status': 'active'}
@@ -323,6 +330,15 @@ class ScanEngine:
                 from scan_duplicates import ScanDuplicateIndex
                 duplicates = ScanDuplicateIndex(library, items)
                 known = {loc['uri']: item for item in items for loc in item['locations'] if loc['role'] == 'source' and loc.get('source_id') == self.source_id}
+                from collections import defaultdict
+                self.relocations = defaultdict(list)
+                present = {entry['uri'] for entry in self.entries}
+                for item in items:
+                    locations = [loc for loc in item['locations'] if loc['role'] == 'source']
+                    if (item['lifecycle']['status'] == 'active' and len(locations) == 1
+                            and locations[0].get('source_id') == self.source_id
+                            and locations[0]['uri'] not in present):
+                        self.relocations[item['sha256'], item['size_bytes']].append(item)
                 with results_path.open('ab') as results:
                     try:
                         for ordinal in range(len(records), len(self.entries)):

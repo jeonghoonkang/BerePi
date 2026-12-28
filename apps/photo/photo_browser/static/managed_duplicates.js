@@ -4,7 +4,7 @@
   const allPhotos = document.getElementById('managed-duplicates-all');
   const scopeLabel = scope => scope === 'managed' ? 'managed 전체' : '소스 간 동일 사진';
   let resultScope = 'sources';
-  const panel = document.getElementById('managed-duplicates-panel');
+  const panel = document.getElementById('duplicates-panel');
   const force = document.getElementById('managed-duplicates-force');
   const history = document.getElementById('managed-duplicates-history');
   const files = document.getElementById('managed-duplicates-files');

@@ -89,14 +89,16 @@ class IncrementalMergeTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in hashing.call_args_list], [target])
         self.assertEqual(self.library.merge()['fast_skipped_count'], 1)
 
-    def test_category_change_copies_to_the_new_path(self):
-        self.baseline()
+    def test_category_change_reuses_the_existing_content(self):
+        target = self.baseline()
         item = self.library.items()[0]
         self.library.edit([item['media_id']], {'category_id': 'travel'})
         result = self.library.merge()
         self.assertEqual(result['fast_skipped_count'], 0)
-        self.assertEqual(result['operations'][0]['status'], 'copied')
-        self.assertIn('/travel/', result['operations'][0]['destination'])
+        self.assertEqual(result['operations'][0]['status'], 'reused')
+        self.assertEqual(result['operations'][0]['destination'], str(target))
+        self.assertEqual(result['disk_space']['copy_bytes'], 0)
+        self.assertEqual(self.library.merge()['fast_skipped_count'], 1)
 
     def test_collision_suffix_can_be_skipped_without_hashing_occupied_names(self):
         self.photo('a.jpg', 'red')

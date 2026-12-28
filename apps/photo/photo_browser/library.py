@@ -969,56 +969,38 @@ class Library:
                 stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
     @staticmethod
-    def cross_source_photos(items):
-        """Find exact duplicates in this merge without reading originals or similarity results."""
-        first_source, shared = {}, set()
-        for item in items:
-            if item['lifecycle']['status'] != 'active' or item.get('media_type') != 'image' or not item.get('sha256'):
-                continue
-            key = (item['sha256'], item['size_bytes'])
-            for loc in item['locations']:
-                if loc['role'] == 'source' and loc.get('source_id'):
-                    if first_source.setdefault(key, loc['source_id']) != loc['source_id']:
-                        shared.add(key)
-        return shared
+    def merge_content_keys(items):
+        """Exact media identity is independent of source, filename and classification."""
+        return {(item['sha256'], item['size_bytes']) for item in items
+                if item['lifecycle']['status'] == 'active'
+                and item.get('media_type') in {'image', 'video'} and item.get('sha256')}
 
     @staticmethod
-    def managed_by_content(items, excluded=(), shared=()):
+    def managed_by_content(items):
         """Index existing catalog locations once, then verify disk bytes before sharing."""
         paths = defaultdict(dict)
         for item in items:
-            if item['lifecycle']['status'] != 'active' or item.get('media_type') != 'image':
+            if item['lifecycle']['status'] != 'active' or item.get('media_type') not in {'image', 'video'}:
                 continue
             for loc in item['locations']:
                 if loc['role'] == 'managed' and loc.get('status') == 'available' and loc.get('path'):
                     content = (item['sha256'], item['size_bytes'])
-                    if loc['path'] not in excluded or content in shared:
-                        paths[content][loc['path']] = True
+                    paths[content][loc['path']] = True
         return paths
 
     @staticmethod
-    def planned_content(item, hashes, planned):
+    def planned_content(item):
         content = (item['sha256'], item['size_bytes'])
-        # Same-source sharing is limited to the validated members of an exact group.
-        if content in planned:
-            return content
-        if item['media_id'] in hashes.get('similar_matches', {}):
-            return ('similar', *content)
-        return None
+        # Catalog SHA-256/size is authoritative; similarity search is optional.
+        return content
 
     def existing_managed_copy(self, root, item, reserved, hashes, on_compare, planned=None):
-        # A deliberate classification change of an already merged item still relocates it.
-        if item.get('media_type') != 'image':
+        if item.get('media_type') not in {'image', 'video'}:
             return None
-        for loc in item['locations']:
-            if loc['role'] == 'managed' and loc.get('status') == 'available':
-                verified = loc.get('merge_verification') or {}
-                if not verified.get('shared_managed') or verified.get('base_path') != str(self.merge_target(root, item)):
-                    return None
         content_key = (item['sha256'], item['size_bytes'])
         # Only a dry run may share a path that has not been published yet.
         if planned is not None:
-            prior = planned.get(self.planned_content(item, hashes, planned))
+            prior = planned.get(self.planned_content(item))
             if prior is not None:
                 return prior
         paths = hashes.get('managed', {}).get(content_key, ())
@@ -1084,9 +1066,9 @@ class Library:
                 number += 1
                 continue
             reserved[key] = item['sha256']
-            if planned is not None and item.get('media_type') == 'image':
-                content = self.planned_content(item, hashes, planned)
-                if content is not None and planned.get(content) is None:
+            if planned is not None and item.get('media_type') in {'image', 'video'}:
+                content = self.planned_content(item)
+                if planned.get(content) is None:
                     planned[content] = candidate
             return candidate
 
@@ -1117,8 +1099,8 @@ class Library:
         targets = {}
         reserved, hashes = {}, {} if hashes is None else hashes
         if shared is None:
-            shared = self.cross_source_photos(pending)
-        hashes['managed'] = self.managed_by_content(items, hashes.pop('session_copies', ()), shared)
+            shared = self.merge_content_keys(pending)
+        hashes['managed'] = self.managed_by_content(items)
         planned = dict.fromkeys(shared)
         fast_count = 0
         dirty_estimates = []
@@ -1327,17 +1309,14 @@ class Library:
         hashes = {'similar_matches': similar.matches, 'similar_targets': similar.preferred}
         # Include completed items when resuming so a newly published copy can serve
         # the other sources even if only one source remains in the pending list.
-        shared_photos = (self.cross_source_photos(i for i in items if i['media_id'] in wanted)
-                         if source_id is None else set())
-        planned = dict.fromkeys(shared_photos) if preview else None
-        if resume:
-            hashes['session_copies'] = {op['destination'] for op in operations if op['status'] == 'copied'}
+        content_keys = self.merge_content_keys(i for i in items if i['media_id'] in wanted)
+        planned = dict.fromkeys(content_keys) if preview else None
         if preview:
             hashes['managed'] = self.managed_by_content(items)
         if not preview:
             pending = [item for item in items if item['media_id'] in wanted
                        and item['media_id'] not in completed and item['lifecycle']['status'] == 'active']
-            space = self.merge_space(root, items, pending, progress, hashes=hashes, source_id=source_id, shared=shared_photos)
+            space = self.merge_space(root, items, pending, progress, hashes=hashes, source_id=source_id, shared=content_keys)
             state['disk_space'] = space
             if not space['ok']:
                 details = ' / '.join(f"{v['path']}: 여유 {v['free_bytes'] / 1048576:.1f} MiB, 필요 {v['required_bytes'] / 1048576:.1f} MiB"
@@ -1424,7 +1403,7 @@ class Library:
                 if match:
                     similar.check_original(item['media_id'])
                     op['similar_match'] = match
-                previous_plan = planned.get(self.planned_content(item, hashes, planned)) if preview else None
+                previous_plan = planned.get(self.planned_content(item)) if preview else None
                 fast = self.fast_merge_target(root, item, reserved)
                 if fast is not None:
                     target = fast
@@ -1448,6 +1427,16 @@ class Library:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 verified_copy_stat = None
                 if target.exists():
+                    # A fresh shared reference must not conceal a changed source.
+                    if fast is None and not any(
+                            loc['role'] == 'managed' and loc.get('status') == 'available'
+                            and loc.get('path') == str(target) for loc in item['locations']):
+                        with self.materialize(source_location) as source:
+                            source_stat = source.stat()
+                            if (source_stat.st_size != item['size_bytes'] or
+                                    source_stat.st_mtime_ns != item.get('mtime_ns')):
+                                if digest(source) != item['sha256']:
+                                    raise ValueError('원본이 변경되었습니다. 다시 스캔하세요.')
                     op['status'] = 'reused'
                     if fast is not None:
                         op['fast_skipped'] = True
@@ -1501,7 +1490,7 @@ class Library:
                     merge_updates[item['media_id']] = item
                     if match:
                         similar.preferred[content] = str(target)
-                    if item.get('media_type') == 'image' and content in shared_photos:
+                    if item.get('media_type') in {'image', 'video'}:
                         # The next duplicate must pass the normal managed-file verification.
                         hashes['managed'][content][str(target)] = True
             except (MergeLowSpaceError, OSError) as exc:
@@ -1562,7 +1551,7 @@ class Library:
         report['destination_conflicts'] = sorted(conflicts)
         report['renamed_count'] = sum(bool(op.get('renamed')) for op in operations)
         report['warning'] = ('같은 출력 경로에 서로 다른 내용의 파일이 예정되어 있습니다. 분류나 파일명을 조정하세요.'
-                             if conflicts else '여러 소스의 새 사진은 크기·SHA-256이 같으면 관리 파일 하나를 공유합니다. 같은 이름에 내용이 다르면 _중복, _중복_2 등으로 보존합니다. 미리보기 이후 파일이 바뀌면 실행 경로도 달라질 수 있습니다.')
+                             if conflicts else '사진·동영상은 소스·이름·분류와 관계없이 크기·SHA-256이 같으면 관리 파일 하나를 공유합니다. 같은 이름에 내용이 다르면 _중복, _중복_2 등으로 보존합니다. 미리보기 이후 파일이 바뀌면 실행 경로도 달라질 수 있습니다.')
         if places and places.warning:
             report['warning'] += '\n' + places.warning
         if state.get('warning'):

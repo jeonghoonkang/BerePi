@@ -930,8 +930,8 @@ class LibraryTests(unittest.TestCase):
         result = restarted.merge(resume=result['merge_id'])
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(result['processed'], 4)
-        self.assertTrue(all(op['status'] == 'copied' for op in result['operations']))
-        self.assertEqual(len(list((self.root / 'organized').rglob('*.jpg'))), 4)
+        self.assertEqual([op['status'] for op in result['operations']], ['copied'] + ['reused'] * 3)
+        self.assertEqual(len(list((self.root / 'organized').rglob('*.jpg'))), 1)
 
     def test_changed_original_no_overwrite_and_integrity(self):
         source = self.photo()
@@ -1115,10 +1115,15 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(item['media_type'], expected)
         result = self.library.merge()
         self.assertEqual(len(result['operations']), 8)
+        by_id = {item['media_id']: item for item in items}
+        unique = len({(item['sha256'], item['size_bytes']) for item in items})
+        self.assertEqual(sum(op['status'] == 'copied' for op in result['operations']), unique)
+        self.assertEqual(result['destination_count'], unique)
         for operation in result['operations']:
-            self.assertEqual(operation['status'], 'copied')
+            self.assertIn(operation['status'], {'copied', 'reused'})
             destination = Path(operation['destination'])
-            self.assertEqual(destination.read_bytes(), (self.source / destination.name).read_bytes())
+            source = Path(by_id[operation['media_id']]['locations'][0]['path'])
+            self.assertEqual(destination.read_bytes(), source.read_bytes())
 
     def test_video_capture_metadata(self):
         video = self.source / 'clip.mp4'

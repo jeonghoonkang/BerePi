@@ -29,9 +29,8 @@
 <div class="tab-menu-item"><button data-tab="directory-tree-panel" aria-describedby="tree-menu-help">디렉토리 트리</button><p id="tree-menu-help" class="tab-menu-help">원본·라이브러리 폴더를 펼쳐 사진을 봅니다.</p></div>
 <div class="tab-menu-item"><button data-tab="sources-panel" aria-describedby="sources-menu-help">소스·스캔·병합</button><p id="sources-menu-help" class="tab-menu-help">원본을 등록·스캔하고 관리 폴더로 복사합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="trash-panel" aria-describedby="trash-menu-help">휴지통</button><p id="trash-menu-help" class="tab-menu-help">보관한 관리 파일을 복원하거나 영구 삭제합니다.</p></div>
-<div class="tab-menu-item"><button data-tab="duplicates-panel" aria-describedby="duplicates-menu-help">중복 파일</button><p id="duplicates-menu-help" class="tab-menu-help">내용이 같은 파일과 중복 후보를 확인합니다.</p></div>
+<div class="tab-menu-item"><button data-tab="duplicates-panel" aria-describedby="duplicates-menu-help">중복 파일·managed 정리</button><p id="duplicates-menu-help" class="tab-menu-help">동일 DB 항목과 managed 사본을 한 곳에서 검사하고 정리합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="similar-panel" aria-describedby="similar-help">유사 사진 찾기</button><p id="similar-help" class="tab-menu-help">선택한 소스의 원본끼리 크기와 화면을 비교합니다. 관리 폴더는 제외합니다.</p></div>
-<div class="tab-menu-item"><button data-tab="managed-duplicates-panel" aria-describedby="managed-duplicates-help">managed 내부중복 삭제</button><p id="managed-duplicates-help" class="tab-menu-help">관리 폴더 전체 또는 소스 간 동일 사진을 검사하고 중복 사본을 정리합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="duplicate-sources-panel" aria-describedby="duplicate-sources-menu-help">중복 소스 찾기</button><p id="duplicate-sources-menu-help" class="tab-menu-help">스캔 목록이 같은 소스를 비교·정리합니다.</p></div>
 <div class="tab-menu-item"><button data-tab="folder-panel" aria-describedby="folder-menu-help">기존 폴더 탐색</button><p id="folder-menu-help" class="tab-menu-help">서버 폴더의 사진·동영상을 직접 둘러봅니다.</p></div>
 <div class="tab-menu-item"><button data-tab="upload-panel" aria-describedby="upload-menu-help">파일 업로드</button><p id="upload-menu-help" class="tab-menu-help">내 기기의 파일을 서버 폴더에 올립니다.</p></div>
@@ -57,52 +56,6 @@
 <h3>소스 × 분류 × 사용자 조합</h3><label>조합 검색 <input id="summary-filter" type="search" placeholder="소스 ID·분류·사용자 ID"></label><p id="summary-group-count"></p><div class="summary-table-scroll" tabindex="0" aria-label="분류·사용자 조합별 현황 표, 가로 스크롤 가능"><table><caption>활성 항목 기준, 여러 조합이 있는 소스는 행을 나누어 표시</caption><thead><tr><th scope="col">소스 ID</th><th scope="col">분류</th><th scope="col">사용자 ID</th><th scope="col">항목 수</th><th scope="col">원본 파일</th><th scope="col">원본 디렉토리</th><th scope="col">관리 파일</th><th scope="col">관리 디렉토리</th><th scope="col">항목 용량</th></tr></thead><tbody id="summary-groups"></tbody></table></div><button id="summary-more" type="button" hidden>조합 100개 더 보기</button><p id="summary-note" class="summary-note"></p>
 </div></details>
 {% include 'similar_photos.html' %}
-<section id="managed-duplicates-panel" class="panel" hidden>
-<h2>managed 내부중복 삭제</h2>
-<p>관리 폴더 전체 검사는 유사 사진 검색 이력 없이 하위 폴더까지 확인합니다. 크기가 같은 사진은 SHA-256으로 대조합니다. 휴지통과 심볼릭 링크는 제외합니다.</p>
-<button id="managed-duplicates-all">managed 전체 사진 중복 검사</button>
-<label><input id="managed-duplicates-force" type="checkbox"> 전체 해시 다시 계산</label>
-<p class="tab-menu-help">두 검사 모두 DB와 일치하는 관리 사본을 한 장 이상 남겨야 합니다. DB 미등록 또는 불일치 파일은 조회만 가능합니다.</p>
-<p>‘유사 사진 찾기’에서 두 소스 이상에 걸쳐 발견된 동일 사진만 확인하려면 아래 검색을 사용하세요.</p>
-<button id="managed-duplicates-search">중복 사본 검색</button>
-<button id="managed-missing-search">managed에 없는 소스 중복 사진 검색</button>
-<p id="managed-duplicates-history" class="tab-menu-help"></p>
-<details id="managed-duplicates-files" class="path-settings">
-<summary>검사별 처리 파일 목록</summary>
-<p class="tab-menu-help">검사 시점의 기록입니다. DB와 일치한 사본, 제외된 파일과 읽기 오류를 모두 포함합니다.</p>
-<div class="tools">
-<label>검사 일시 <select id="managed-files-run"></select></label>
-<button type="button" id="managed-files-refresh">목록 새로고침</button>
-<button type="button" id="managed-files-save" disabled>선택 검사 TXT 저장</button>
-<button type="button" id="managed-files-prev" disabled>이전</button>
-<button type="button" id="managed-files-next" disabled>다음</button>
-</div>
-<p id="managed-files-status" role="status"></p>
-<p id="managed-files-save-status" role="status"></p>
-<ol id="managed-files-list"></ol>
-</details>
-<details id="managed-archives" class="path-settings">
-<summary>검사 목록 TXT 보관함</summary>
-<p class="tab-menu-help">검사가 끝날 때마다 전체 목록을 별도 파일로 저장합니다. 예전 기록은 위에서 검사 일시를 선택하고 ‘선택 검사 TXT 저장’을 누르세요.</p>
-<div class="tools">
-<label>보관 파일 <select id="managed-archive-choice"></select></label>
-<button type="button" id="managed-archive-refresh">보관함 새로고침</button>
-<a id="managed-archive-view" target="_blank" rel="noopener" hidden>TXT 보기</a>
-<a id="managed-archive-download" hidden>TXT 다운로드</a>
-</div>
-<p id="managed-archive-status" role="status"></p>
-</details>
-<p id="managed-duplicates-status" role="status"></p>
-<progress id="managed-duplicates-progress" max="100" hidden></progress>
-<fieldset id="managed-duplicates-folders" hidden>
-<legend>경로별 일괄 정리</legend>
-<label for="managed-duplicates-folder-choice">휴지통으로 보낼 경로와 보관 경로</label>
-<select id="managed-duplicates-folder-choice"></select>
-<button id="managed-duplicates-folder-preview" type="button" disabled>일괄 이동 미리보기</button>
-<div id="managed-duplicates-folder-plan"></div>
-</fieldset>
-<div id="managed-duplicates-results"></div>
-</section>
 <section id="source-health-panel" class="panel" hidden>
 <h2>원본 경로 점검 · 해결 이력</h2>
 <p>DB에 기록된 로컬·마운트 원본의 위치를 점검합니다. 파일이 없어졌다는 사실만으로 이동·삭제·장치 연결 해제를 단정하지 않습니다. 라이브러리 관리 복사본과 태그는 그대로 유지합니다.</p>
@@ -250,12 +203,59 @@
 <h3>• 병합 보고서 기록</h3><p>범위별로 서로 다른 최신 완료 결과 두 건을 보관합니다. 처리 시각만 달라지면 최신 기록으로 갱신합니다. 이어하기는 같은 병합 ID의 새 실행 보고서로 기록합니다.</p><button id="refresh-merge-reports">보고서 새로고침</button><div id="merge-report-list"></div><button id="more-merge-reports" hidden>이전 보고서 더 보기</button></section>
 <section id="trash-panel" class="panel" hidden><h2>휴지통</h2><p>관리 복사본만 이동합니다. 등록된 소스 원본은 유지합니다. 영구 삭제는 복구할 수 없습니다.</p><button id="refresh-trash">새로고침</button><div id="trash-list"></div></section>
 <section id="duplicate-sources-panel" class="panel" hidden><h2>중복 소스 찾기</h2><p>소스 ID가 달라도 스캔된 파일의 상대 경로 목록·개별 크기·개수·총 용량이 같으면 묶어서 표시합니다. 파일 내용 일치 여부는 마지막 스캔의 SHA-256으로 별도 표시합니다. 실제 디스크 상태와 다를 수 있으니 각 소스의 스캔을 완료한 뒤 비교하세요.</p><p>소스 해제 시 해당 소스 전용 관리 복사본은 영구 삭제합니다. 원본 사진과 다른 소스도 참조하는 공유 복사본은 보존합니다. 해제된 소스의 전용 사진은 라이브러리·병합 대상에서 제외하며, 다시 소스를 등록하고 스캔하면 원본에서 복사할 수 있습니다.</p><button id="find-duplicate-sources">중복 소스 검색</button><p id="duplicate-sources-status" role="status"></p><div id="duplicate-sources-list"></div></section>
-<section id="duplicates-panel" class="panel" hidden><h2>중복 파일</h2><p>확정 중복은 SHA-256 기준입니다. 같은 촬영 시각·인접 GPS 후보는 별도 사진일 수 있습니다.</p><p>동일 파일만 선택할 수 있습니다. 그룹마다 한 항목 이상 남깁니다. 관리 항목과 단독 관리 복사본을 휴지통으로 옮기며 소스 원본과 공유 복사본은 유지합니다.</p>
+<section id="duplicates-panel" class="panel" hidden><h2>중복 파일·managed 정리</h2><p>DB 기준 동일 항목과 실제 managed 사본을 이 탭에서 정리합니다. DB 항목 정리와 managed 사본 휴지통 이동을 선택할 수 있습니다.</p><h3>DB 기준 동일 항목</h3><p>확정 중복은 SHA-256 기준입니다. 같은 촬영 시각·인접 GPS 후보는 별도 사진일 수 있습니다.</p><p>동일 파일만 선택할 수 있습니다. 그룹마다 한 항목 이상 남깁니다. 관리 항목과 단독 관리 복사본을 휴지통으로 옮기며 소스 원본과 공유 복사본은 유지합니다.</p>
 <div class="tools"><button id="refresh-duplicates">새로고침</button><button id="duplicate-auto">그룹별 첫 항목 남기고 일괄 선택</button>
 <button id="duplicate-reset">선택 해제</button><button id="duplicate-remove" disabled>선택 삭제</button>
 <button id="duplicate-restore" hidden>방금 삭제한 항목 복원</button></div>
 <p id="duplicate-status" role="status"></p><p>한 번에 최대 3,000개를 선택할 수 있습니다. 이전 삭제 묶음은 휴지통 탭에서 복원하세요.</p>
-<div id="duplicates-list"></div></section>
+<div id="duplicates-list"></div>
+<section id="managed-duplicates-panel" aria-label="managed 사본 검사">
+<h3>managed 사본 검사·휴지통 이동</h3>
+<p>관리 폴더 전체 검사는 유사 사진 검색 이력 없이 하위 폴더까지 확인합니다. 크기가 같은 사진은 SHA-256으로 대조합니다. 휴지통과 심볼릭 링크는 제외합니다.</p>
+<button id="managed-duplicates-all">managed 전체 사진 중복 검사</button>
+<label><input id="managed-duplicates-force" type="checkbox"> 전체 해시 다시 계산</label>
+<p class="tab-menu-help">두 검사 모두 DB와 일치하는 관리 사본을 한 장 이상 남겨야 합니다. DB 미등록 또는 불일치 파일은 조회만 가능합니다.</p>
+<p>‘유사 사진 찾기’에서 두 소스 이상에 걸쳐 발견된 동일 사진만 확인하려면 아래 검색을 사용하세요.</p>
+<button id="managed-duplicates-search">중복 사본 검색</button>
+<button id="managed-missing-search">managed에 없는 소스 중복 사진 검색</button>
+<p id="managed-duplicates-history" class="tab-menu-help"></p>
+<details id="managed-duplicates-files" class="path-settings">
+<summary>검사별 처리 파일 목록</summary>
+<p class="tab-menu-help">검사 시점의 기록입니다. DB와 일치한 사본, 제외된 파일과 읽기 오류를 모두 포함합니다.</p>
+<div class="tools">
+<label>검사 일시 <select id="managed-files-run"></select></label>
+<button type="button" id="managed-files-refresh">목록 새로고침</button>
+<button type="button" id="managed-files-save" disabled>선택 검사 TXT 저장</button>
+<button type="button" id="managed-files-prev" disabled>이전</button>
+<button type="button" id="managed-files-next" disabled>다음</button>
+</div>
+<p id="managed-files-status" role="status"></p>
+<p id="managed-files-save-status" role="status"></p>
+<ol id="managed-files-list"></ol>
+</details>
+<details id="managed-archives" class="path-settings">
+<summary>검사 목록 TXT 보관함</summary>
+<p class="tab-menu-help">검사가 끝날 때마다 전체 목록을 별도 파일로 저장합니다. 예전 기록은 위에서 검사 일시를 선택하고 ‘선택 검사 TXT 저장’을 누르세요.</p>
+<div class="tools">
+<label>보관 파일 <select id="managed-archive-choice"></select></label>
+<button type="button" id="managed-archive-refresh">보관함 새로고침</button>
+<a id="managed-archive-view" target="_blank" rel="noopener" hidden>TXT 보기</a>
+<a id="managed-archive-download" hidden>TXT 다운로드</a>
+</div>
+<p id="managed-archive-status" role="status"></p>
+</details>
+<p id="managed-duplicates-status" role="status"></p>
+<progress id="managed-duplicates-progress" max="100" hidden></progress>
+<fieldset id="managed-duplicates-folders" hidden>
+<legend>경로별 일괄 정리</legend>
+<label for="managed-duplicates-folder-choice">휴지통으로 보낼 경로와 보관 경로</label>
+<select id="managed-duplicates-folder-choice"></select>
+<button id="managed-duplicates-folder-preview" type="button" disabled>일괄 이동 미리보기</button>
+<div id="managed-duplicates-folder-plan"></div>
+</fieldset>
+<div id="managed-duplicates-results"></div>
+</section>
+</section>
 <section id="upload-panel" class="panel" hidden><h2>사진·동영상 업로드</h2><p>이 컴퓨터에서 선택한 파일을 웹서버의 지정 디렉토리에 저장합니다. 같은 이름은 _중복, _중복_2 등의 이름으로 보존합니다.</p>
 <form id="upload-form"><label for="upload-directory">서버 저장 디렉토리</label><div class="directory-update-bar"><input id="upload-directory" value="{{ initial }}" required><button id="upload-use-current" type="button">현재 탐색 경로 사용</button><button id="upload-create-directory" type="button">디렉토리 생성</button></div><p>허용된 루트 안의 경로를 지정하세요. 없는 경로는 디렉토리 생성 버튼으로 상위 폴더까지 함께 만들 수 있습니다. 업로드한 파일을 라이브러리에서 보려면 해당 디렉토리를 소스로 등록한 뒤 스캔하세요.</p><label for="upload-files">사진·동영상 선택 (한 번에 최대 100개)</label><input id="upload-files" type="file" multiple accept=".jpg,.jpeg,.png,.gif,.webp,.mp4,.mov,.avi" required><p id="upload-limits">업로드 한도 확인 중…</p><div class="tools"><button id="upload-start" type="submit">업로드 시작</button><button id="upload-stop" type="button" disabled>현재 파일 완료 후 중지</button><button id="upload-open-folder" type="button" hidden>저장 폴더 탐색</button></div></form><p id="upload-status" role="status" aria-live="polite"></p><progress id="upload-progress" max="100" value="0" aria-label="현재 파일 업로드 진행률" hidden></progress><ul id="upload-results" aria-label="파일별 업로드 결과"></ul></section>
 <section id="folder-panel" class="panel" hidden><form id="location"><label for="path">시스템 디렉토리</label><div class="pathbar"><button id="up" type="button" aria-label="상위 폴더" disabled>↑ 상위</button><input id="path" value="{{ initial }}" required><button id="scan-start" type="submit">스캔 시작</button></div></form>
@@ -281,4 +281,4 @@
 <script src="{{ url_for('static', filename='source_comparison.js', v='20261118-db-cleanup') }}"></script>
 <script src="{{ url_for('static', filename='similar_photos.js', v='similar-runs-1') }}"></script>
 <script src="{{ url_for('static', filename='duplicate_cleanup.js', v='20261118-cleanup-summary') }}"></script>
-<script src="{{ url_for('static', filename='server_network.js') }}"></script><script src="{{ url_for('static', filename='app.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='scan_duplicates.js', v='20261121-scan-duplicates') }}"></script><script src="{{ url_for('static', filename='merge_review.js', v='1') }}"></script><script src="{{ url_for('static', filename='library.js', v='merge-review-1') }}"></script><script src="{{ url_for('static', filename='workflow.js') }}"></script><script src="{{ url_for('static', filename='directory_update.js') }}"></script><script src="{{ url_for('static', filename='uploads.js') }}"></script><script src="{{ url_for('static', filename='category_merges.js') }}"></script><script src="{{ url_for('static', filename='nominatim.js') }}"></script><script src="{{ url_for('static', filename='nominatim_statistics.js') }}"></script><script src="{{ url_for('static', filename='nominatim_scan.js') }}"></script><script src="{{ url_for('static', filename='source_folders.js', v='merge-review-1') }}"></script><script src="{{ url_for('static', filename='directory_tree.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='source_health.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='storage_usage.js', v='photo-capacity-1') }}"></script><script src="{{ url_for('static', filename='retention.js') }}"></script><script src="{{ url_for('static', filename='managed_duplicates.js', v='managed-all-1') }}"></script></body></html>
+<script src="{{ url_for('static', filename='server_network.js') }}"></script><script src="{{ url_for('static', filename='app.js', v='20261123-popup-navigation') }}"></script><script src="{{ url_for('static', filename='scan_duplicates.js', v='20261121-scan-duplicates') }}"></script><script src="{{ url_for('static', filename='merge_review.js', v='1') }}"></script><script src="{{ url_for('static', filename='library.js', v='dedup-unified-1') }}"></script><script src="{{ url_for('static', filename='workflow.js') }}"></script><script src="{{ url_for('static', filename='directory_update.js') }}"></script><script src="{{ url_for('static', filename='uploads.js') }}"></script><script src="{{ url_for('static', filename='category_merges.js') }}"></script><script src="{{ url_for('static', filename='nominatim.js') }}"></script><script src="{{ url_for('static', filename='nominatim_statistics.js') }}"></script><script src="{{ url_for('static', filename='nominatim_scan.js') }}"></script><script src="{{ url_for('static', filename='source_folders.js', v='merge-review-1') }}"></script><script src="{{ url_for('static', filename='directory_tree.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='source_health.js', v='source-path-health-1') }}"></script><script src="{{ url_for('static', filename='storage_usage.js', v='photo-capacity-1') }}"></script><script src="{{ url_for('static', filename='retention.js') }}"></script><script src="{{ url_for('static', filename='managed_duplicates.js', v='dedup-unified-1') }}"></script></body></html>
