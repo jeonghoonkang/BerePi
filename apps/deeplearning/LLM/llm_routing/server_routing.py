@@ -3716,11 +3716,19 @@ INDEX_HTML = """<!doctype html>
         <button class="memory-write" onclick="deleteMemorySelection()">선택한 TXT·OCR 삭제</button>
         <button class="memory-write" onclick="markMemorySelection()">선택한 TXT·OCR 삭제전 표시</button>
         <button class="memory-write" onclick="deletePendingMemoryContent()">삭제 예정 내용 삭제</button>
+        <button class="memory-write" onclick="openBulkMemoryCategory()">선택한 TXT 분류 변경</button>
         <span id="memory_selection_status" role="status"></span>
         <button id="memory_prev" onclick="loadMemoryPage(memoryPage - 1)" disabled>이전</button>
         <span id="memory_page_info" class="history-page-info">1 / 1 페이지</span>
         <button id="memory_next" onclick="loadMemoryPage(memoryPage + 1)" disabled>다음</button>
         <span id="memory_count_info" class="model-status">저장된 기억 확인 중...</span>
+      </div>
+      <div id="memory_bulk_category_panel" hidden>
+        <label>변경할 분류<select id="memory_bulk_category" onchange="document.getElementById('memory_bulk_new_category').hidden = this.value !== '__new__'"></select></label>
+        <input id="memory_bulk_new_category" placeholder="새 분류: 업무/출장" hidden>
+        <button class="memory-write" onclick="applyBulkMemoryCategory()">선택한 TXT에 적용</button>
+        <button class="memory-write" onclick="document.getElementById('memory_bulk_category_panel').hidden = true">취소</button>
+        <small>현재 페이지에서 체크한 TXT만 변경합니다. OCR 항목은 지원하지 않습니다.</small>
       </div>
       <div id="memory_storage_info" class="history-paths"></div>
       <details style="margin-top:10px"><summary>저장 파일별 용량</summary><div id="memory_files" class="history-paths"></div></details>
@@ -4523,7 +4531,7 @@ function renderMemoryPage(data) {
     `<article class="history-item" ${item.metadata?.pending_content_delete ? 'style="background:#f1f1f1;color:#666"' : ''}><div class="history-item-header">
       ${item.metadata?.pending_content_delete ? '<strong>삭제 예정</strong>' : ''}
       ${item.metadata?.ocr_deleted ? '<span>OCR 삭제됨</span>' :
-        `<label><input type="checkbox" class="memory-write" style="width:auto;min-height:0" data-content-id="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}"> ${item.metadata?.kind==='photo_ocr'?'OCR':'TXT'} 선택</label>`}
+        `<label><input type="checkbox" class="memory-write" style="width:auto;min-height:0" data-content-id="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" data-kind="${item.metadata?.kind === 'photo_ocr' ? 'photo' : 'text'}" data-updated-at="${esc(item.updated_at)}"> ${item.metadata?.kind==='photo_ocr'?'OCR':'TXT'} 선택</label>`}
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
       <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
       <span>분류: ${esc(item.category_label || '미분류')}</span>
@@ -4556,6 +4564,8 @@ function setMemoryBusy(busy) {
   document.getElementById('memory_filter').disabled = busy;
   document.getElementById('memory_kind').disabled = busy;
   document.getElementById('memory_category').disabled = busy;
+  document.getElementById('memory_bulk_category').disabled = busy;
+  document.getElementById('memory_bulk_new_category').disabled = busy;
   document.querySelectorAll('#memory .memory-write').forEach(button => { button.disabled = busy; });
 }
 async function runMemoryAction(action, memoryId = '') {
@@ -4656,6 +4666,59 @@ document.getElementById('memory_items').addEventListener('click', event => {
   const button = event.target.closest('[data-memory-edit]');
   if (button) editMemoryText(button);
 });
+function selectedTextMemoryRows() {
+  const rows = [...document.querySelectorAll('#memory_items [data-content-id]:checked')];
+  if (!rows.length) throw new Error('분류를 변경할 TXT 메모를 선택하세요.');
+  if (rows.some(row => row.dataset.kind !== 'text')) throw new Error('TXT 메모만 선택하세요. OCR 선택을 해제해 주세요.');
+  return rows;
+}
+function openBulkMemoryCategory() {
+  if (memoryBusy) return;
+  try { selectedTextMemoryRows(); }
+  catch (error) { document.getElementById('memory_selection_status').textContent = error.message; return; }
+  const select = document.getElementById('memory_bulk_category');
+  select.replaceChildren(new Option('미분류', ''));
+  const categories = new Set([...document.getElementById('memory_category').options].map(option => option.value).filter(value => value && value !== '미분류'));
+  for (const name of [...categories].sort()) select.append(new Option(name, name));
+  select.append(new Option('새 분류 입력', '__new__'));
+  document.getElementById('memory_bulk_new_category').value = '';
+  document.getElementById('memory_bulk_new_category').hidden = true;
+  document.getElementById('memory_bulk_category_panel').hidden = false;
+}
+async function applyBulkMemoryCategory() {
+  if (memoryBusy) return;
+  const status = document.getElementById('memory_selection_status');
+  let rows;
+  try { rows = selectedTextMemoryRows(); }
+  catch (error) { status.textContent = error.message; return; }
+  const value = document.getElementById('memory_bulk_category').value;
+  const category = value === '__new__' ? document.getElementById('memory_bulk_new_category').value.trim() : value;
+  if (value === '__new__' && !category) { status.textContent = '새 분류를 입력하세요.'; return; }
+  if (category) {
+    const parts = category.split('/');
+    if (parts.length !== 2 || parts.some(part => !part || [...part].length > 64 || ['.', '..'].includes(part) || /[\\s\\\\]/.test(part))) {
+      status.textContent = '분류는 공백 없는 상위/하위 형식으로 입력하세요.';
+      return;
+    }
+  }
+  const selected = rows.map(row => ({owner:row.dataset.owner, id:row.dataset.contentId,
+    original:row.closest('article').querySelector('.history-content').textContent,
+    updatedAt:Number(row.dataset.updatedAt)}));
+  if (!window.confirm(`선택한 TXT ${selected.length}건의 분류를 ${category || '미분류'}로 변경할까요? 원문은 유지합니다.`)) return;
+  setMemoryBusy(true);
+  let done = 0;
+  try {
+    for (const item of selected) {
+      await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'edit_text',user_id:item.owner,memory_id:item.id,content:item.original,
+          expected_content:item.original,expected_updated_at:item.updatedAt,category})});
+      done++;
+    }
+    status.textContent = `${done}건 분류 변경 완료 · ${category || '미분류'}`;
+    document.getElementById('memory_bulk_category_panel').hidden = true;
+  } catch (error) { status.textContent = `${done}건 변경 후 중단 · ${error.message}. 나머지 항목은 다시 확인해 주세요.`; }
+  finally { await loadMemoryPage(memoryPage); setMemoryBusy(false); }
+}
 async function markMemorySelection() {
   if (memoryBusy) return;
   const rows = [...document.querySelectorAll('#memory_items [data-content-id]:checked')];
