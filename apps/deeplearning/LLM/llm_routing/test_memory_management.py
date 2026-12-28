@@ -9,6 +9,40 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
+    def test_edit_existing_memory_category_and_return_to_uncategorized(self):
+        store = ExplicitMemoryStore(self.path)
+        mid = store.remember('a', '기존 메모', {'kind':'todo'})
+        store.mark_content_deletion('a', mid)
+        before = store.list_for_user('a', None)[0]
+        request = {'action':'edit_text','user_id':'a','memory_id':mid,'content':'기존 메모',
+                   'expected_content':'기존 메모','expected_updated_at':before['updated_at'],'category':'업무/출장'}
+        memory_action(self.path, request)
+        row = store.list_for_user('a', None)[0]
+        self.assertEqual(row['metadata']['category_path'], ['업무','출장'])
+        self.assertTrue(row['metadata']['pending_content_delete'])
+        self.assertEqual(row['id'], mid)
+        self.assertEqual(row['created_at'], before['created_at'])
+        self.assertEqual(memory_page(self.path, 'a', browse=True, category='업무/출장')['total_count'], 1)
+        with self.assertRaises(ValueError):
+            memory_action(self.path, {**request,'category':'개인/건강'})
+        memory_action(self.path, {**request,'category':'','expected_updated_at':row['updated_at']})
+        self.assertNotIn('category_path', store.list_for_user('a', None)[0]['metadata'])
+        self.assertEqual(memory_page(self.path, 'a', browse=True, category='미분류')['total_count'], 1)
+
+    def test_category_edit_rejects_invalid_input_without_changing_content(self):
+        store = ExplicitMemoryStore(self.path)
+        mid = store.remember('a', '원본', {'kind':'todo','category_path':['업무','출장']})
+        for category in ('업무', '/출장', '업무/', '업무/출장/호텔', '업무/출장 추가', None, [], '../출장'):
+            with self.subTest(category=category), self.assertRaises(ValueError):
+                memory_action(self.path, {'action':'edit_text','user_id':'a','memory_id':mid,
+                    'content':'덮어쓰기','expected_content':'원본','category':category})
+        row = store.list_for_user('a', None)[0]
+        self.assertEqual(row['content'], '원본')
+        self.assertEqual(row['metadata']['category_path'], ['업무','출장'])
+        memory_action(self.path, {'action':'edit_text','user_id':'a','memory_id':mid,
+            'content':'내용만 수정','expected_content':'원본'})
+        self.assertEqual(store.list_for_user('a', None)[0]['metadata']['category_path'], ['업무','출장'])
+
     def test_category_filter_legacy_owner_pagination_and_scoped_deletion(self):
         from memory_commands import handle_memory_command
         for index in range(26):

@@ -240,14 +240,21 @@ class ExplicitMemoryStore:
                 "targets": [("memory", memory_id)], "photo_stub": doc})
             self._recover_deletions()
 
-    def edit_text(self, owner: str, memory_id: str, content: str, expected_content: str) -> None:
+    def edit_text(self, owner: str, memory_id: str, content: str, expected_content: str, *,
+                  change_category: bool = False, category_path: list[str] | None = None,
+                  expected_updated_at: float | None = None) -> None:
         if not isinstance(content, str) or not content.strip() or not isinstance(expected_content, str):
             raise ValueError('수정할 내용과 기존 내용이 필요합니다. 빈 내용은 저장할 수 없습니다.')
+        if change_category and category_path is not None:
+            if (not isinstance(category_path, list) or len(category_path) != 2
+                    or any(not isinstance(p, str) or not p or len(p) > 64 or p in {'.', '..'}
+                           or re.search(r'[\s/\\]', p) for p in category_path)):
+                raise ValueError('분류는 공백 없는 상위/하위 두 단계로 입력하세요.')
         with self._guard():
             doc = next((row for _, key, row in self._documents('memory', owner) if key == memory_id), None)
             if doc is None or doc['metadata'].get('kind') == 'photo_ocr':
                 raise ValueError('수정할 텍스트 기억을 찾을 수 없습니다.')
-            if doc['content'] != expected_content:
+            if doc['content'] != expected_content or (expected_updated_at is not None and doc['updated_at'] != expected_updated_at):
                 raise ValueError('다른 요청에서 내용이 변경되었습니다. 새로고침 후 다시 수정하세요.')
             if self.total_text_bytes:
                 used = sum(len(row['content'].encode('utf-8')) for _, _, row in self._documents('memory')
@@ -255,6 +262,11 @@ class ExplicitMemoryStore:
                 if used - len(doc['content'].encode('utf-8')) + len(content.encode('utf-8')) > self.total_text_bytes:
                     raise ValueError('해야 할 일 원문 전체 보관 한도를 초과합니다.')
             doc['content'] = content
+            if change_category:
+                if category_path is None:
+                    doc['metadata'].pop('category_path', None)
+                else:
+                    doc['metadata']['category_path'] = list(category_path)
             doc['updated_at'] = time.time()
             self._write_document('deletion', owner, uuid.uuid4().hex, {
                 'targets': [('memory', memory_id)], 'photo_stub': doc})

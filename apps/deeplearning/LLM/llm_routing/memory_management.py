@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from photo_memory import PhotoMemory
-from memory_commands import handle_memory_command, memory_owner, category_label
+from memory_commands import handle_memory_command, memory_owner, category_label, parse_categorized_memory
 from reliable_layer.memory import ExplicitMemoryStore
 
 MEMORY_PAGE_SIZE = 25
@@ -92,8 +92,18 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if action == 'raw':
         return handle_memory_command({'user_id': owner, 'prompt': '기억내용 원본'}, path)
     if action == 'edit_text':
+        category = payload.get('category', '')
+        if not isinstance(category, str):
+            raise ValueError('분류는 문자열로 입력하세요.')
+        category_path = None
+        if category:
+            _, category_path = parse_categorized_memory(f'분류 {category} 내용')
+            if category_path is None or '/'.join(category_path) != category:
+                raise ValueError('분류는 공백 없는 상위/하위 두 단계로 입력하세요.')
         ExplicitMemoryStore(path).edit_text(owner, str(payload.get('memory_id') or ''),
-                                           payload.get('content'), payload.get('expected_content'))
+                                           payload.get('content'), payload.get('expected_content'),
+                                           change_category='category' in payload, category_path=category_path,
+                                           expected_updated_at=payload.get('expected_updated_at'))
         return {'ok': True}
     if action == 'mark_content_deletion':
         ExplicitMemoryStore(path).mark_content_deletion(owner, str(payload.get('memory_id') or ''))

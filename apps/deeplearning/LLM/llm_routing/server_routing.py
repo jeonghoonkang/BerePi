@@ -4527,7 +4527,7 @@ function renderMemoryPage(data) {
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
       <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
       <span>분류: ${esc(item.category_label || '미분류')}</span>
-      ${item.metadata?.kind === 'photo_ocr' ? '' : `<button class="memory-write" data-memory-edit="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" ${memoryBusy ? 'disabled' : ''}>수정</button>`}
+      ${item.metadata?.kind === 'photo_ocr' ? '' : `<button class="memory-write" data-memory-edit="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" data-category="${esc(item.category_label === '미분류' ? '' : item.category_label || '')}" data-updated-at="${esc(item.updated_at)}" ${memoryBusy ? 'disabled' : ''}>수정</button>`}
       ${item.metadata?.kind !== 'photo_ocr' ? '' : item.original_bytes == null ? '<span>원본 없음</span>' :
         `<span>원본 ${memorySize(item.original_bytes)}</span>
         ${memoryPhotoControls(item, item.user_id || data.user_id)}
@@ -4610,6 +4610,21 @@ function editMemoryText(button) {
   const input = document.createElement('textarea');
   input.value = original;
   input.rows = 5;
+  const categoryLabel = document.createElement('label');
+  categoryLabel.textContent = '분류';
+  const category = document.createElement('select');
+  const currentCategory = button.dataset.category || '';
+  const categories = new Set([...document.getElementById('memory_category').options].map(option => option.value).filter(value => value && value !== '미분류'));
+  if (currentCategory) categories.add(currentCategory);
+  category.append(new Option('미분류', ''));
+  for (const name of [...categories].sort()) category.append(new Option(name, name));
+  category.append(new Option('새 분류 입력', '__new__'));
+  category.value = currentCategory;
+  categoryLabel.append(category);
+  const newCategory = document.createElement('input');
+  newCategory.placeholder = '새 분류: 업무/출장 (공백 없이 두 단계)';
+  newCategory.hidden = true;
+  category.onchange = () => { newCategory.hidden = category.value !== '__new__'; };
   const save = document.createElement('button');
   save.textContent = '저장';
   save.className = 'memory-write';
@@ -4619,18 +4634,21 @@ function editMemoryText(button) {
   save.onclick = async () => {
     if (memoryBusy) return;
     if (!input.value.trim()) { alert('수정할 내용을 입력하세요.'); return; }
+    const selectedCategory = category.value === '__new__' ? newCategory.value.trim() : category.value;
+    if (category.value === '__new__' && !selectedCategory) { alert('새 분류를 상위/하위 형식으로 입력하세요.'); return; }
     setMemoryBusy(true);
     cancel.disabled = true;
     try {
       await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({action:'edit_text',user_id:button.dataset.owner,memory_id:button.dataset.memoryEdit,
-          content:input.value,expected_content:original})});
-      document.getElementById('memory_selection_status').textContent = '수정 내용을 저장했습니다.';
+          content:input.value,expected_content:original,category:selectedCategory,
+          expected_updated_at:Number(button.dataset.updatedAt)})});
+      document.getElementById('memory_selection_status').textContent = '내용과 분류를 저장했습니다. 현재 분류 필터와 다르면 목록에서 제외됩니다.';
       await loadMemoryPage(memoryPage);
     } catch (error) { document.getElementById('memory_selection_status').textContent = `수정 실패 · ${error.message}`; }
     finally { cancel.disabled = false; setMemoryBusy(false); }
   };
-  editor.append(input, save, cancel);
+  editor.append(input, categoryLabel, newCategory, save, cancel);
   article.append(editor);
   input.focus();
 }
