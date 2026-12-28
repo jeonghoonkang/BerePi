@@ -4488,6 +4488,7 @@ function renderMemoryPage(data) {
         `<label><input type="checkbox" class="memory-write" style="width:auto;min-height:0" data-content-id="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}"> ${item.metadata?.kind==='photo_ocr'?'OCR':'TXT'} 선택</label>`}
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
       <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
+      ${item.metadata?.kind === 'photo_ocr' ? '' : `<button class="memory-write" data-memory-edit="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" ${memoryBusy ? 'disabled' : ''}>수정</button>`}
       ${item.metadata?.kind !== 'photo_ocr' ? '' : item.original_bytes == null ? '<span>원본 없음</span>' :
         `<span>원본 ${memorySize(item.original_bytes)}</span>
         ${memoryPhotoControls(item, item.user_id || data.user_id)}
@@ -4547,6 +4548,44 @@ async function runMemoryAction(action, memoryId = '') {
     setMemoryBusy(false);
   }
 }
+function editMemoryText(button) {
+  if (memoryBusy) return;
+  const article = button.closest('article');
+  if (article.querySelector('.memory-editor')) return;
+  const original = article.querySelector('.history-content').textContent;
+  const editor = document.createElement('div');
+  editor.className = 'memory-editor';
+  const input = document.createElement('textarea');
+  input.value = original;
+  input.rows = 5;
+  const save = document.createElement('button');
+  save.textContent = '저장';
+  save.className = 'memory-write';
+  const cancel = document.createElement('button');
+  cancel.textContent = '취소';
+  cancel.onclick = () => editor.remove();
+  save.onclick = async () => {
+    if (memoryBusy) return;
+    if (!input.value.trim()) { alert('수정할 내용을 입력하세요.'); return; }
+    setMemoryBusy(true);
+    cancel.disabled = true;
+    try {
+      await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'edit_text',user_id:button.dataset.owner,memory_id:button.dataset.memoryEdit,
+          content:input.value,expected_content:original})});
+      document.getElementById('memory_selection_status').textContent = '수정 내용을 저장했습니다.';
+      await loadMemoryPage(memoryPage);
+    } catch (error) { document.getElementById('memory_selection_status').textContent = `수정 실패 · ${error.message}`; }
+    finally { cancel.disabled = false; setMemoryBusy(false); }
+  };
+  editor.append(input, save, cancel);
+  article.append(editor);
+  input.focus();
+}
+document.getElementById('memory_items').addEventListener('click', event => {
+  const button = event.target.closest('[data-memory-edit]');
+  if (button) editMemoryText(button);
+});
 async function markMemorySelection() {
   if (memoryBusy) return;
   const rows = [...document.querySelectorAll('#memory_items [data-content-id]:checked')];
@@ -6364,7 +6403,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(get_telegram_bridge().test_connection())
                 return
             if request_path == "/api/memories":
-                if payload.get("action") in {"delete_photo_original", "delete_selected_content", "mark_content_deletion", "delete_pending_content"}:
+                if payload.get("action") in {"delete_photo_original", "delete_selected_content", "mark_content_deletion", "delete_pending_content", "edit_text"}:
                     origin = self.headers.get("Origin")
                     if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
                         self.write_json({"error": "허용되지 않은 요청 출처입니다."}, 403)

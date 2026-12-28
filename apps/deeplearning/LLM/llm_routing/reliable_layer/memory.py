@@ -240,6 +240,26 @@ class ExplicitMemoryStore:
                 "targets": [("memory", memory_id)], "photo_stub": doc})
             self._recover_deletions()
 
+    def edit_text(self, owner: str, memory_id: str, content: str, expected_content: str) -> None:
+        if not isinstance(content, str) or not content.strip() or not isinstance(expected_content, str):
+            raise ValueError('수정할 내용과 기존 내용이 필요합니다. 빈 내용은 저장할 수 없습니다.')
+        with self._guard():
+            doc = next((row for _, key, row in self._documents('memory', owner) if key == memory_id), None)
+            if doc is None or doc['metadata'].get('kind') == 'photo_ocr':
+                raise ValueError('수정할 텍스트 기억을 찾을 수 없습니다.')
+            if doc['content'] != expected_content:
+                raise ValueError('다른 요청에서 내용이 변경되었습니다. 새로고침 후 다시 수정하세요.')
+            if self.total_text_bytes:
+                used = sum(len(row['content'].encode('utf-8')) for _, _, row in self._documents('memory')
+                           if row.get('metadata', {}).get('kind') != 'photo_ocr')
+                if used - len(doc['content'].encode('utf-8')) + len(content.encode('utf-8')) > self.total_text_bytes:
+                    raise ValueError('해야 할 일 원문 전체 보관 한도를 초과합니다.')
+            doc['content'] = content
+            doc['updated_at'] = time.time()
+            self._write_document('deletion', owner, uuid.uuid4().hex, {
+                'targets': [('memory', memory_id)], 'photo_stub': doc})
+            self._recover_deletions()
+
     def mark_content_deletion(self, owner: str, memory_id: str) -> None:
         with self._guard():
             doc = next((row for _, key, row in self._documents("memory", owner)

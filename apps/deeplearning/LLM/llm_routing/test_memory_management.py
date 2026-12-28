@@ -9,6 +9,52 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
+    def test_pending_deletions_follow_all_normal_items_across_pages(self):
+        store = ExplicitMemoryStore(self.path)
+        ids = [store.remember('a', f'항목 {index}', {'kind': 'todo'}) for index in range(28)]
+        # Mark the newest items so the pre-existing date order would put them first.
+        for mid in ids[-2:]:
+            store.mark_content_deletion('a', mid)
+        before = store.admin_snapshot('a')['items']
+        expected = [row['id'] for row in before if not row['metadata'].get('pending_content_delete')]
+        expected += [row['id'] for row in before if row['metadata'].get('pending_content_delete')]
+        first = memory_page(self.path, 'a', 1, browse=True)
+        last = memory_page(self.path, 'a', 2, browse=True)
+        rows = first['items'] + last['items']
+        self.assertEqual([row['id'] for row in rows], expected)
+        self.assertFalse(any(row['metadata'].get('pending_content_delete') for row in first['items']))
+        self.assertTrue(all(row['metadata'].get('pending_content_delete') for row in last['items'][-2:]))
+        pending = memory_page(self.path, 'a', browse=True, kind='pending')
+        self.assertEqual(pending['total_count'], 2)
+
+    def test_edit_text_persists_id_metadata_and_checks_stale_input(self):
+        store = ExplicitMemoryStore(self.path)
+        mid = store.remember('a', '지급신청. 오사카호텔', {'kind': 'todo'})
+        store.mark_content_deletion('a', mid)
+        before = store.list_for_user('a', None)[0]
+        memory_action(self.path, {'action': 'edit_text', 'user_id': 'a', 'memory_id': mid,
+                                 'content': '지급신청 완료\n오사카호텔 확인', 'expected_content': before['content']})
+        after = ExplicitMemoryStore(self.path).list_for_user('a', None)[0]
+        self.assertEqual(after['id'], mid)
+        self.assertEqual(after['created_at'], before['created_at'])
+        self.assertEqual(after['metadata'], before['metadata'])
+        self.assertEqual(after['content'], '지급신청 완료\n오사카호텔 확인')
+        for owner, text, expected in [('a', '재수정', before['content']), ('b', '변경', after['content']),
+                                      ('a', '  ', after['content'])]:
+            with self.subTest(owner=owner, text=text), self.assertRaises(ValueError):
+                memory_action(self.path, {'action': 'edit_text', 'user_id': owner, 'memory_id': mid,
+                                         'content': text, 'expected_content': expected})
+        self.assertEqual(store.list_for_user('a', None)[0]['content'], after['content'])
+
+    def test_edit_text_enforces_total_limit_without_losing_original(self):
+        store = ExplicitMemoryStore(self.path)
+        mid = store.remember('a', 'old', {'kind': 'todo'})
+        store.save_limits({'max_file_bytes': 2097152, 'total_text_bytes': 3})
+        with self.assertRaises(ValueError):
+            memory_action(self.path, {'action': 'edit_text', 'user_id': 'a', 'memory_id': mid,
+                                     'content': 'larger', 'expected_content': 'old'})
+        self.assertEqual(store.list_for_user('a', None)[0]['content'], 'old')
+
     def test_pending_marks_persist_and_only_marked_scoped_content_is_deleted(self):
         from photo_memory import PhotoMemory
         store = ExplicitMemoryStore(self.path)

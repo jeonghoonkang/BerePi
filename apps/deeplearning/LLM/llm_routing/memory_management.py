@@ -23,6 +23,9 @@ def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='al
         items = [item for item in items if item['metadata'].get('pending_content_delete') and not item['metadata'].get('ocr_deleted')]
     elif kind != 'all':
         items = [item for item in items if (item['metadata'].get('kind') == 'photo_ocr') == (kind == 'photo')]
+    # Stable partition before pagination: pending deletions belong at the end
+    # of the entire result, retaining the existing order within each group.
+    items.sort(key=lambda item: bool(item['metadata'].get('pending_content_delete')))
     pages = max(1, (len(items) + MEMORY_PAGE_SIZE - 1) // MEMORY_PAGE_SIZE)
     page = max(1, min(page, pages))
     offset = (page - 1) * MEMORY_PAGE_SIZE
@@ -76,6 +79,10 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if not owner:
         raise ValueError("기억 ID가 필요합니다.")
     action = str(payload.get("action") or "")
+    if action == 'edit_text':
+        ExplicitMemoryStore(path).edit_text(owner, str(payload.get('memory_id') or ''),
+                                           payload.get('content'), payload.get('expected_content'))
+        return {'ok': True}
     if action == 'mark_content_deletion':
         ExplicitMemoryStore(path).mark_content_deletion(owner, str(payload.get('memory_id') or ''))
         return {'ok': True}
