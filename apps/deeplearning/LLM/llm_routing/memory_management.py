@@ -17,9 +17,11 @@ def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='al
     store = ExplicitMemoryStore(path)
     snapshot = store.admin_snapshot(owner.strip() or None) if browse else store.snapshot_for_user(owner)
     items = snapshot.pop("items")
-    if kind not in ('all','photo','text'):
+    if kind not in ('all','photo','text','pending'):
         raise ValueError('잘못된 기억 필터입니다.')
-    if kind != 'all':
+    if kind == 'pending':
+        items = [item for item in items if item['metadata'].get('pending_content_delete') and not item['metadata'].get('ocr_deleted')]
+    elif kind != 'all':
         items = [item for item in items if (item['metadata'].get('kind') == 'photo_ocr') == (kind == 'photo')]
     pages = max(1, (len(items) + MEMORY_PAGE_SIZE - 1) // MEMORY_PAGE_SIZE)
     page = max(1, min(page, pages))
@@ -52,9 +54,31 @@ def memory_photo(path: Path, owner: str, memory_id: str) -> Path:
 
 def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     owner = memory_owner(payload)
+    action = str(payload.get('action') or '')
+    if action == 'delete_pending_content':
+        if payload.get('confirmed') is not True:
+            raise ValueError('삭제 예정 내용 삭제를 확인하세요.')
+        kind = payload.get('kind', 'all')
+        if kind not in ('all', 'photo', 'text', 'pending'):
+            raise ValueError('잘못된 기억 필터입니다.')
+        items = ExplicitMemoryStore(path).admin_snapshot(owner or None)['items']
+        count = 0
+        for item in items:
+            meta = item['metadata']
+            if not meta.get('pending_content_delete') or meta.get('ocr_deleted'):
+                continue
+            if kind in ('photo', 'text') and (meta.get('kind') == 'photo_ocr') != (kind == 'photo'):
+                continue
+            memory_action(path, {'action': 'delete_selected_content', 'user_id': item['user_id'],
+                                 'memory_id': item['id'], 'confirmed': True})
+            count += 1
+        return {'ok': True, 'deleted_count': count}
     if not owner:
         raise ValueError("기억 ID가 필요합니다.")
     action = str(payload.get("action") or "")
+    if action == 'mark_content_deletion':
+        ExplicitMemoryStore(path).mark_content_deletion(owner, str(payload.get('memory_id') or ''))
+        return {'ok': True}
     if action == "delete_selected_content":
         if payload.get("confirmed") is not True:
             raise ValueError("선택 삭제를 확인하세요.")

@@ -9,6 +9,41 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
+    def test_pending_marks_persist_and_only_marked_scoped_content_is_deleted(self):
+        from photo_memory import PhotoMemory
+        store = ExplicitMemoryStore(self.path)
+        first = store.remember('a', '삭제 예정 할 일')
+        untouched = store.remember('a', '유지할 할 일')
+        other = store.remember('b', '다른 사용자')
+        for owner, mid in [('a', first), ('b', other)]:
+            memory_action(self.path, {'action': 'mark_content_deletion', 'user_id': owner, 'memory_id': mid})
+        items = memory_page(self.path, '', browse=True, kind='pending')
+        self.assertEqual(items['total_count'], 2)
+        self.assertEqual(ExplicitMemoryStore(self.path).list_for_user('a', None)[0]['content'], '삭제 예정 할 일')
+        with self.assertRaises(ValueError):
+            memory_action(self.path, {'action': 'delete_pending_content'})
+        result = memory_action(self.path, {'action': 'delete_pending_content', 'user_id': 'a', 'confirmed': True})
+        self.assertEqual(result['deleted_count'], 1)
+        self.assertEqual([row['id'] for row in store.list_for_user('a', None)], [untouched])
+        self.assertEqual(len(store.list_for_user('b', None)), 1)
+
+    def test_pending_photo_deletes_ocr_only_and_type_filter_is_respected(self):
+        from photo_memory import PhotoMemory
+        photos = PhotoMemory(self.path, chunk_bytes=8)
+        image = photos.save_image('a', b'\xff\xd8\xffimage')
+        mid = photos.remember('a', image, 'OCR content')
+        memory_action(self.path, {'action': 'mark_content_deletion', 'user_id': 'a', 'memory_id': mid})
+        result = memory_action(self.path, {'action': 'delete_pending_content', 'confirmed': True, 'kind': 'text'})
+        self.assertEqual(result['deleted_count'], 0)
+        self.assertTrue(photos.path('a', image).is_file())
+        result = memory_action(self.path, {'action': 'delete_pending_content', 'confirmed': True, 'kind': 'photo'})
+        self.assertEqual(result['deleted_count'], 1)
+        self.assertTrue(photos.path('a', image).is_file())
+        row = ExplicitMemoryStore(self.path).list_for_user('a', None)[0]
+        self.assertTrue(row['metadata']['ocr_deleted'])
+        self.assertFalse(row['metadata'].get('pending_content_delete'))
+        self.assertEqual(memory_page(self.path, '', browse=True, kind='pending')['total_count'], 0)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -233,10 +233,25 @@ class ExplicitMemoryStore:
                 raise ValueError("사진 기억을 찾을 수 없습니다.")
             doc["content"] = ""
             doc["metadata"]["ocr_deleted"] = True
+            doc["metadata"].pop("pending_content_delete", None)
             doc["updated_at"] = time.time()
             # Recover the same photo ID even if replacement spans several shards.
             self._write_document("deletion", owner, uuid.uuid4().hex, {
                 "targets": [("memory", memory_id)], "photo_stub": doc})
+            self._recover_deletions()
+
+    def mark_content_deletion(self, owner: str, memory_id: str) -> None:
+        with self._guard():
+            doc = next((row for _, key, row in self._documents("memory", owner)
+                        if key == memory_id), None)
+            if doc is None or doc['metadata'].get('ocr_deleted'):
+                raise ValueError('삭제 예정으로 표시할 TXT·OCR 내용이 없습니다.')
+            if doc['metadata'].get('pending_content_delete'):
+                return
+            doc['metadata']['pending_content_delete'] = True
+            doc['updated_at'] = time.time()
+            self._write_document('deletion', owner, uuid.uuid4().hex, {
+                'targets': [('memory', memory_id)], 'photo_stub': doc})
             self._recover_deletions()
 
     def _migrate_legacy(self) -> None:

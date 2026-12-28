@@ -3698,9 +3698,11 @@ INDEX_HTML = """<!doctype html>
     <div class="panel" style="margin-top:14px">
       <div class="history-page-toolbar">
         <label>유형 <select id="memory_kind" onchange="loadMemoryPage(1)">
-          <option value="all">전체</option><option value="photo">사진</option><option value="text">텍스트</option>
+          <option value="all">전체</option><option value="photo">사진</option><option value="text">텍스트</option><option value="pending">삭제 예정</option>
         </select></label>
         <button class="memory-write" onclick="deleteMemorySelection()">선택한 TXT·OCR 삭제</button>
+        <button class="memory-write" onclick="markMemorySelection()">선택한 TXT·OCR 삭제전 표시</button>
+        <button class="memory-write" onclick="deletePendingMemoryContent()">삭제 예정 내용 삭제</button>
         <span id="memory_selection_status" role="status"></span>
         <button id="memory_prev" onclick="loadMemoryPage(memoryPage - 1)" disabled>이전</button>
         <span id="memory_page_info" class="history-page-info">1 / 1 페이지</span>
@@ -4480,7 +4482,8 @@ function renderMemoryPage(data) {
     `공유 저장소 전체: ${files.length}개 파일 · ${memorySize(data.total_bytes || 0)} · 파일당 최대 ${memorySize(data.max_file_bytes || 2097152)} · 빈 파일 ${files.filter(file => file.bytes === 0).length}개`;
   document.getElementById('memory_files').textContent = files.map(file => `${file.name}: ${memorySize(file.bytes)}`).join('\\n');
   document.getElementById('memory_items').innerHTML = (data.items || []).map(item =>
-    `<article class="history-item"><div class="history-item-header">
+    `<article class="history-item" ${item.metadata?.pending_content_delete ? 'style="background:#f1f1f1;color:#666"' : ''}><div class="history-item-header">
+      ${item.metadata?.pending_content_delete ? '<strong>삭제 예정</strong>' : ''}
       ${item.metadata?.ocr_deleted ? '<span>OCR 삭제됨</span>' :
         `<label><input type="checkbox" class="memory-write" style="width:auto;min-height:0" data-content-id="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}"> ${item.metadata?.kind==='photo_ocr'?'OCR':'TXT'} 선택</label>`}
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
@@ -4490,7 +4493,7 @@ function renderMemoryPage(data) {
         ${memoryPhotoControls(item, item.user_id || data.user_id)}
         <button class="memory-write" data-photo-original="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" ${memoryBusy ? 'disabled' : ''}>원본만 삭제</button>`}
       ${memoryBrowsing ? '' : `<button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>${item.metadata?.kind==='photo_ocr'?'기억 전체 삭제':'삭제'}</button>`}
-    </div><div class="memory-preview" hidden></div><div class="history-content">${esc(item.content)}</div></article>`).join('') ||
+    </div><div class="memory-preview" hidden></div><div class="history-content" ${item.metadata?.pending_content_delete ? 'style="text-decoration:line-through"' : ''}>${esc(item.content)}</div></article>`).join('') ||
     '<div class="panel model-status">저장된 기억이 없습니다.</div>';
 }
 async function loadMemoryPage(page = 1) {
@@ -4543,6 +4546,36 @@ async function runMemoryAction(action, memoryId = '') {
   } finally {
     setMemoryBusy(false);
   }
+}
+async function markMemorySelection() {
+  if (memoryBusy) return;
+  const rows = [...document.querySelectorAll('#memory_items [data-content-id]:checked')];
+  const status = document.getElementById('memory_selection_status');
+  if (!rows.length) { status.textContent = '삭제 예정으로 표시할 TXT 또는 OCR을 선택하세요.'; return; }
+  setMemoryBusy(true);
+  let done = 0;
+  try {
+    for (const row of rows) {
+      await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'mark_content_deletion',user_id:row.dataset.owner,memory_id:row.dataset.contentId})});
+      done++;
+    }
+    status.textContent = `${done}건 삭제 예정 표시 완료 (내용은 아직 삭제하지 않았습니다)`;
+  } catch (error) { status.textContent = `${done}건 표시 후 중단 · ${error.message}`; }
+  finally { await loadMemoryPage(memoryPage); setMemoryBusy(false); }
+}
+async function deletePendingMemoryContent() {
+  if (memoryBusy) return;
+  const userId = memoryBrowsing ? document.getElementById('memory_filter').value : memoryOwnerId('memory_owner');
+  const kind = document.getElementById('memory_kind').value || 'all';
+  if (!window.confirm(`${userId || '전체 기억 ID'}의 현재 유형 필터에 해당하는 삭제 예정 TXT·OCR을 모든 페이지에서 삭제할까요? 사진 원본은 유지합니다. 복구할 수 없습니다.`)) return;
+  setMemoryBusy(true);
+  try {
+    const result = await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'delete_pending_content',user_id:userId,kind,confirmed:true})});
+    document.getElementById('memory_selection_status').textContent = `${result.deleted_count}건 삭제 완료`;
+  } catch (error) { document.getElementById('memory_selection_status').textContent = `삭제 중 오류 (일부 처리되었을 수 있습니다) · ${error.message}`; }
+  finally { await loadMemoryPage(memoryPage); setMemoryBusy(false); }
 }
 async function deleteMemorySelection() {
   if (memoryBusy) return;
@@ -6331,7 +6364,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(get_telegram_bridge().test_connection())
                 return
             if request_path == "/api/memories":
-                if payload.get("action") in {"delete_photo_original", "delete_selected_content"}:
+                if payload.get("action") in {"delete_photo_original", "delete_selected_content", "mark_content_deletion", "delete_pending_content"}:
                     origin = self.headers.get("Origin")
                     if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
                         self.write_json({"error": "허용되지 않은 요청 출처입니다."}, 403)
