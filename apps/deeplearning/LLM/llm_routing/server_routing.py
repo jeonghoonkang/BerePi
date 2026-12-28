@@ -3748,6 +3748,7 @@ INDEX_HTML = """<!doctype html>
     </div>
   </section>
   <section id="telegram">
+    <div class="panel"><h3>매일 오전 7시 할 일 알림</h3><p>허용 사용자로 등록한 뒤 봇과의 개인 채팅에서 <code>아침알림 켜기</code>를 보내세요. <code>기억해 보고서 제출</code>처럼 저장한 할 일을 매일 07:00 KST에 알려드립니다. <code>아침알림 상태</code>로 확인하고 <code>아침알림 끄기</code>로 해제합니다. 라우터와 텔레그램 수신이 실행 중이어야 하며, 그룹에서는 신청할 수 없습니다.</p></div>
     <div class="panel">
       <h2 style="margin-top:0">텔레그램 프롬프트</h2>
       <p>봇에 텍스트를 보내면 선택한 LLM의 응답을 같은 채팅으로 회신합니다. 기억해·기억내용·기억킬 명령도 사용할 수 있습니다.</p>

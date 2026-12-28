@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import fcntl
 import json
 import os
@@ -20,8 +21,10 @@ from service_activity import activity_payload
 from telegram_history import TelegramHistory
 from attachment_inputs import MAX_BYTES
 from memory_commands import is_memory_command, RECALL_COMMANDS, REMEMBER_COMMAND
+from reliable_layer.memory import ExplicitMemoryStore
 
 OCR_WAIT_SECONDS = 60
+KST = dt.timezone(dt.timedelta(hours=9), 'KST')
 OCR_CHOICES = {"ocr 실행": True, "네": True, "예": True, "yes": True,
                "아니오": False, "아니요": False, "no": False, "취소": None}
 
@@ -389,6 +392,9 @@ class TelegramBridge:
         if self._expire_ocr(config, state):
             return
         state = self._state(self._bot_id)  # Expiration can also cancel revoked requests.
+        if self._queue_morning_reminder(config, state):
+            self._deliver(config, state)
+            return
         self._set_runtime(status='polling')
         updates = self.api(token, 'getUpdates', {'offset': state['offset'], 'limit': 1,
                            'timeout': 10, 'allowed_updates': ['message']}, timeout=20)
@@ -410,6 +416,57 @@ class TelegramBridge:
                 atomic_json(self.state_path, state)
                 self._deliver(current, state)
             break
+
+    def _morning_command(self, message: dict[str, Any], history_id: str, text: str) -> dict[str, Any] | None:
+        if text not in {'아침알림 켜기', '아침알림 끄기', '아침알림 상태'}:
+            return None
+        if message['chat'].get('type') != 'private':
+            return self._pending_reply(message, history_id, '아침 할 일 알림은 개인 채팅에서만 신청할 수 있습니다.')
+        now = dt.datetime.now(KST)
+        key = self._ocr_key(message)
+        state = self._state(self._bot_id)
+        subscriptions = state.setdefault('morning_reminders', {})
+        if text == '아침알림 켜기':
+            if key not in subscriptions:
+                subscriptions[key] = {
+                    'user_id': str(message['from']['id']), 'chat_id': message['chat']['id'],
+                    'last_date': now.date().isoformat() if now.hour >= 7 else '',
+                }
+            response = ('매일 오전 7시(KST)에 이 개인 채팅에 기억한 할 일을 알려드립니다. '
+                        '`기억해 보고서 제출`로 등록하고 `아침알림 끄기`로 해제하세요.')
+        elif text == '아침알림 끄기':
+            subscriptions.pop(key, None)
+            response = '매일 오전 7시 할 일 알림을 해제했습니다.'
+        else:
+            response = '매일 오전 7시(KST) 할 일 알림: ' + ('켜짐' if key in subscriptions else '꺼짐')
+        atomic_json(self.state_path, state)
+        return self._pending_reply(message, history_id, response)
+
+    def _queue_morning_reminder(self, config: dict[str, Any], state: dict[str, Any],
+                                now: dt.datetime | None = None) -> bool:
+        now = (now or dt.datetime.now(KST)).astimezone(KST)
+        if not config['enabled'] or state.get('pending') or now.hour < 7:
+            return False
+        today = now.date().isoformat()
+        for key, subscription in state.get('morning_reminders', {}).items():
+            user_id, chat_id = subscription['user_id'], subscription['chat_id']
+            if (subscription.get('last_date', '') >= today or user_id not in config['allowed_user_ids']
+                    or (config['allowed_chat_ids'] and str(chat_id) not in config['allowed_chat_ids'])):
+                continue
+            owner = f'telegram:{self._bot_id}:{user_id}:{chat_id}:0'
+            items = [item for item in ExplicitMemoryStore(self.photo_memory.memory_path).list_for_user(owner, limit=None)
+                     if item.get('metadata', {}).get('kind') == 'todo' and item.get('content')]
+            text = f'{today} 오전 7시 할 일 알림 (KST)\n\n'
+            text += '\n\n'.join(f'{index}. {item["content"]}' for index, item in enumerate(reversed(items), 1)) if items else '기억한 할 일이 없습니다.'
+            message = {'from': {'id': user_id}, 'chat': {'id': chat_id, 'type': 'private'}}
+            history_id = self._record_message({'update_id': f'morning:{today}:{key}', 'message': {
+                **message, 'text': '[자동 알림] 매일 오전 7시 할 일'}})
+            state['pending'] = self._pending_reply(message, history_id, text)
+            subscription['last_date'] = today
+            # Persist the claim together with the retryable delivery before sending.
+            atomic_json(self.state_path, state)
+            return True
+        return False
 
     def _deliver(self, config: dict[str, Any], state: dict[str, Any]) -> None:
         if not self._active(config):
@@ -682,7 +739,9 @@ class TelegramBridge:
                         '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
                         '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
                         '사진 + 기억해: 원본과 OCR TXT 기억 · 기억사진 [검색어]: 관련 원본 회신\n'
-                        '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호\n기억해 내용 · 기억내용 · 기억내용 원본 · 기억킬 내용\n삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
+                        '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호\n기억해 내용 · 기억내용 · 기억내용 원본 · 기억킬 내용\n'
+                        '개인 채팅: 아침알림 켜기 · 아침알림 상태 · 아침알림 끄기 (매일 07:00 KST)\n'
+                        '삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
             return self._pending_reply(message, history_id, response, authorized_request=False)
         if user_id not in config['allowed_user_ids']:
             with self._lock:
@@ -698,6 +757,9 @@ class TelegramBridge:
         elif command.startswith('/'):
             error = '알 수 없는 명령입니다. /ask 질문 또는 일반 텍스트를 보내세요. 사용법: /help'
             return self._pending_reply(message, history_id, '입력 오류: ' + error, error=error)
+        reminder = self._morning_command(message, history_id, text)
+        if reminder is not None:
+            return reminder
         if re.fullmatch(r'파일선택\s+(?:\d+|취소)', text):
             return self._select_stored_file(config, message, history_id, text)
         attachment = message.get('document') or (message.get('photo') or [None])[-1]
