@@ -10,6 +10,22 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryCommandTests(unittest.TestCase):
+    def test_categorized_remember_keeps_content_and_legacy_uncategorized(self):
+        self.command('기억해 분류 업무/출장 오사카호텔 지급신청\n영수증 확인')
+        self.command('기억해 일반 메모')
+        rows = ExplicitMemoryStore(self.path).list_for_user('person-1', None)
+        categorized = next(row for row in rows if row['metadata'].get('category_path'))
+        self.assertEqual(categorized['metadata']['category_path'], ['업무', '출장'])
+        self.assertEqual(categorized['content'], '오사카호텔 지급신청\n영수증 확인')
+        self.assertNotIn('category_path', next(row for row in rows if row['content'] == '일반 메모')['metadata'])
+
+    def test_invalid_category_command_does_not_save(self):
+        for text in ('분류', '분류 업무/출장', '분류 업무 내용', '분류 /출장 내용',
+                     '분류 업무/ 내용', '분류 업무/출장/호텔 내용', '분류 ../출장 내용'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.command('기억해 ' + text)
+        self.assertEqual(ExplicitMemoryStore(self.path).list_for_user('person-1', None), [])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

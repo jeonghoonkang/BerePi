@@ -15,6 +15,26 @@ RAW_RECALL_COMMANDS = {"기억내용 원본", "기억 내용 원본"}
 RECALL_COMMANDS = {"기억내용", "기억 내용"} | RAW_RECALL_COMMANDS
 
 
+def category_label(metadata: dict[str, Any]) -> str:
+    path = metadata.get('category_path')
+    if (isinstance(path, list) and len(path) == 2
+            and all(isinstance(part, str) and part for part in path)):
+        return '/'.join(path)
+    return '미분류'
+
+
+def parse_categorized_memory(content: str) -> tuple[str, list[str] | None]:
+    if content != '분류' and not re.match(r'^분류\s', content):
+        return content, None
+    match = re.fullmatch(r'분류\s+(\S+)\s+(.+)', content, re.DOTALL)
+    if not match or not match.group(2).strip():
+        raise ValueError('기억해 분류 업무/출장 내용 형식으로 입력하세요.')
+    parts = match.group(1).split('/')
+    if len(parts) != 2 or any(not p or len(p) > 64 or p in {'.', '..'} or '\\' in p for p in parts):
+        raise ValueError('분류는 공백 없는 상위/하위 두 단계로, 각 이름은 1~64자로 입력하세요.')
+    return match.group(2).strip(), parts
+
+
 def is_memory_command(text: str) -> bool:
     return bool(REMEMBER_COMMAND.fullmatch(text) or FORGET_COMMAND.fullmatch(text) or text in RECALL_COMMANDS)
 
@@ -59,8 +79,12 @@ def handle_memory_command(payload: dict[str, Any], path: Path) -> dict[str, Any]
         raise ValueError("'기억킬 보고서'처럼 삭제할 내용을 입력하세요. 전체 삭제는 '기억킬 전체'입니다.")
     store = ExplicitMemoryStore(path)
     if remember:
-        memory_id = store.remember(owner, content, {"source": "memory_command", "kind": "todo"})
-        response = f"할 일로 기억했습니다.\n\n{content}"
+        content, category = parse_categorized_memory(content)
+        metadata = {"source": "memory_command", "kind": "todo"}
+        if category is not None:
+            metadata['category_path'] = category
+        memory_id = store.remember(owner, content, metadata)
+        response = f"할 일로 기억했습니다." + (f" 분류: {'/'.join(category)}" if category else '') + f"\n\n{content}"
         memory = {"action": "remember", "id": memory_id, "persisted": True}
     elif recall:
         raw = text in RAW_RECALL_COMMANDS

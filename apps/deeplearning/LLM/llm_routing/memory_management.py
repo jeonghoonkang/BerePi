@@ -5,13 +5,13 @@ from pathlib import Path
 from typing import Any
 
 from photo_memory import PhotoMemory
-from memory_commands import handle_memory_command, memory_owner
+from memory_commands import handle_memory_command, memory_owner, category_label
 from reliable_layer.memory import ExplicitMemoryStore
 
 MEMORY_PAGE_SIZE = 25
 
 
-def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='all') -> dict[str, Any]:
+def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='all', category='') -> dict[str, Any]:
     if not browse and not owner.strip():
         raise ValueError("기억 ID가 필요합니다.")
     store = ExplicitMemoryStore(path)
@@ -23,6 +23,12 @@ def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='al
         items = [item for item in items if item['metadata'].get('pending_content_delete') and not item['metadata'].get('ocr_deleted')]
     elif kind != 'all':
         items = [item for item in items if (item['metadata'].get('kind') == 'photo_ocr') == (kind == 'photo')]
+    categories: dict[str, int] = {}
+    for item in items:
+        label = category_label(item['metadata'])
+        categories[label] = categories.get(label, 0) + 1
+    if category:
+        items = [item for item in items if category_label(item['metadata']) == category]
     # Stable partition before pagination: pending deletions belong at the end
     # of the entire result, retaining the existing order within each group.
     items.sort(key=lambda item: bool(item['metadata'].get('pending_content_delete')))
@@ -39,9 +45,10 @@ def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='al
             except (ValueError, FileNotFoundError):
                 item["original_bytes"] = None
     return {"ok": True, **snapshot, "user_id": owner, "page": page, "total_pages": pages,
+            "category": category, "categories": [{"name": name, "count": count} for name, count in sorted(categories.items())],
             "page_size": MEMORY_PAGE_SIZE, "total_count": len(items),
             "total_bytes": sum(file["bytes"] for file in snapshot["files"]),
-            "items": [{**item, "number": len(items) - offset - i}
+            "items": [{**item, "category_label": category_label(item['metadata']), "number": len(items) - offset - i}
                       for i, item in enumerate(items[offset:offset + MEMORY_PAGE_SIZE])]}
 
 
@@ -62,6 +69,7 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
         if payload.get('confirmed') is not True:
             raise ValueError('삭제 예정 내용 삭제를 확인하세요.')
         kind = payload.get('kind', 'all')
+        category = str(payload.get('category') or '')
         if kind not in ('all', 'photo', 'text', 'pending'):
             raise ValueError('잘못된 기억 필터입니다.')
         items = ExplicitMemoryStore(path).admin_snapshot(owner or None)['items']
@@ -69,6 +77,8 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
         for item in items:
             meta = item['metadata']
             if not meta.get('pending_content_delete') or meta.get('ocr_deleted'):
+                continue
+            if category and category_label(meta) != category:
                 continue
             if kind in ('photo', 'text') and (meta.get('kind') == 'photo_ocr') != (kind == 'photo'):
                 continue

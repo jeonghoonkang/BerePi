@@ -9,6 +9,30 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
+    def test_category_filter_legacy_owner_pagination_and_scoped_deletion(self):
+        from memory_commands import handle_memory_command
+        for index in range(26):
+            handle_memory_command({'user_id':'a','prompt':f'기억해 분류 업무/출장 출장 {index}'}, self.path)
+        store = ExplicitMemoryStore(self.path)
+        old = store.remember('a', '기존 메모', {'kind':'todo'})
+        handle_memory_command({'user_id':'b','prompt':'기억해 분류 개인/건강 다른 사용자'}, self.path)
+        page = memory_page(self.path, 'a', browse=True, category='업무/출장')
+        self.assertEqual(page['total_count'], 26)
+        self.assertEqual(page['total_pages'], 2)
+        self.assertEqual(len(page['items']), 25)
+        self.assertEqual({row['name'] for row in page['categories']}, {'업무/출장','미분류'})
+        legacy = memory_page(self.path, 'a', browse=True, category='미분류')
+        self.assertEqual([item['id'] for item in legacy['items']], [old])
+        self.assertNotIn('category_path', store.list_for_user('a', None)[0]['metadata'])
+        marked = page['items'][0]['id']
+        store.mark_content_deletion('a', marked)
+        store.mark_content_deletion('a', old)
+        result = memory_action(self.path, {'action':'delete_pending_content','user_id':'a',
+                                          'category':'업무/출장','confirmed':True})
+        self.assertEqual(result['deleted_count'], 1)
+        self.assertEqual(memory_page(self.path, 'a', browse=True, category='미분류')['total_count'], 1)
+        self.assertEqual(memory_page(self.path, '', browse=True, category='개인/건강')['total_count'], 1)
+
     def test_raw_memory_view_preserves_text_and_owner_without_summary(self):
         store = ExplicitMemoryStore(self.path)
         store.remember('a', '<script>원문</script>\n**요약하지 않은 내용**', {'kind': 'todo'})

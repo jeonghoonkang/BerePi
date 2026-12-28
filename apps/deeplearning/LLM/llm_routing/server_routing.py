@@ -3682,6 +3682,7 @@ INDEX_HTML = """<!doctype html>
       <p class="model-status">기억해로 저장한 내용을 관리합니다. 대화 히스토리와 별도로 유지됩니다.</p>
       <label for="memory_content">기억할 내용</label>
       <textarea id="memory_content" placeholder="예: 내일 오전 10시 보고서 제출"></textarea>
+      <small>분류 저장: 분류 업무/출장 오사카호텔 지급신청 (상위/하위 두 단계). 분류 없이 저장하면 미분류입니다.</small>
       <div class="test-toolbar">
         <button class="primary memory-write" onclick="runMemoryAction('remember')">기억해 · 저장</button>
         <button class="memory-write" onclick="runMemoryAction('raw')">원본DB 기억내용 보기</button>
@@ -3711,6 +3712,7 @@ INDEX_HTML = """<!doctype html>
         <label>유형 <select id="memory_kind" onchange="loadMemoryPage(1)">
           <option value="all">전체</option><option value="photo">사진</option><option value="text">텍스트</option><option value="pending">삭제 예정</option>
         </select></label>
+        <label>분류 <select id="memory_category" onchange="loadMemoryPage(1)"><option value="">전체 분류</option><option value="미분류">미분류</option></select></label>
         <button class="memory-write" onclick="deleteMemorySelection()">선택한 TXT·OCR 삭제</button>
         <button class="memory-write" onclick="markMemorySelection()">선택한 TXT·OCR 삭제전 표시</button>
         <button class="memory-write" onclick="deletePendingMemoryContent()">삭제 예정 내용 삭제</button>
@@ -4492,6 +4494,12 @@ function toggleMemoryPhoto(button) {
   image.src = button.dataset.previewUrl;
 }
 function renderMemoryPage(data) {
+  const categorySelect = document.getElementById('memory_category');
+  const selectedCategory = data.category || '';
+  const categories = [...(data.categories || [])];
+  if (selectedCategory && !categories.some(row => row.name === selectedCategory)) categories.push({name:selectedCategory,count:0});
+  categorySelect.innerHTML = '<option value="">전체 분류</option>' + categories.map(row => `<option value="${esc(row.name)}">${esc(row.name)} · ${row.count}건</option>`).join('');
+  categorySelect.value = selectedCategory;
   memoryPage = Number(data.page || 1);
   memoryTotalPages = Number(data.total_pages || 1);
   document.getElementById('memory_prev').disabled = memoryPage <= 1;
@@ -4518,6 +4526,7 @@ function renderMemoryPage(data) {
         `<label><input type="checkbox" class="memory-write" style="width:auto;min-height:0" data-content-id="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}"> ${item.metadata?.kind==='photo_ocr'?'OCR':'TXT'} 선택</label>`}
       <strong>#${esc(item.number)}</strong><span>${esc(new Date(item.created_at * 1000).toLocaleString())}</span>
       <span>${esc(item.user_id || data.user_id)} · ${item.metadata?.kind==='photo_ocr'?'사진 OCR':'텍스트'}</span>
+      <span>분류: ${esc(item.category_label || '미분류')}</span>
       ${item.metadata?.kind === 'photo_ocr' ? '' : `<button class="memory-write" data-memory-edit="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" ${memoryBusy ? 'disabled' : ''}>수정</button>`}
       ${item.metadata?.kind !== 'photo_ocr' ? '' : item.original_bytes == null ? '<span>원본 없음</span>' :
         `<span>원본 ${memorySize(item.original_bytes)}</span>
@@ -4533,7 +4542,7 @@ async function loadMemoryPage(page = 1) {
   const sequence = ++memoryRequestSequence;
   document.getElementById('memory_count_info').textContent = '기억 불러오는 중...';
   try {
-    const data = await api(`/api/memories?user_id=${encodeURIComponent(filterId)}&page=${Math.max(1, Number(page || 1))}&browse=1&kind=${encodeURIComponent(document.getElementById('memory_kind').value||'all')}`);
+    const data = await api(`/api/memories?user_id=${encodeURIComponent(filterId)}&page=${Math.max(1, Number(page || 1))}&browse=1&kind=${encodeURIComponent(document.getElementById('memory_kind').value||'all')}&category=${encodeURIComponent(document.getElementById('memory_category').value || '')}`);
     if (sequence !== memoryRequestSequence || document.getElementById('memory_owner').value.trim() !== owner) return;
     renderMemoryPage(data);
   } catch (err) {
@@ -4546,6 +4555,7 @@ function setMemoryBusy(busy) {
   document.getElementById('memory_owner').disabled = busy;
   document.getElementById('memory_filter').disabled = busy;
   document.getElementById('memory_kind').disabled = busy;
+  document.getElementById('memory_category').disabled = busy;
   document.querySelectorAll('#memory .memory-write').forEach(button => { button.disabled = busy; });
 }
 async function runMemoryAction(action, memoryId = '') {
@@ -4649,11 +4659,12 @@ async function deletePendingMemoryContent() {
   if (memoryBusy) return;
   const userId = memoryBrowsing ? document.getElementById('memory_filter').value : memoryOwnerId('memory_owner');
   const kind = document.getElementById('memory_kind').value || 'all';
-  if (!window.confirm(`${userId || '전체 기억 ID'}의 현재 유형 필터에 해당하는 삭제 예정 TXT·OCR을 모든 페이지에서 삭제할까요? 사진 원본은 유지합니다. 복구할 수 없습니다.`)) return;
+  const category = document.getElementById('memory_category').value || '';
+  if (!window.confirm(`${userId || '전체 기억 ID'}의 현재 유형·분류(${category || '전체 분류'}) 필터에 해당하는 삭제 예정 TXT·OCR을 모든 페이지에서 삭제할까요? 사진 원본은 유지합니다. 복구할 수 없습니다.`)) return;
   setMemoryBusy(true);
   try {
     const result = await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({action:'delete_pending_content',user_id:userId,kind,confirmed:true})});
+      body:JSON.stringify({action:'delete_pending_content',user_id:userId,kind,category,confirmed:true})});
     document.getElementById('memory_selection_status').textContent = `${result.deleted_count}건 삭제 완료`;
   } catch (error) { document.getElementById('memory_selection_status').textContent = `삭제 중 오류 (일부 처리되었을 수 있습니다) · ${error.message}`; }
   finally { await loadMemoryPage(memoryPage); setMemoryBusy(false); }
@@ -6235,7 +6246,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
             try:
                 owner = str((query.get("user_id") or query.get("client_id") or [""])[0]).strip()
                 page = int((query.get("page") or ["1"])[0])
-                self.write_json(memory_page(MEMORY_DB_PATH, owner, page, browse=query.get("browse") == ["1"], kind=query.get("kind", ["all"])[0]))
+                self.write_json(memory_page(MEMORY_DB_PATH, owner, page, browse=query.get("browse") == ["1"], kind=query.get("kind", ["all"])[0], category=query.get('category', [''])[0]))
             except (TypeError, ValueError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
