@@ -4685,7 +4685,7 @@ async function renameMemoryCategory() {
       body:JSON.stringify({...payload,action:'rename_category_preview'})});
     if (!preview.count) { status.textContent = '해당 범위에 이름을 변경할 TXT 메모가 없습니다.'; return; }
     const merge = preview.merging ? ' 새 분류가 이미 있어 해당 분류에 합쳐집니다.' : '';
-    if (!window.confirm(`${owner || '전체 기억 ID'}: ${source} → ${target}. ${preview.owner_count}개 기억 ID의 TXT ${preview.count}건에 적용합니다. 모든 페이지·유형의 해당 분류를 처리하고 원문은 유지합니다.${merge} 하위 분류는 별도로 변경해야 합니다.`)) return;
+    if (!window.confirm(`${owner || '전체 기억 ID'}: ${source} → ${target}. ${preview.owner_count}개 기억 ID의 TXT ${preview.count}건(하위 분류 ${preview.child_count || 0}건 포함)에 적용합니다. 모든 페이지·유형의 해당 분류와 하위 경로를 함께 변경하고 원문은 유지합니다.${merge}`)) return;
     const result = await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({...payload,action:'rename_category',confirmed:true,signature:preview.signature})});
     const select = document.getElementById('memory_category');

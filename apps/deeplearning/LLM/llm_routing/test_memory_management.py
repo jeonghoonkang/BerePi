@@ -9,26 +9,73 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
-    def test_rename_category_all_pages_exact_match_and_owner_scope(self):
+    def test_parent_with_only_children_is_selectable_and_rename_preserves_suffix(self):
+        store = ExplicitMemoryStore(self.path)
+        for path in (['업무','출장'], ['업무','보고서'], ['업무외'], ['업무외','출장']):
+            store.remember('a','본문',{'kind':'todo','category_path':path})
+        page = memory_page(self.path,'a',browse=True,category='업무')
+        self.assertEqual(page['total_count'],2)
+        self.assertIn({'name':'업무','count':2}, page['categories'])
+        payload = {'user_id':'a','source_category':'업무','target_category':'회사'}
+        preview = memory_action(self.path,{**payload,'action':'rename_category_preview'})
+        self.assertEqual(preview['child_count'],2)
+        memory_action(self.path,{**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
+        paths = [row['metadata']['category_path'] for row in store.list_for_user('a',None)]
+        self.assertIn(['회사','출장'], paths)
+        self.assertIn(['회사','보고서'], paths)
+        self.assertIn(['업무외'], paths)
+        self.assertIn(['업무외','출장'], paths)
+        self.assertEqual(memory_page(self.path,'a',browse=True,category='업무')['total_count'],0)
+
+    def test_descendant_destination_merge_requires_fresh_preview(self):
+        store = ExplicitMemoryStore(self.path)
+        store.remember('a','출장',{'kind':'todo','category_path':['업무','출장']})
+        payload = {'user_id':'a','source_category':'업무','target_category':'회사'}
+        preview = memory_action(self.path,{**payload,'action':'rename_category_preview'})
+        self.assertFalse(preview['merging'])
+        store.remember('a','이미 있는 출장',{'kind':'todo','category_path':['회사','출장']})
+        with self.assertRaises(ValueError):
+            memory_action(self.path,{**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
+        preview = memory_action(self.path,{**payload,'action':'rename_category_preview'})
+        self.assertTrue(preview['merging'])
+        memory_action(self.path,{**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
+        self.assertEqual(memory_page(self.path,'a',browse=True,category='회사/출장')['total_count'],2)
+
+    def test_parent_rename_rejects_three_levels_and_leaf_rename_stays_local(self):
+        store = ExplicitMemoryStore(self.path)
+        mid = store.remember('a','출장',{'kind':'todo','category_path':['업무','출장']})
+        store.remember('a','보고서',{'kind':'todo','category_path':['업무','보고서']})
+        with self.assertRaises(ValueError):
+            memory_action(self.path,{'user_id':'a','action':'rename_category_preview',
+                'source_category':'업무','target_category':'회사/업무'})
+        payload = {'user_id':'a','source_category':'업무/출장','target_category':'회사/출장'}
+        preview = memory_action(self.path,{**payload,'action':'rename_category_preview'})
+        self.assertEqual(preview['count'],1)
+        self.assertEqual(preview['child_count'],0)
+        memory_action(self.path,{**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
+        self.assertEqual(next(row for row in store.list_for_user('a',None) if row['id']==mid)['metadata']['category_path'],['회사','출장'])
+        self.assertEqual(memory_page(self.path,'a',browse=True,category='업무/보고서')['total_count'],1)
+
+    def test_rename_category_all_pages_descendants_and_owner_scope(self):
         store = ExplicitMemoryStore(self.path)
         ids = [store.remember('a', f'원문 {i}', {'kind':'todo','category_path':['논문']}) for i in range(26)]
         store.mark_content_deletion('a', ids[0])
         other = store.remember('b', '다른 사용자', {'kind':'todo','category_path':['논문']})
         child = store.remember('a', '하위 분류', {'kind':'todo','category_path':['논문','초안']})
         before = {row['id']:row for row in store.list_for_user('a', None)}
-        payload = {'user_id':'a','source_category':'논문','target_category':'연구/논문'}
+        payload = {'user_id':'a','source_category':'논문','target_category':'연구'}
         preview = memory_action(self.path, {**payload,'action':'rename_category_preview'})
-        self.assertEqual(preview['count'], 26)
+        self.assertEqual(preview['count'], 27)
         self.assertEqual(preview['owner_count'], 1)
         result = memory_action(self.path, {**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
-        self.assertEqual(result['count'], 26)
+        self.assertEqual(result['count'], 27)
         for row in store.list_for_user('a', None):
             self.assertEqual(row['content'], before[row['id']]['content'])
             self.assertEqual(row['created_at'], before[row['id']]['created_at'])
-            self.assertEqual(row['metadata']['category_path'], ['논문','초안'] if row['id']==child else ['연구','논문'])
+            self.assertEqual(row['metadata']['category_path'], ['연구','초안'] if row['id']==child else ['연구'])
         self.assertEqual(store.list_for_user('b', None)[0]['id'], other)
         self.assertEqual(store.list_for_user('b', None)[0]['metadata']['category_path'], ['논문'])
-        self.assertEqual(memory_page(self.path,'a',browse=True,category='연구/논문')['total_count'], 26)
+        self.assertEqual(memory_page(self.path,'a',browse=True,category='연구')['total_count'], 27)
         self.assertTrue(next(row for row in store.list_for_user('a',None) if row['id']==ids[0])['metadata']['pending_content_delete'])
 
     def test_rename_preview_detects_changes_and_can_merge_all_owners(self):
@@ -118,7 +165,7 @@ class MemoryManagementTests(unittest.TestCase):
         self.assertEqual(page['total_count'], 26)
         self.assertEqual(page['total_pages'], 2)
         self.assertEqual(len(page['items']), 25)
-        self.assertEqual({row['name'] for row in page['categories']}, {'업무/출장','미분류'})
+        self.assertEqual({row['name'] for row in page['categories']}, {'업무','업무/출장','미분류'})
         legacy = memory_page(self.path, 'a', browse=True, category='미분류')
         self.assertEqual([item['id'] for item in legacy['items']], [old])
         self.assertNotIn('category_path', store.list_for_user('a', None)[0]['metadata'])

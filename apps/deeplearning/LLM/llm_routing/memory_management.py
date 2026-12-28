@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from photo_memory import PhotoMemory
-from memory_commands import handle_memory_command, memory_owner, category_label, parse_categorized_memory
+from memory_commands import handle_memory_command, memory_owner, category_label, category_matches, parse_categorized_memory
 from reliable_layer.memory import ExplicitMemoryStore
 
 MEMORY_PAGE_SIZE = 25
@@ -27,8 +27,11 @@ def memory_page(path: Path, owner: str, page: int = 1, *, browse=False, kind='al
     for item in items:
         label = category_label(item['metadata'])
         categories[label] = categories.get(label, 0) + 1
+        if '/' in label and label.split('/', 1)[0] != '미분류':
+            parent = label.split('/', 1)[0]
+            categories[parent] = categories.get(parent, 0) + 1
     if category:
-        items = [item for item in items if category_label(item['metadata']) == category]
+        items = [item for item in items if category_matches(item['metadata'], category)]
     # Stable partition before pagination: pending deletions belong at the end
     # of the entire result, retaining the existing order within each group.
     items.sort(key=lambda item: bool(item['metadata'].get('pending_content_delete')))
@@ -95,7 +98,7 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
             meta = item['metadata']
             if not meta.get('pending_content_delete') or meta.get('ocr_deleted'):
                 continue
-            if category and category_label(meta) != category:
+            if category and not category_matches(meta, category):
                 continue
             if kind in ('photo', 'text') and (meta.get('kind') == 'photo_ocr') != (kind == 'photo'):
                 continue

@@ -287,25 +287,29 @@ class ExplicitMemoryStore:
             documents = self._documents('memory', owner)
             rows = [(user, mid, doc) for user, mid, doc in documents
                     if doc['metadata'].get('kind') != 'photo_ocr'
-                    and doc['metadata'].get('category_path') == source]
+                    and isinstance(doc['metadata'].get('category_path'), list)
+                    and doc['metadata']['category_path'][:len(source)] == source]
+            destinations = [target + doc['metadata']['category_path'][len(source):] for _, _, doc in rows]
+            if any(len(path) > 2 for path in destinations):
+                raise ValueError('하위 분류를 함께 옮기면 세 단계가 됩니다. 상위 분류는 한 단계 이름으로 변경하세요.')
             target_rows = [(user, mid, doc) for user, mid, doc in documents
                            if doc['metadata'].get('kind') != 'photo_ocr'
-                           and doc['metadata'].get('category_path') == target]
+                           and doc['metadata'].get('category_path') in destinations]
             signature = hashlib.sha256(json.dumps({
                 'owner': owner, 'source': source, 'target': target,
                 'rows': sorted((user, mid, doc['updated_at'], doc['content'], doc['metadata'])
                                for user, mid, doc in rows + target_rows)
             }, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
-            merging = any(doc['metadata'].get('kind') != 'photo_ocr'
-                          and doc['metadata'].get('category_path') == target for _, _, doc in documents)
+            merging = bool(target_rows)
             if expected_signature is None:
                 return {'count': len(rows), 'signature': signature, 'merging': merging,
+                        'child_count': sum(len(doc['metadata']['category_path']) > len(source) for _, _, doc in rows),
                         'owner_count': len({user for user, _, _ in rows})}
             if signature != expected_signature:
                 raise ValueError('확인 후 대상 메모가 변경되었습니다. 다시 이름 변경을 진행하세요.')
             changed = 0
             for user, mid, doc in rows:
-                doc['metadata']['category_path'] = list(target)
+                doc['metadata']['category_path'] = target + doc['metadata']['category_path'][len(source):]
                 doc['updated_at'] = time.time()
                 self._write_document('deletion', user, uuid.uuid4().hex, {
                     'targets': [('memory', mid)], 'photo_stub': doc})

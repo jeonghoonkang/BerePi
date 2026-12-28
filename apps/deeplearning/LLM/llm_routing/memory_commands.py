@@ -23,6 +23,11 @@ def category_label(metadata: dict[str, Any]) -> str:
     return '미분류'
 
 
+def category_matches(metadata: dict[str, Any], category: str) -> bool:
+    label = category_label(metadata)
+    return label == category or (category != '미분류' and '/' not in category and label.startswith(category + '/'))
+
+
 def parse_categorized_memory(content: str) -> tuple[str, list[str] | None]:
     if content != '분류' and not re.match(r'^분류\s', content):
         return content, None
