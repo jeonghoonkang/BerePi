@@ -733,13 +733,18 @@ class TelegramBridge:
         command = parts[0].lower() if parts else ''
         argument = parts[1] if len(parts) > 1 else ''
         owner = f"telegram:{self._bot_id}:{user_id}:{chat_id}:{message.get('message_thread_id', 0)}"
-        if command in {'/id', '/start', '/help'}:
+        if command in {'/id', '/start', '/help'} or text == '명령어':
             response = (f'Telegram 사용자 ID: {user_id}\n채팅 ID: {chat_id}\n기억 ID: {owner}\n\n'
+                        '사용 가능한 명령어 (/help 또는 명령어로 다시 확인)\n'
                         '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
+                        '/id: 사용자·채팅·기억 ID 확인 · /start, /help: 사용법\n'
                         '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
                         '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
                         '사진 + 기억해: 원본과 OCR TXT 기억 · 기억사진 [검색어]: 관련 원본 회신\n'
-                        '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호\n기억해 내용 · 기억내용 · 기억내용 원본 · 기억킬 내용\n'
+                        'OCR 확인 답변: OCR 실행 / 네 / 아니요 / 취소\n'
+                        '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호 / 파일선택 취소\n'
+                        '기억해 내용: 할 일 저장 · 기억내용: 기억 요약 · 기억내용 원본: 원문 조회\n'
+                        '기억킬 내용 / 기억킬 전체: 삭제 대상 확인 · 기억킬 확인 코드 / 기억킬 취소 코드\n'
                         '개인 채팅: 아침알림 켜기 · 아침알림 상태 · 아침알림 끄기 (매일 07:00 KST)\n'
                         '삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
             return self._pending_reply(message, history_id, response, authorized_request=False)

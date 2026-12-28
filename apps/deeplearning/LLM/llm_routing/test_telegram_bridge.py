@@ -14,6 +14,20 @@ TOKEN = '123456:' + 'A' * 30
 
 
 class TelegramBridgeTests(unittest.TestCase):
+    def test_korean_command_list_needs_no_llm_and_preserves_group_addressing(self):
+        self.poll(self.update('명령어', update_id=101))
+        text = '\n'.join(item['text'] for item in self.sent)
+        for command in ('/help', '/ask', '기억해', '기억내용', '기억킬', '기억사진',
+                        '파일선택', 'OCR 실행', '아침알림 켜기', '아침알림 끄기', '아침알림 상태'):
+            self.assertIn(command, text)
+        self.route.assert_not_called()
+        count = len(self.sent)
+        self.poll(self.update('명령어', update_id=102, chat=-100, kind='group'))
+        self.assertEqual(len(self.sent), count)
+        self.poll(self.update('@' + self.bridge._username + ' 명령어', update_id=103, chat=-100, kind='group'))
+        self.assertGreater(len(self.sent), count)
+        self.route.assert_not_called()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
