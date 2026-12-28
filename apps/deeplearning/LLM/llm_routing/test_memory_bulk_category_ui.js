@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, 'server_routing.py'), 'utf8');
-const start = source.indexOf('function selectedTextMemoryRows()');
+const start = source.indexOf('async function renameMemoryCategory()');
 const end = source.indexOf('async function markMemorySelection()', start);
 // These functions live in the Python HTML string; decode its doubled backslashes.
 const slash = String.fromCharCode(92);
@@ -12,14 +12,14 @@ const script = source.slice(start, end).split(slash.repeat(2)).join(slash);
 function setup(rows) {
   const elements = {};
   for (const id of ['memory_selection_status', 'memory_bulk_category', 'memory_bulk_new_category',
-                    'memory_bulk_category_panel', 'memory_category']) {
+                    'memory_bulk_category_panel', 'memory_category', 'memory_filter']) {
     elements[id] = {value: '', textContent: '', hidden: true, options: [],
       replaceChildren(...children) { this.options = children; },
       append(child) { this.options.push(child); }};
   }
   elements.memory_category.options = [{value:''}, {value:'미분류'}, {value:'업무/출장'}];
   const sent = [];
-  const state = {memoryBusy:false, memoryPage:1, document:{
+  const state = {memoryBusy:false, memoryPage:1, memoryBrowsing:true, document:{
     getElementById:id => elements[id], querySelectorAll:() => rows},
     Option:function(text, value) {this.text = text; this.value = value;},
     window:{confirm:() => true}, api:async (_url, request) => { sent.push(JSON.parse(request.body)); },
@@ -83,5 +83,38 @@ const row = (id, kind='text') => ({dataset:{contentId:id, owner:'owner-'+id, kin
   assert.equal(test.sent.length, 1);
   assert.match(test.elements.memory_selection_status.textContent, /1건 변경 후 중단/);
   assert.equal(test.state.memoryBusy, false);
+  test = setup([]);
+  test.elements.memory_category.value = '논문';
+  test.elements.memory_filter.value = 'owner-1';
+  test.state.window.prompt = () => '연구/논문';
+  test.state.api = async (_url, request) => {
+    const body = JSON.parse(request.body);
+    test.sent.push(body);
+    return body.action === 'rename_category_preview'
+      ? {count:30, owner_count:1, signature:'snapshot', merging:true}
+      : {count:30};
+  };
+  await test.state.renameMemoryCategory();
+  assert.equal(test.sent.length, 2);
+  assert.equal(test.sent[0].user_id, 'owner-1');
+  assert.equal(test.sent[1].signature, 'snapshot');
+  assert.equal(test.sent[1].confirmed, true);
+  assert.equal(test.elements.memory_category.value, '연구/논문');
+  assert.match(test.elements.memory_selection_status.textContent, /30건/);
+  test = setup([]);
+  test.elements.memory_category.value = '미분류';
+  await test.state.renameMemoryCategory();
+  assert.equal(test.sent.length, 0);
+  test = setup([]);
+  test.elements.memory_category.value = '논문';
+  test.state.window.prompt = () => '연구';
+  test.state.window.confirm = () => false;
+  test.state.api = async (_url, request) => {
+    test.sent.push(JSON.parse(request.body));
+    return {count:5, owner_count:1, signature:'snapshot'};
+  };
+  await test.state.renameMemoryCategory();
+  assert.equal(test.sent.length, 1);
+  assert.equal(test.sent[0].action, 'rename_category_preview');
   console.log('Bulk category UI: existing/new/uncategorized, preserved text, validation and partial failure passed.');
 })().catch(error => {console.error(error); process.exitCode=1;});

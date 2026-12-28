@@ -65,6 +65,23 @@ def memory_photo(path: Path, owner: str, memory_id: str) -> Path:
 def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     owner = memory_owner(payload)
     action = str(payload.get('action') or '')
+    if action in {'rename_category_preview', 'rename_category'}:
+        paths = []
+        for field in ('source_category', 'target_category'):
+            value = payload.get(field)
+            if not isinstance(value, str) or not value or value == '미분류':
+                raise ValueError('이름을 변경할 기존 분류와 새 분류를 입력하세요. 미분류는 이름 변경 대상이 아닙니다.')
+            _, path_parts = parse_categorized_memory(f'분류 {value} 내용')
+            if not path_parts or '/'.join(path_parts) != value:
+                raise ValueError('분류는 공백 없는 한 단계 또는 두 단계로 입력하세요.')
+            paths.append(path_parts)
+        signature = None
+        if action == 'rename_category':
+            signature = payload.get('signature')
+            if payload.get('confirmed') is not True or not isinstance(signature, str) or not signature:
+                raise ValueError('변경 대상을 먼저 조회하고 이름 변경을 확인하세요.')
+        result = ExplicitMemoryStore(path).rename_category(owner or None, *paths, expected_signature=signature)
+        return {'ok': True, **result}
     if action == 'delete_pending_content':
         if payload.get('confirmed') is not True:
             raise ValueError('삭제 예정 내용 삭제를 확인하세요.')

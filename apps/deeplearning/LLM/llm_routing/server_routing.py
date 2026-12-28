@@ -3717,6 +3717,7 @@ INDEX_HTML = """<!doctype html>
         <button class="memory-write" onclick="markMemorySelection()">선택한 TXT·OCR 삭제전 표시</button>
         <button class="memory-write" onclick="deletePendingMemoryContent()">삭제 예정 내용 삭제</button>
         <button class="memory-write" onclick="openBulkMemoryCategory()">선택한 TXT 분류 변경</button>
+        <button class="memory-write" onclick="renameMemoryCategory()">선택한 분류 이름 변경</button>
         <span id="memory_selection_status" role="status"></span>
         <button id="memory_prev" onclick="loadMemoryPage(memoryPage - 1)" disabled>이전</button>
         <span id="memory_page_info" class="history-page-info">1 / 1 페이지</span>
@@ -4666,6 +4667,35 @@ document.getElementById('memory_items').addEventListener('click', event => {
   const button = event.target.closest('[data-memory-edit]');
   if (button) editMemoryText(button);
 });
+async function renameMemoryCategory() {
+  if (memoryBusy) return;
+  const status = document.getElementById('memory_selection_status');
+  const source = document.getElementById('memory_category').value;
+  if (!source || source === '미분류') { status.textContent = '이름을 변경할 분류를 먼저 선택하세요. 미분류는 개별·일괄 분류 변경을 사용하세요.'; return; }
+  const entered = window.prompt(`새 분류 이름을 입력하세요. 현재: ${source} (예: 논문 또는 연구/논문)`);
+  if (entered === null) return;
+  const target = entered.trim();
+  if (!target || target === source) { status.textContent = '기존 분류와 다른 새 이름을 입력하세요.'; return; }
+  const owner = memoryBrowsing ? document.getElementById('memory_filter').value : memoryOwnerId('memory_owner');
+  const payload = {user_id:owner,source_category:source,target_category:target};
+  setMemoryBusy(true);
+  let applied = false;
+  try {
+    const preview = await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({...payload,action:'rename_category_preview'})});
+    if (!preview.count) { status.textContent = '해당 범위에 이름을 변경할 TXT 메모가 없습니다.'; return; }
+    const merge = preview.merging ? ' 새 분류가 이미 있어 해당 분류에 합쳐집니다.' : '';
+    if (!window.confirm(`${owner || '전체 기억 ID'}: ${source} → ${target}. ${preview.owner_count}개 기억 ID의 TXT ${preview.count}건에 적용합니다. 모든 페이지·유형의 해당 분류를 처리하고 원문은 유지합니다.${merge} 하위 분류는 별도로 변경해야 합니다.`)) return;
+    const result = await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({...payload,action:'rename_category',confirmed:true,signature:preview.signature})});
+    const select = document.getElementById('memory_category');
+    if (![...select.options].some(option => option.value === target)) select.append(new Option(target,target));
+    select.value = target;
+    applied = true;
+    status.textContent = `${result.count}건 분류 이름 변경 완료 · ${source} → ${target}`;
+  } catch (error) { status.textContent = `분류 이름 변경 실패 (일부 반영되었을 수 있습니다) · ${error.message}`; }
+  finally { if (applied) await loadMemoryPage(1); else await loadMemoryPage(memoryPage); setMemoryBusy(false); }
+}
 function selectedTextMemoryRows() {
   const rows = [...document.querySelectorAll('#memory_items [data-content-id]:checked')];
   if (!rows.length) throw new Error('분류를 변경할 TXT 메모를 선택하세요.');
@@ -6537,7 +6567,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(get_telegram_bridge().test_connection())
                 return
             if request_path == "/api/memories":
-                if payload.get("action") in {"delete_photo_original", "delete_selected_content", "mark_content_deletion", "delete_pending_content", "edit_text"}:
+                if payload.get("action") in {"delete_photo_original", "delete_selected_content", "mark_content_deletion", "delete_pending_content", "edit_text", "rename_category_preview", "rename_category"}:
                     origin = self.headers.get("Origin")
                     if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
                         self.write_json({"error": "허용되지 않은 요청 출처입니다."}, 403)

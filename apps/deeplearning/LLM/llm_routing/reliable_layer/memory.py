@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -272,6 +273,45 @@ class ExplicitMemoryStore:
             self._write_document('deletion', owner, uuid.uuid4().hex, {
                 'targets': [('memory', memory_id)], 'photo_stub': doc})
             self._recover_deletions()
+
+    def rename_category(self, owner: str | None, source: list[str], target: list[str], *,
+                        expected_signature: str | None = None) -> dict[str, Any]:
+        for path in (source, target):
+            if (not isinstance(path, list) or not 1 <= len(path) <= 2 or path == ['미분류']
+                    or any(not isinstance(p, str) or not p or len(p) > 64 or p in {'.', '..'}
+                           or re.search(r'[\s/\\]', p) for p in path)):
+                raise ValueError('분류는 공백 없는 한 단계 또는 두 단계로 입력하세요.')
+        if source == target:
+            raise ValueError('기존 분류와 다른 이름을 입력하세요.')
+        with self._guard():
+            documents = self._documents('memory', owner)
+            rows = [(user, mid, doc) for user, mid, doc in documents
+                    if doc['metadata'].get('kind') != 'photo_ocr'
+                    and doc['metadata'].get('category_path') == source]
+            target_rows = [(user, mid, doc) for user, mid, doc in documents
+                           if doc['metadata'].get('kind') != 'photo_ocr'
+                           and doc['metadata'].get('category_path') == target]
+            signature = hashlib.sha256(json.dumps({
+                'owner': owner, 'source': source, 'target': target,
+                'rows': sorted((user, mid, doc['updated_at'], doc['content'], doc['metadata'])
+                               for user, mid, doc in rows + target_rows)
+            }, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+            merging = any(doc['metadata'].get('kind') != 'photo_ocr'
+                          and doc['metadata'].get('category_path') == target for _, _, doc in documents)
+            if expected_signature is None:
+                return {'count': len(rows), 'signature': signature, 'merging': merging,
+                        'owner_count': len({user for user, _, _ in rows})}
+            if signature != expected_signature:
+                raise ValueError('확인 후 대상 메모가 변경되었습니다. 다시 이름 변경을 진행하세요.')
+            changed = 0
+            for user, mid, doc in rows:
+                doc['metadata']['category_path'] = list(target)
+                doc['updated_at'] = time.time()
+                self._write_document('deletion', user, uuid.uuid4().hex, {
+                    'targets': [('memory', mid)], 'photo_stub': doc})
+                self._recover_deletions()
+                changed += 1
+            return {'count': changed, 'merging': merging}
 
     def mark_content_deletion(self, owner: str, memory_id: str) -> None:
         with self._guard():

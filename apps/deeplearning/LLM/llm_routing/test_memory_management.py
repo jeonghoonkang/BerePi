@@ -9,6 +9,57 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
+    def test_rename_category_all_pages_exact_match_and_owner_scope(self):
+        store = ExplicitMemoryStore(self.path)
+        ids = [store.remember('a', f'원문 {i}', {'kind':'todo','category_path':['논문']}) for i in range(26)]
+        store.mark_content_deletion('a', ids[0])
+        other = store.remember('b', '다른 사용자', {'kind':'todo','category_path':['논문']})
+        child = store.remember('a', '하위 분류', {'kind':'todo','category_path':['논문','초안']})
+        before = {row['id']:row for row in store.list_for_user('a', None)}
+        payload = {'user_id':'a','source_category':'논문','target_category':'연구/논문'}
+        preview = memory_action(self.path, {**payload,'action':'rename_category_preview'})
+        self.assertEqual(preview['count'], 26)
+        self.assertEqual(preview['owner_count'], 1)
+        result = memory_action(self.path, {**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
+        self.assertEqual(result['count'], 26)
+        for row in store.list_for_user('a', None):
+            self.assertEqual(row['content'], before[row['id']]['content'])
+            self.assertEqual(row['created_at'], before[row['id']]['created_at'])
+            self.assertEqual(row['metadata']['category_path'], ['논문','초안'] if row['id']==child else ['연구','논문'])
+        self.assertEqual(store.list_for_user('b', None)[0]['id'], other)
+        self.assertEqual(store.list_for_user('b', None)[0]['metadata']['category_path'], ['논문'])
+        self.assertEqual(memory_page(self.path,'a',browse=True,category='연구/논문')['total_count'], 26)
+        self.assertTrue(next(row for row in store.list_for_user('a',None) if row['id']==ids[0])['metadata']['pending_content_delete'])
+
+    def test_rename_preview_detects_changes_and_can_merge_all_owners(self):
+        store = ExplicitMemoryStore(self.path)
+        store.remember('a','첫째',{'kind':'todo','category_path':['논문']})
+        payload = {'source_category':'논문','target_category':'연구'}
+        preview = memory_action(self.path,{**payload,'action':'rename_category_preview'})
+        self.assertFalse(preview['merging'])
+        store.remember('b','기존 대상',{'kind':'todo','category_path':['연구']})
+        with self.assertRaises(ValueError):
+            memory_action(self.path,{**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
+        preview = memory_action(self.path,{**payload,'action':'rename_category_preview'})
+        self.assertTrue(preview['merging'])
+        with self.assertRaises(ValueError):
+            memory_action(self.path,{**payload,'action':'rename_category','signature':preview['signature']})
+        memory_action(self.path,{**payload,'action':'rename_category','confirmed':True,'signature':preview['signature']})
+        self.assertEqual(memory_page(self.path,'',browse=True,category='연구')['total_count'],2)
+
+    def test_rename_rejects_invalid_names_and_different_target_after_preview(self):
+        store = ExplicitMemoryStore(self.path)
+        store.remember('a','본문',{'kind':'todo','category_path':['논문']})
+        payload = {'user_id':'a','source_category':'논문','target_category':'연구'}
+        preview = memory_action(self.path,{**payload,'action':'rename_category_preview'})
+        for name in ('', '미분류', '논문', '연구/논문/초안', '연구 논문', None):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                memory_action(self.path,{**payload,'action':'rename_category_preview','target_category':name})
+        with self.assertRaises(ValueError):
+            memory_action(self.path,{**payload,'action':'rename_category','target_category':'다른분류',
+                                     'confirmed':True,'signature':preview['signature']})
+        self.assertEqual(store.list_for_user('a',None)[0]['metadata']['category_path'],['논문'])
+
     def test_one_and_two_level_categories_coexist_in_web_edit_and_filter(self):
         store = ExplicitMemoryStore(self.path)
         mid = store.remember('a', '메모', {'kind':'todo'})
