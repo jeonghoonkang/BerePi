@@ -9,6 +9,22 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
+    def test_raw_memory_view_preserves_text_and_owner_without_summary(self):
+        store = ExplicitMemoryStore(self.path)
+        store.remember('a', '<script>원문</script>\n**요약하지 않은 내용**', {'kind': 'todo'})
+        store.remember('b', '다른 사용자 비밀', {'kind': 'todo'})
+        result = memory_action(self.path, {'action': 'raw', 'user_id': 'a'})
+        self.assertIn('<script>원문</script>\n**요약하지 않은 내용**', result['response'])
+        self.assertNotIn('다른 사용자 비밀', result['response'])
+        self.assertEqual(result['llm_dispatch_count'], 0)
+        self.assertFalse(result['memory']['requires_summary'])
+        self.assertIn('기억한 할 일이 없습니다', memory_action(self.path, {'action': 'raw', 'user_id': 'empty'})['response'])
+        html = routing.INDEX_HTML
+        self.assertIn('원본DB 기억내용 보기', html)
+        self.assertIn('id="memory_raw_output"', html)
+        self.assertIn('id="memory_summary_output"', html)
+        self.assertIn("document.getElementById('memory_raw_output').textContent", html)
+
     def test_pending_deletions_follow_all_normal_items_across_pages(self):
         store = ExplicitMemoryStore(self.path)
         ids = [store.remember('a', f'항목 {index}', {'kind': 'todo'}) for index in range(28)]

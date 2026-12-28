@@ -79,6 +79,8 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if not owner:
         raise ValueError("기억 ID가 필요합니다.")
     action = str(payload.get("action") or "")
+    if action == 'raw':
+        return handle_memory_command({'user_id': owner, 'prompt': '기억내용 원본'}, path)
     if action == 'edit_text':
         ExplicitMemoryStore(path).edit_text(owner, str(payload.get('memory_id') or ''),
                                            payload.get('content'), payload.get('expected_content'))

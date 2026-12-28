@@ -3683,8 +3683,17 @@ INDEX_HTML = """<!doctype html>
       <textarea id="memory_content" placeholder="예: 내일 오전 10시 보고서 제출"></textarea>
       <div class="test-toolbar">
         <button class="primary memory-write" onclick="runMemoryAction('remember')">기억해 · 저장</button>
-        <button class="memory-write" onclick="runMemoryAction('summary')">기억내용 · 요약</button>
+        <button class="memory-write" onclick="runMemoryAction('raw')">원본DB 기억내용 보기</button>
+        <button class="memory-write" onclick="runMemoryAction('summary')">기억내용 요약</button>
         <button onclick="loadMemoryPage(memoryPage)">새로고침</button>
+      </div>
+      <div class="panel" style="margin-top:12px">
+        <h3>원본DB 기억내용</h3>
+        <div id="memory_raw_owner" class="model-status"></div>
+        <pre id="memory_raw_output" class="response-box" style="white-space:pre-wrap;overflow-wrap:anywhere" aria-live="polite">원본DB 기억내용 보기 버튼을 눌러 주세요.</pre>
+        <h3>기억내용 요약</h3>
+        <div id="memory_summary_owner" class="model-status"></div>
+        <div id="memory_summary_output" class="response-box markdown-view" aria-live="polite">기억내용 요약 버튼을 눌러 주세요.</div>
       </div>
       <label for="memory_delete_query">삭제할 기억에 포함된 문구</label>
       <div class="test-toolbar">
@@ -4527,6 +4536,11 @@ async function runMemoryAction(action, memoryId = '') {
   if (action === 'delete_preview' && !memoryId && !query) { document.getElementById('memory_status').textContent = '삭제할 문구를 입력하세요.'; return; }
   setMemoryBusy(true);
   document.getElementById('memory_status').textContent = action === 'summary' ? '기억 요약 중...' : '처리 중...';
+  const readOutput = action === 'raw' ? 'memory_raw_output' : action === 'summary' ? 'memory_summary_output' : '';
+  if (readOutput) {
+    document.getElementById(action === 'raw' ? 'memory_raw_owner' : 'memory_summary_owner').textContent = `기억 ID: ${owner}`;
+    document.getElementById(readOutput).textContent = action === 'raw' ? 'DB 원본 조회 중...' : '기억 요약 중...';
+  }
   const post = body => api('/api/memories', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({user_id:owner, ...body})});
   try {
     let data = await post({action, content, query, memory_id:memoryId});
@@ -4536,7 +4550,9 @@ async function runMemoryAction(action, memoryId = '') {
       data = await post({action:approved ? 'delete_confirm' : 'delete_cancel', token:data.memory.confirmation_token});
     }
     if (document.getElementById('memory_owner').value.trim() === owner) {
-      setMarkdownContent('memory_result', data.response || '완료했습니다.');
+      if (action === 'raw') document.getElementById('memory_raw_output').textContent = data.response || '기억한 내용이 없습니다.';
+      if (action === 'summary') setMarkdownContent('memory_summary_output', data.response || '기억한 내용이 없습니다.');
+      if (!readOutput) setMarkdownContent('memory_result', data.response || '완료했습니다.');
       document.getElementById('memory_status').textContent = '완료';
       if (action === 'remember' && document.getElementById('memory_content').value.trim() === content)
         document.getElementById('memory_content').value = '';
@@ -4544,6 +4560,7 @@ async function runMemoryAction(action, memoryId = '') {
     }
   } catch (err) {
     document.getElementById('memory_status').textContent = `처리 실패: ${err.message || err}`;
+    if (readOutput) document.getElementById(readOutput).textContent = `처리 실패: ${err.message || err}`;
   } finally {
     setMemoryBusy(false);
   }
