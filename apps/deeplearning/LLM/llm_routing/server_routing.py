@@ -3426,6 +3426,7 @@ INDEX_HTML = """<!doctype html>
     .mermaid-preview svg { max-width:100%; height:auto; }
     .diagram-error { color:#92400e; }
     .response-box { margin:0; min-height:630px; max-height:630px; overflow:auto; background:#fff; color:#1f2937; border:1px solid #cbd5e1; border-radius:10px; padding:22px 24px; line-height:1.68; box-shadow:inset 0 1px 2px rgba(15,23,42,.04); }
+    .response-box.memory-resizable { resize:both; overflow:auto; width:100%; max-width:100%; min-width:160px; height:360px; min-height:120px; max-height:none; box-sizing:border-box; }
     .markdown-header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
     .markdown-header h3 { margin-bottom:8px; }
     .markdown-toolbar { display:flex; gap:6px; }
@@ -3688,12 +3689,13 @@ INDEX_HTML = """<!doctype html>
         <button onclick="loadMemoryPage(memoryPage)">새로고침</button>
       </div>
       <div class="panel" style="margin-top:12px">
-        <h3>원본DB 기억내용</h3>
+        <div class="markdown-header"><h3>원본DB 기억내용</h3><button type="button" onclick="copyMemoryOutput('memory_raw_output', this)">복사</button></div>
         <div id="memory_raw_owner" class="model-status"></div>
-        <pre id="memory_raw_output" class="response-box" style="white-space:pre-wrap;overflow-wrap:anywhere" aria-live="polite">원본DB 기억내용 보기 버튼을 눌러 주세요.</pre>
-        <h3>기억내용 요약</h3>
+        <pre id="memory_raw_output" class="response-box memory-resizable" style="white-space:pre-wrap;overflow-wrap:anywhere" aria-live="polite">원본DB 기억내용 보기 버튼을 눌러 주세요.</pre>
+        <div class="markdown-header"><h3>기억내용 요약</h3><button type="button" onclick="copyMemoryOutput('memory_summary_output', this)">복사</button></div>
         <div id="memory_summary_owner" class="model-status"></div>
-        <div id="memory_summary_output" class="response-box markdown-view" aria-live="polite">기억내용 요약 버튼을 눌러 주세요.</div>
+        <div id="memory_summary_output" class="response-box markdown-view memory-resizable" aria-live="polite">기억내용 요약 버튼을 눌러 주세요.</div>
+        <small>출력창 오른쪽 아래 모서리를 드래그하여 크기를 조절할 수 있습니다.</small>
       </div>
       <label for="memory_delete_query">삭제할 기억에 포함된 문구</label>
       <div class="test-toolbar">
@@ -4133,6 +4135,25 @@ async function copyMarkdown(id) {
   const markdown = document.getElementById(id).dataset.markdown || '';
   await navigator.clipboard.writeText(markdown);
 }
+async function copyMemoryOutput(id, button) {
+  const output = document.getElementById(id);
+  const text = output.dataset.markdown ?? output.textContent;
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+    else {
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.style.cssText = 'position:fixed;left:-9999px;top:0';
+      document.body.append(field);
+      try {
+        field.select();
+        if (!document.execCommand('copy')) throw new Error('복사 권한이 없습니다.');
+      } finally { field.remove(); button.focus(); }
+    }
+    button.textContent = '복사 완료';
+  } catch (_err) { button.textContent = '복사 실패 · 직접 선택해 주세요'; }
+  window.setTimeout(() => { button.textContent = '복사'; }, 2500);
+}
 function setAnswer(text) {
   setMarkdownContent('test_answer', text);
 }
@@ -4538,6 +4559,7 @@ async function runMemoryAction(action, memoryId = '') {
   document.getElementById('memory_status').textContent = action === 'summary' ? '기억 요약 중...' : '처리 중...';
   const readOutput = action === 'raw' ? 'memory_raw_output' : action === 'summary' ? 'memory_summary_output' : '';
   if (readOutput) {
+    delete document.getElementById(readOutput).dataset.markdown;
     document.getElementById(action === 'raw' ? 'memory_raw_owner' : 'memory_summary_owner').textContent = `기억 ID: ${owner}`;
     document.getElementById(readOutput).textContent = action === 'raw' ? 'DB 원본 조회 중...' : '기억 요약 중...';
   }
@@ -4560,7 +4582,10 @@ async function runMemoryAction(action, memoryId = '') {
     }
   } catch (err) {
     document.getElementById('memory_status').textContent = `처리 실패: ${err.message || err}`;
-    if (readOutput) document.getElementById(readOutput).textContent = `처리 실패: ${err.message || err}`;
+    if (readOutput) {
+      delete document.getElementById(readOutput).dataset.markdown;
+      document.getElementById(readOutput).textContent = `처리 실패: ${err.message || err}`;
+    }
   } finally {
     setMemoryBusy(false);
   }
