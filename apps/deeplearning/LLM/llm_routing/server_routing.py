@@ -3426,7 +3426,7 @@ INDEX_HTML = """<!doctype html>
     .mermaid-preview svg { max-width:100%; height:auto; }
     .diagram-error { color:#92400e; }
     .response-box { margin:0; min-height:630px; max-height:630px; overflow:auto; background:#fff; color:#1f2937; border:1px solid #cbd5e1; border-radius:10px; padding:22px 24px; line-height:1.68; box-shadow:inset 0 1px 2px rgba(15,23,42,.04); }
-    .response-box.memory-resizable { resize:both; overflow:auto; width:100%; max-width:100%; min-width:160px; height:360px; min-height:120px; max-height:none; box-sizing:border-box; }
+    .response-box.memory-resizable { resize:both; overflow:auto; width:100%; max-width:100%; min-width:160px; height:100px; min-height:60px; max-height:none; padding:10px 12px; box-sizing:border-box; }
     .markdown-header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
     .markdown-header h3 { margin-bottom:8px; }
     .markdown-toolbar { display:flex; gap:6px; }
