@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from telegram_bridge import TelegramBridge, KST, atomic_json
+from telegram_bridge import TelegramBridge, KST, atomic_json, morning_time
 from reliable_layer.memory import ExplicitMemoryStore
 
 
@@ -74,6 +74,34 @@ class MorningReminderTests(unittest.TestCase):
             self.assertTrue(self.bridge._queue_morning_reminder(self.config, self.state,
                 dt.datetime(2025, 12, 31, 22, 0, tzinfo=dt.timezone.utc)))
             self.assertEqual(self.state['morning_reminders']['42:42:0']['last_date'], '2026-01-01')
+
+    def test_custom_time_minutes_midnight_and_no_second_send_after_change(self):
+        self.config['morning_reminder_time'] = '08:30'
+        with patch('telegram_bridge.ExplicitMemoryStore') as store:
+            store.return_value.list_for_user.return_value = []
+            self.assertFalse(self.bridge._queue_morning_reminder(self.config, self.state,
+                dt.datetime(2026, 1, 1, 8, 29, tzinfo=KST)))
+            self.assertTrue(self.bridge._queue_morning_reminder(self.config, self.state,
+                dt.datetime(2026, 1, 1, 8, 30, tzinfo=KST)))
+            self.assertIn('08:30', self.state['pending']['parts'][0])
+            self.state['pending'] = None
+            self.config['morning_reminder_time'] = '09:00'
+            self.assertFalse(self.queue(10))
+            self.config['morning_reminder_time'] = '00:00'
+            self.assertTrue(self.queue(0, date=2))
+
+    def test_settings_validate_persist_and_preserve_time_when_omitted(self):
+        self.assertEqual(self.bridge.settings()['morning_reminder_time'], '07:00')
+        result = self.bridge.save({'morning_reminder_time': '06:45'})
+        self.assertEqual(result['morning_reminder_time'], '06:45')
+        self.bridge.save({'request_timeout': 200})
+        restarted = TelegramBridge(self.bridge.config_path, self.bridge.state_path, Mock())
+        self.assertEqual(restarted.settings()['morning_reminder_time'], '06:45')
+        for invalid in ('7:00', '24:00', '12:60', '', None, 700, True):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.bridge.save({'morning_reminder_time': invalid})
+        self.assertEqual(restarted.settings()['morning_reminder_time'], '06:45')
+        self.assertEqual(morning_time('23:59'), '23:59')
 
     def test_revoked_user_or_chat_and_disabled_bridge_do_not_send(self):
         for values in ({'allowed_user_ids': []}, {'allowed_chat_ids': ['99']}, {'enabled': False}):

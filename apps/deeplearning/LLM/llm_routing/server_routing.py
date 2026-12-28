@@ -3748,7 +3748,7 @@ INDEX_HTML = """<!doctype html>
     </div>
   </section>
   <section id="telegram">
-    <div class="panel"><h3>매일 오전 7시 할 일 알림</h3><p>허용 사용자로 등록한 뒤 봇과의 개인 채팅에서 <code>아침알림 켜기</code>를 보내세요. <code>기억해 보고서 제출</code>처럼 저장한 할 일을 매일 07:00 KST에 알려드립니다. <code>아침알림 상태</code>로 확인하고 <code>아침알림 끄기</code>로 해제합니다. 라우터와 텔레그램 수신이 실행 중이어야 하며, 그룹에서는 신청할 수 없습니다.</p></div>
+    <div class="panel"><h3>매일 할 일 알림</h3><p>허용 사용자로 등록한 뒤 봇과의 개인 채팅에서 <code>아침알림 켜기</code>를 보내세요. <code>기억해 보고서 제출</code>처럼 저장한 할 일을 아래 설정한 시각(KST, 기본 07:00)에 알려드립니다. <code>아침알림 상태</code>로 확인하고 <code>아침알림 끄기</code>로 해제합니다. 라우터와 텔레그램 수신이 실행 중이어야 하며, 그룹에서는 신청할 수 없습니다.</p></div>
     <div class="panel">
       <h2 style="margin-top:0">텔레그램 프롬프트</h2>
       <p>봇에 텍스트를 보내면 선택한 LLM의 응답을 같은 채팅으로 회신합니다. 기억해·기억내용·기억킬 명령도 사용할 수 있습니다.</p>
@@ -3762,6 +3762,7 @@ INDEX_HTML = """<!doctype html>
         <label>라우팅 대상<select id="telegram_target"><option value="">자동 선택</option></select></label>
         <label>모델 (비워 두면 서버 기본값)<input id="telegram_model" placeholder="서버에 설치된 모델 이름"></label>
         <label>LLM 요청 제한 시간 (초)<input id="telegram_timeout" type="number" min="10" max="1800" value="180"></label>
+        <label>매일 할 일 알림 시각 (KST)<input id="telegram_morning_reminder_time" type="time" step="60" value="07:00"><small>아침알림을 켠 모든 개인 채팅에 적용됩니다. 저장·적용을 누르면 반영됩니다.</small></label>
       </div>
       <div class="test-toolbar">
         <button class="primary telegram-write" onclick="saveTelegramSettings()">저장·적용</button>
@@ -4334,6 +4335,7 @@ function applyTelegramSettings(data) {
   select.value = data.target_id || '';
   document.getElementById('telegram_model').value = data.model || '';
   document.getElementById('telegram_timeout').value = data.request_timeout || 180;
+  document.getElementById('telegram_morning_reminder_time').value = data.morning_reminder_time || '07:00';
   renderTelegramStatus(data);
 }
 async function refreshTelegramStatus() {
@@ -4384,6 +4386,7 @@ async function saveTelegramSettings(enabled) {
     target_id:document.getElementById('telegram_target').value,
     model:document.getElementById('telegram_model').value.trim(),
     request_timeout:Number(document.getElementById('telegram_timeout').value || 180),
+    morning_reminder_time:document.getElementById('telegram_morning_reminder_time').value,
   };
   return telegramAction('/api/telegram/settings', payload);
 }
