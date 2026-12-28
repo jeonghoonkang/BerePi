@@ -3682,7 +3682,7 @@ INDEX_HTML = """<!doctype html>
       <p class="model-status">기억해로 저장한 내용을 관리합니다. 대화 히스토리와 별도로 유지됩니다.</p>
       <label for="memory_content">기억할 내용</label>
       <textarea id="memory_content" placeholder="예: 내일 오전 10시 보고서 제출"></textarea>
-      <small>분류 저장: 분류 업무/출장 오사카호텔 지급신청 (상위/하위 두 단계). 분류 없이 저장하면 미분류입니다.</small>
+      <small>분류 저장: 분류 업무/출장 오사카호텔 지급신청 (논문 또는 업무/출장: 한 단계·두 단계 지원). 분류 없이 저장하면 미분류입니다.</small>
       <div class="test-toolbar">
         <button class="primary memory-write" onclick="runMemoryAction('remember')">기억해 · 저장</button>
         <button class="memory-write" onclick="runMemoryAction('raw')">원본DB 기억내용 보기</button>
@@ -3725,7 +3725,7 @@ INDEX_HTML = """<!doctype html>
       </div>
       <div id="memory_bulk_category_panel" hidden>
         <label>변경할 분류<select id="memory_bulk_category" onchange="document.getElementById('memory_bulk_new_category').hidden = this.value !== '__new__'"></select></label>
-        <input id="memory_bulk_new_category" placeholder="새 분류: 업무/출장" hidden>
+        <input id="memory_bulk_new_category" placeholder="새 분류: 논문 또는 업무/출장" hidden>
         <button class="memory-write" onclick="applyBulkMemoryCategory()">선택한 TXT에 적용</button>
         <button class="memory-write" onclick="document.getElementById('memory_bulk_category_panel').hidden = true">취소</button>
         <small>현재 페이지에서 체크한 TXT만 변경합니다. OCR 항목은 지원하지 않습니다.</small>
@@ -4632,7 +4632,7 @@ function editMemoryText(button) {
   category.value = currentCategory;
   categoryLabel.append(category);
   const newCategory = document.createElement('input');
-  newCategory.placeholder = '새 분류: 업무/출장 (공백 없이 두 단계)';
+  newCategory.placeholder = '새 분류: 업무/출장 (논문 또는 업무/출장)';
   newCategory.hidden = true;
   category.onchange = () => { newCategory.hidden = category.value !== '__new__'; };
   const save = document.createElement('button');
@@ -4645,7 +4645,7 @@ function editMemoryText(button) {
     if (memoryBusy) return;
     if (!input.value.trim()) { alert('수정할 내용을 입력하세요.'); return; }
     const selectedCategory = category.value === '__new__' ? newCategory.value.trim() : category.value;
-    if (category.value === '__new__' && !selectedCategory) { alert('새 분류를 상위/하위 형식으로 입력하세요.'); return; }
+    if (category.value === '__new__' && !selectedCategory) { alert('새 분류를 논문 또는 업무/출장처럼 입력하세요.'); return; }
     setMemoryBusy(true);
     cancel.disabled = true;
     try {
@@ -4696,8 +4696,8 @@ async function applyBulkMemoryCategory() {
   if (value === '__new__' && !category) { status.textContent = '새 분류를 입력하세요.'; return; }
   if (category) {
     const parts = category.split('/');
-    if (parts.length !== 2 || parts.some(part => !part || [...part].length > 64 || ['.', '..'].includes(part) || /[\\s\\\\]/.test(part))) {
-      status.textContent = '분류는 공백 없는 상위/하위 형식으로 입력하세요.';
+    if ((parts.length < 1 || parts.length > 2) || category === '미분류' || parts.some(part => !part || [...part].length > 64 || ['.', '..'].includes(part) || /[\\s\\\\]/.test(part))) {
+      status.textContent = '분류는 논문 또는 업무/출장처럼 입력하세요. 미분류는 목록에서 선택하세요.';
       return;
     }
   }

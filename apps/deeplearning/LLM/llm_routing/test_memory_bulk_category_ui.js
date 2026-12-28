@@ -51,6 +51,13 @@ const row = (id, kind='text') => ({dataset:{contentId:id, owner:'owner-'+id, kin
   await test.state.applyBulkMemoryCategory();
   assert.equal(test.sent[0].category, '개인/건강');
 
+  test = setup([row('1'), row('2')]);
+  test.elements.memory_bulk_category.value = '__new__';
+  test.elements.memory_bulk_new_category.value = '논문';
+  await test.state.applyBulkMemoryCategory();
+  assert.equal(test.sent.length, 2);
+  assert.equal(test.sent[0].category, '논문');
+
   test = setup([row('1')]);
   await test.state.applyBulkMemoryCategory();
   assert.equal(test.sent[0].category, '');
@@ -60,7 +67,7 @@ const row = (id, kind='text') => ({dataset:{contentId:id, owner:'owner-'+id, kin
     await test.state.applyBulkMemoryCategory();
     assert.equal(test.sent.length, 0);
   }
-  for (const category of ['업무 출장/호텔','업무/','업무/출장/호텔','업무'+slash+'출장/호텔']) {
+  for (const category of ['미분류','업무 출장/호텔','업무/','업무/출장/호텔','업무'+slash+'출장/호텔']) {
     test = setup([row('1')]);
     test.elements.memory_bulk_category.value = '__new__';
     test.elements.memory_bulk_new_category.value = category;

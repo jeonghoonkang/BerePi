@@ -99,7 +99,7 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
         if category:
             _, category_path = parse_categorized_memory(f'분류 {category} 내용')
             if category_path is None or '/'.join(category_path) != category:
-                raise ValueError('분류는 공백 없는 상위/하위 두 단계로 입력하세요.')
+                raise ValueError('분류는 공백 없는 한 단계 또는 상위/하위 두 단계로 입력하세요.')
         ExplicitMemoryStore(path).edit_text(owner, str(payload.get('memory_id') or ''),
                                            payload.get('content'), payload.get('expected_content'),
                                            change_category='category' in payload, category_path=category_path,

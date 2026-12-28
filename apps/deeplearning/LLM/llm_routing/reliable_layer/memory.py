@@ -246,10 +246,11 @@ class ExplicitMemoryStore:
         if not isinstance(content, str) or not content.strip() or not isinstance(expected_content, str):
             raise ValueError('수정할 내용과 기존 내용이 필요합니다. 빈 내용은 저장할 수 없습니다.')
         if change_category and category_path is not None:
-            if (not isinstance(category_path, list) or len(category_path) != 2
+            if (not isinstance(category_path, list) or not 1 <= len(category_path) <= 2
+                    or category_path == ['미분류']
                     or any(not isinstance(p, str) or not p or len(p) > 64 or p in {'.', '..'}
                            or re.search(r'[\s/\\]', p) for p in category_path)):
-                raise ValueError('분류는 공백 없는 상위/하위 두 단계로 입력하세요.')
+                raise ValueError('분류는 공백 없는 한 단계 또는 상위/하위 두 단계로 입력하세요.')
         with self._guard():
             doc = next((row for _, key, row in self._documents('memory', owner) if key == memory_id), None)
             if doc is None or doc['metadata'].get('kind') == 'photo_ocr':

@@ -17,7 +17,7 @@ RECALL_COMMANDS = {"기억내용", "기억 내용"} | RAW_RECALL_COMMANDS
 
 def category_label(metadata: dict[str, Any]) -> str:
     path = metadata.get('category_path')
-    if (isinstance(path, list) and len(path) == 2
+    if (isinstance(path, list) and 1 <= len(path) <= 2
             and all(isinstance(part, str) and part for part in path)):
         return '/'.join(path)
     return '미분류'
@@ -28,10 +28,12 @@ def parse_categorized_memory(content: str) -> tuple[str, list[str] | None]:
         return content, None
     match = re.fullmatch(r'분류\s+(\S+)\s+(.+)', content, re.DOTALL)
     if not match or not match.group(2).strip():
-        raise ValueError('기억해 분류 업무/출장 내용 형식으로 입력하세요.')
+        raise ValueError('기억해 분류 논문 내용 또는 기억해 분류 업무/출장 내용 형식으로 입력하세요.')
+    if match.group(1) == '미분류':
+        raise ValueError('미분류는 예약된 이름입니다. 분류 없이 저장하려면 기억해 내용 형식을 사용하세요.')
     parts = match.group(1).split('/')
-    if len(parts) != 2 or any(not p or len(p) > 64 or p in {'.', '..'} or '\\' in p for p in parts):
-        raise ValueError('분류는 공백 없는 상위/하위 두 단계로, 각 이름은 1~64자로 입력하세요.')
+    if not 1 <= len(parts) <= 2 or any(not p or len(p) > 64 or p in {'.', '..'} or '\\' in p for p in parts):
+        raise ValueError('분류는 공백 없는 한 단계 또는 상위/하위 두 단계로, 각 이름은 1~64자로 입력하세요.')
     return match.group(2).strip(), parts
 
 

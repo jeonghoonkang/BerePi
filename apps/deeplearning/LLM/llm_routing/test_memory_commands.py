@@ -10,6 +10,13 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryCommandTests(unittest.TestCase):
+    def test_one_level_category_saves_user_example_without_prefix_in_content(self):
+        content = 'DB내용을 모두 불러와서 LLM이 요약하여 보여주는 경우, DB를 주기적으로 LLM이 메타데이터를 입력하여, 추후 LLM이 메타데이터로 검색하는 방법 비교'
+        result = self.command('기억해 분류 논문  ' + content)
+        self.assertIn('분류: 논문', result['response'])
+        row = ExplicitMemoryStore(self.path).list_for_user('person-1', None)[0]
+        self.assertEqual(row['content'], content)
+        self.assertEqual(row['metadata']['category_path'], ['논문'])
     def test_categorized_remember_keeps_content_and_legacy_uncategorized(self):
         self.command('기억해 분류 업무/출장 오사카호텔 지급신청\n영수증 확인')
         self.command('기억해 일반 메모')
@@ -20,7 +27,7 @@ class MemoryCommandTests(unittest.TestCase):
         self.assertNotIn('category_path', next(row for row in rows if row['content'] == '일반 메모')['metadata'])
 
     def test_invalid_category_command_does_not_save(self):
-        for text in ('분류', '분류 업무/출장', '분류 업무 내용', '분류 /출장 내용',
+        for text in ('분류', '분류 업무/출장', '분류 미분류 내용', '분류 /출장 내용',
                      '분류 업무/ 내용', '분류 업무/출장/호텔 내용', '분류 ../출장 내용'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 self.command('기억해 ' + text)

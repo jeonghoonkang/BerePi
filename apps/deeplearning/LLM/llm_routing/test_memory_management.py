@@ -9,6 +9,19 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class MemoryManagementTests(unittest.TestCase):
+    def test_one_and_two_level_categories_coexist_in_web_edit_and_filter(self):
+        store = ExplicitMemoryStore(self.path)
+        mid = store.remember('a', '메모', {'kind':'todo'})
+        for category, expected in [('논문', ['논문']), ('연구/논문', ['연구','논문'])]:
+            row = store.list_for_user('a', None)[0]
+            memory_action(self.path, {'action':'edit_text','user_id':'a','memory_id':mid,
+                'content':row['content'],'expected_content':row['content'],
+                'expected_updated_at':row['updated_at'],'category':category})
+            self.assertEqual(store.list_for_user('a', None)[0]['metadata']['category_path'], expected)
+            page = memory_page(self.path, 'a', browse=True, category=category)
+            self.assertEqual(page['total_count'], 1)
+            self.assertEqual(page['items'][0]['category_label'], category)
+        self.assertEqual(memory_page(self.path, 'a', browse=True, category='논문')['total_count'], 0)
     def test_edit_existing_memory_category_and_return_to_uncategorized(self):
         store = ExplicitMemoryStore(self.path)
         mid = store.remember('a', '기존 메모', {'kind':'todo'})
@@ -32,7 +45,7 @@ class MemoryManagementTests(unittest.TestCase):
     def test_category_edit_rejects_invalid_input_without_changing_content(self):
         store = ExplicitMemoryStore(self.path)
         mid = store.remember('a', '원본', {'kind':'todo','category_path':['업무','출장']})
-        for category in ('업무', '/출장', '업무/', '업무/출장/호텔', '업무/출장 추가', None, [], '../출장'):
+        for category in ('미분류', '/출장', '업무/', '업무/출장/호텔', '업무/출장 추가', None, [], '../출장'):
             with self.subTest(category=category), self.assertRaises(ValueError):
                 memory_action(self.path, {'action':'edit_text','user_id':'a','memory_id':mid,
                     'content':'덮어쓰기','expected_content':'원본','category':category})
