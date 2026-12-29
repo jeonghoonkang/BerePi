@@ -512,7 +512,7 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertFalse(self.route.call_args.args[0]['use_memory'])
         self.assertIn('기억했습니다', self.sent[-1]['text'])
         self.assertIn('사진으로 저장하겠습니다.',self.sent[-2]['text'])
-        self.assertTrue(list(self.bridge.photo_memory.root.glob('*/*.txt')))
+        self.assertTrue(list(self.bridge.photo_memory.root.glob('**/ocr/*/*.txt')))
         owner = 'telegram:123456:42:42:0'
         items = self.bridge.photo_memory.search(owner, '영수증 12345')
         self.assertEqual(len(items), 1)

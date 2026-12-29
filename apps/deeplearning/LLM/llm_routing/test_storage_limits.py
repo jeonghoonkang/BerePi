@@ -33,7 +33,7 @@ class StorageLimitsTests(unittest.TestCase):
         self.assertEqual(len(store.list_for_user('owner',None)),2)
         store.delete('owner',first)
         store.remember('owner','3')
-        self.assertFalse((path.parent/(path.name+'.limits.json')).stat().st_mode&0o077)
+        self.assertFalse((store.path.parent/(store.path.name+'.limits.json')).stat().st_mode&0o077)
 
     def test_lower_file_limit_does_not_break_existing_database(self):
         store=ExplicitMemoryStore(self.root/'memory.sqlite3')
@@ -85,17 +85,21 @@ class StorageLimitsTests(unittest.TestCase):
             return result
         try:
             with patch.object(routing,'MEMORY_DB_PATH',self.root/'memory.sqlite3'),patch.object(routing,'get_document_library',return_value=library),patch.object(routing,'valid_admin_password',side_effect=lambda value:value=='main-secret'):
-                for kind in ('memory','documents'):
+                for kind in ('memory','documents','categories'):
                     with self.subTest(kind=kind):
                         with patch.object(routing.RoutingHandler,'is_authenticated',return_value=False):
                             self.assertEqual(request(kind)[0],401)
                             self.assertEqual(request(kind,'POST',{'password':'main-secret'})[0],401)
                         with patch.object(routing.RoutingHandler,'is_authenticated',return_value=True):
                             limits=request(kind)[1]['limits']
+                            if kind=='categories':
+                                limits=dict(category_path=['명함'],max_count=10,max_bytes=4096)
                             self.assertEqual(request(kind,'POST',limits)[0],403)
                             self.assertEqual(request(kind,'POST',{**limits,'password':'wrong'})[0],403)
                             self.assertEqual(request(kind,'POST',{**limits,'password':'main-secret'},{'Origin':'https://evil.example'})[0],403)
                             self.assertEqual(request(kind,'POST',{**limits,'password':'main-secret'})[0],200)
+                            if kind=='categories':
+                                limits={'명함':dict(max_count=10,max_bytes=4096)}
                             self.assertEqual(request(kind)[1]['limits'],limits)
                             self.assertNotIn('main-secret',json.dumps(request(kind)[1]))
         finally:

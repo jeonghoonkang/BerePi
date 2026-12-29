@@ -3663,13 +3663,29 @@ INDEX_HTML = """<!doctype html>
   </section>
   <section id="memory">
 <div class="panel" style="margin-top:14px"><h3>해야 할 일 기억 보관 한도</h3><div class="form-grid"><label>기억 파일당 MiB<input id="memory_limit_max_file_bytes" type="number" min="0.0625" step="0.0625"></label><label>할 일 원문 전체 MiB (0: 무제한)<input id="memory_limit_total_text_bytes" type="number" min="0" step="1"></label></div>
-<p>할 일 원문 전체 한도는 모든 기억 ID의 텍스트 합계이며 사진 OCR은 제외합니다. 한도를 넘으면 새 저장을 거절하고 기존 할 일을 자동 삭제하지 않습니다. 파일당 한도는 사진 OCR도 포함하는 공용 기억 DB에 적용됩니다. 기존 파일보다 작게 낮추려면 먼저 확인 삭제로 파일 용량을 줄여야 합니다. 작은 파일과 빈 파일은 유지합니다. 변경할 때마다 접속 메인 암호를 다시 확인합니다.</p>
+<p>할 일 원문 전체 한도는 모든 기억 ID의 텍스트 합계이며 사진 OCR은 제외합니다. 한도를 넘으면 새 저장을 거절하고 기존 할 일을 자동 삭제하지 않습니다. 파일당 한도는 사진 OCR도 포함하는 각 분류의 기억 DB에 적용됩니다. 기존 파일보다 작게 낮추려면 먼저 확인 삭제로 파일 용량을 줄여야 합니다. 작은 파일과 빈 파일은 유지합니다. 변경할 때마다 접속 메인 암호를 다시 확인합니다.</p>
 <button id="memory_limits_save" onclick="showStorageLimitPassword('memory')">한도 변경</button>
 <button onclick="loadStorageLimits('memory')">현재 한도 조회</button>
 <form id="memory_limits_confirm" hidden onsubmit="event.preventDefault();saveStorageLimits('memory')">
 <label>접속 메인 암호<input id="memory_limits_password" type="password" autocomplete="current-password" required></label>
 <button id="memory_limits_apply" type="submit">암호 확인·적용</button><button type="button" onclick="cancelStorageLimitPassword('memory')">취소</button></form>
 <div id="memory_limits_status" role="status"></div></div>
+<div class="panel">
+  <h3>분류별 보관 한도</h3>
+  <p>같은 분류의 모든 사용자에게 합산 적용합니다. 원문·OCR 텍스트와 사진 원본 용량을 합산하며 하위 분류는 별도로 설정합니다. 0은 무제한입니다. 한도를 초과하면 기존 기억을 유지하고 새 저장을 거절합니다.</p>
+  <form onsubmit="event.preventDefault();saveCategoryLimits(this)">
+    <div class="form-grid">
+      <label>분류 경로<input id="category_path" list="category_paths" placeholder="미분류 (빈칸)" oninput="renderCategoryLimits()"></label>
+      <datalist id="category_paths"></datalist>
+      <label>최대 개수<input id="category_count" type="number" min="0" step="1" required></label>
+      <label>최대 용량 (MiB)<input id="category_size" type="number" min="0" step="any" required></label>
+      <label>접속 메인 암호<input type="password" name="password" autocomplete="current-password" required></label>
+    </div>
+    <button type="submit" id="category_apply" disabled>분류 한도 저장</button>
+    <button type="button" onclick="loadCategoryLimits()">현재 한도 조회</button>
+  </form>
+  <div role="status" id="category_status"></div>
+</div>
     <div class="panel">
       <h2 style="margin-top:0">기억 관리</h2>
       <p>텔레그램 사진 설명에 ‘기억해 명함’ 또는 ‘기억해 분류 업무/영수증’을 입력하세요. 아래 분류 필터에서 저장한 사진과 내용을 확인할 수 있습니다.</p>
@@ -4013,7 +4029,7 @@ for (const btn of document.querySelectorAll('nav button')) {
     document.getElementById(btn.dataset.tab).classList.add('active');
     if (btn.dataset.tab === 'imagegen') loadImageSettings();
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
-    if (btn.dataset.tab === 'memory') { openMemoryTab(); loadStorageLimits('memory'); }
+    if (btn.dataset.tab === 'memory') { openMemoryTab(); loadStorageLimits('memory'); loadCategoryLimits(); }
     if (btn.dataset.tab === 'telegram') loadTelegramSettings();
     if (btn.dataset.tab === 'documents') { loadDocumentLibrary(); loadStorageLimits('documents'); }
     if (btn.dataset.tab === 'service') { loadServiceActivity(); loadRoutingRanks(); }
@@ -4505,6 +4521,7 @@ function toggleMemoryPhoto(button) {
 }
 function renderMemoryPage(data) {
   const categorySelect = document.getElementById('memory_category');
+  document.getElementById('category_paths').innerHTML = (data.categories || []).filter(row => row.name !== '미분류').map(row => `<option value="${esc(row.name)}"></option>`).join('');
   const selectedCategory = data.category || '';
   const categories = [...(data.categories || [])];
   if (selectedCategory && !categories.some(row => row.name === selectedCategory)) categories.push({name:selectedCategory,count:0});
@@ -6293,8 +6310,11 @@ class RoutingHandler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, 400)
             return
-        if request_path in {'/api/storage-limits/memory','/api/storage-limits/documents'}:
+        if request_path in {'/api/storage-limits/memory','/api/storage-limits/documents','/api/storage-limits/categories'}:
             if not self.require_auth():
+                return
+            if request_path.endswith('/categories'):
+                self.write_json({'ok':True,'limits':ExplicitMemoryStore(MEMORY_DB_PATH).category_limits()})
                 return
             store = ExplicitMemoryStore(MEMORY_DB_PATH) if request_path.endswith('/memory') else get_document_library()
             self.write_json({'ok':True,'limits':store.limits()})
@@ -6530,13 +6550,17 @@ class RoutingHandler(BaseHTTPRequestHandler):
                     if launch:
                         manager.launch(self.server.shutdown)
                 return
-            if request_path in {'/api/storage-limits/memory','/api/storage-limits/documents'}:
+            if request_path in {'/api/storage-limits/memory','/api/storage-limits/documents','/api/storage-limits/categories'}:
                 origin = self.headers.get('Origin')
                 if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
                     self.write_json({'ok':False,'error':'허용되지 않은 요청 출처입니다.'},HTTPStatus.FORBIDDEN)
                     return
                 if not valid_admin_password(str(payload.pop('password','') or '')):
                     self.write_json({'ok':False,'error':'접속 메인 암호가 올바르지 않습니다.'},HTTPStatus.FORBIDDEN)
+                    return
+                if request_path.endswith('/categories'):
+                    limits = ExplicitMemoryStore(MEMORY_DB_PATH).save_category_limits(payload)
+                    self.write_json({'ok':True,'limits':limits})
                     return
                 store = ExplicitMemoryStore(MEMORY_DB_PATH) if request_path.endswith('/memory') else get_document_library()
                 self.write_json({'ok':True,'limits':store.save_limits(payload)})

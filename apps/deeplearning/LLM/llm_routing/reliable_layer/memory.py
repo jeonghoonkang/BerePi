@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from . import memory_layout as layout
+
 import fcntl
 import hashlib
 import json
@@ -31,7 +33,7 @@ class ExplicitMemoryStore:
         self.chunk_bytes = min(256 * 1024, self.max_file_bytes // 4)
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(str(self.path), threading.RLock())
-        with self._guard(recover=False):
+        with layout.prepare(self, self.path), self._guard(recover=False):
             self.path.touch(exist_ok=True)
             if self.path.stat().st_size:
                 self._initialize_file(self.path)
@@ -154,14 +156,74 @@ class ExplicitMemoryStore:
         return path
 
     def files(self) -> list[Path]:
-        pattern = re.compile(re.escape(self.path.stem) + r"\.category-[a-f0-9]{64}(?:\.part-\d{6,})?" + re.escape(self.path.suffix))
-        return self._shards(self.path) + sorted(p for p in self.path.parent.iterdir() if pattern.fullmatch(p.name))
+        return [path for folder in layout.folders(self.root)
+                for path in self._shards(folder/'memory.sqlite3') if path.exists()]
 
     def category_file(self, parts):
-        if not parts:
-            return self.path
-        digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
-        return self.path.with_name(f"{self.path.stem}.category-{digest}{self.path.suffix}")
+        return layout.register(self.root, parts)/'memory.sqlite3' if parts else self.path
+
+    def _category_settings(self):
+        return json.loads((self.root/'settings.json').read_text())['categories']
+
+    def category_limits(self):
+        with self._guard():
+            return self._category_settings()
+
+    def save_category_limits(self, values):
+        parts = values.get('category_path')
+        if not isinstance(parts, list):
+            raise ValueError('분류 경로를 확인하세요.')
+        layout.directory(self.root, parts)
+        if parts == ['미분류']:
+            raise ValueError('미분류는 기본 저장소를 선택하세요.')
+        limits = {key:values.get(key) for key in ('max_count','max_bytes')}
+        if any(type(n) is not int or not 0 <= n <= 100*1024**4 for n in limits.values()):
+            raise ValueError('분류 한도는 0 이상의 정수여야 합니다.')
+        with self._guard():
+            settings = self._category_settings()
+            settings['/'.join(parts)] = limits
+            temp = self.root/('.settings-'+uuid.uuid4().hex)
+            try:
+                with temp.open('x') as out:
+                    json.dump({'categories':settings},out,ensure_ascii=False,indent=2)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temp,self.root/'settings.json')
+            finally:
+                temp.unlink(missing_ok=True)
+            return settings
+
+    def _check_categories(self, changes):
+        # Evaluate a batch before writing any rename intents. Count the logical
+        # text once, plus retained image bytes, independent of SQLite overhead.
+        settings = self._category_settings()
+        totals = {}
+        def add(owner, text, meta):
+            parts = meta.get('category_path') or []
+            folder = layout.register(self.root, parts) if parts else self.root/'default'
+            label = '/'.join(parts)
+            if label not in settings:
+                return
+            usage = totals.setdefault(label,[0,0])
+            usage[0] += 1
+            usage[1] += len(text.encode())
+            image = meta.get('image_id','')
+            if meta.get('kind') == 'photo_ocr' and re.fullmatch(r'[a-f0-9]{32}\.(?:jpg|png|gif|webp)',image):
+                path = folder/'images'/layout.owner_dir(owner)/image
+                if path.is_file():
+                    usage[1] += path.stat().st_size
+        for (owner, _), (text, meta) in changes.items():
+            add(owner,text,meta)
+        if not totals:
+            return
+        for user,key,doc in self._documents('memory'):
+            if (user,key) not in changes and '/'.join(doc['metadata'].get('category_path') or []) in totals:
+                add(user,doc['content'],doc['metadata'])
+        for label,(count,size) in totals.items():
+            limit = settings[label]
+            if ((limit['max_count'] and count > limit['max_count']) or
+                    (limit['max_bytes'] and size > limit['max_bytes'])):
+                raise ValueError(f"{label or '미분류'} 분류의 보관 개수 또는 용량 한도를 초과합니다.")
 
     def _write_document(self, kind: str, owner: str, doc_id: str, document: dict[str, Any],
                         *, numbered_only: bool = False) -> None:
@@ -217,7 +279,7 @@ class ExplicitMemoryStore:
                 with self._connect(path) as db:
                     insert(db, part, payload)
 
-    def _documents(self, kind: str, owner: str | None = None, *, paths=None) -> list[tuple[str, str, dict[str, Any]]]:
+    def _documents(self, kind: str, owner: str | None = None, *, paths=None, strict=False) -> list[tuple[str, str, dict[str, Any]]]:
         groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
         for path in self.files() if paths is None else paths:
             if not path.stat().st_size:
@@ -234,6 +296,8 @@ class ExplicitMemoryStore:
             rows.sort(key=lambda row: row["part"])
             total = rows[0]["parts"]
             if len(rows) != total or any(row["part"] != i or row["parts"] != total for i, row in enumerate(rows)):
+                if strict:
+                    raise ValueError("기억 DB 분할 파일이 누락되었거나 손상되었습니다.")
                 continue  # Interrupted appends must never expose partial memories or confirmations.
             document = json.loads(b"".join(row["payload"] for row in rows).decode("utf-8"))
             documents.append((user_id, doc_id, document))
@@ -328,6 +392,7 @@ class ExplicitMemoryStore:
                     doc['metadata'].pop('category_path', None)
                 else:
                     doc['metadata']['category_path'] = list(category_path)
+            self._check_categories({(owner,memory_id):(content,doc['metadata'])})
             doc['updated_at'] = time.time()
             self._write_document('deletion', owner, uuid.uuid4().hex, {
                 'targets': [('memory', memory_id)], 'photo_stub': doc})
@@ -366,6 +431,8 @@ class ExplicitMemoryStore:
                         'owner_count': len({user for user, _, _ in rows})}
             if signature != expected_signature:
                 raise ValueError('확인 후 대상 메모가 변경되었습니다. 다시 이름 변경을 진행하세요.')
+            self._check_categories({(user,mid):(doc['content'], dict(doc['metadata'],category_path=dest))
+                                    for (user,mid,doc),dest in zip(rows,destinations)})
             changed = 0
             for user, mid, doc in rows:
                 doc['metadata']['category_path'] = target + doc['metadata']['category_path'][len(source):]
@@ -431,6 +498,7 @@ class ExplicitMemoryStore:
                            if doc.get('metadata',{}).get('kind') != 'photo_ocr')
                 if used+len(content.encode('utf-8')) > self.total_text_bytes:
                     raise ValueError('해야 할 일 원문 전체 보관 한도에 도달했습니다. 기억킬로 확인 삭제하거나 웹에서 한도를 늘려 주세요.')
+            self._check_categories({(owner,memory_id):(content,metadata or {})})
             self._write_document("memory", owner, memory_id, {
                 "content": content, "metadata": metadata or {}, "created_at": now,
                 "updated_at": now, "order": time.time_ns(),
@@ -476,7 +544,7 @@ class ExplicitMemoryStore:
                            "created_at": doc["created_at"], "updated_at": doc["updated_at"],
                            "metadata": doc["metadata"]}
                           for key, identifier, doc in docs if owner is None or owner == key],
-                "files": [{"name": path.name, "bytes": path.stat().st_size} for path in self.files()],
+                "files": [{"name": str(path.relative_to(self.root)), "bytes": path.stat().st_size} for path in self.files()],
                 "max_file_bytes": self.max_file_bytes,
             }
 
@@ -484,7 +552,7 @@ class ExplicitMemoryStore:
         with self._guard():
             return {
                 "items": self._list_for_user(user_id.strip()),
-                "files": [{"name": path.name, "bytes": path.stat().st_size} for path in self.files()],
+                "files": [{"name": str(path.relative_to(self.root)), "bytes": path.stat().st_size} for path in self.files()],
                 "max_file_bytes": self.max_file_bytes,
             }
 

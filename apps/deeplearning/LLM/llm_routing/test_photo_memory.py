@@ -28,7 +28,7 @@ class PhotoMemoryTests(unittest.TestCase):
         self.assertEqual(self.photos.save_limits(limits),limits)
         self.assertEqual(PhotoMemory(self.path).limits(),limits)
         self.assertFalse(self.photos.path('owner',image).exists())
-        self.assertTrue(all(path.stat().st_size<=4 for path in self.photos.root.glob('*/*.txt')))
+        self.assertTrue(all(path.stat().st_size<=4 for path in self.photos.root.glob('**/ocr/*/*.txt')))
         with self.assertRaises(ValueError):
             self.photos.save_limits({**limits,'result_limit':0})
         self.assertEqual(PhotoMemory(self.path).limits(),limits)
@@ -36,7 +36,7 @@ class PhotoMemoryTests(unittest.TestCase):
     def test_image_and_utf8_txt_are_separate_private_and_restart_searchable(self):
         image,_ = self.remember()
         path = self.photos.path('owner',image)
-        texts = sorted(path.parent.glob(image+'.*.txt'))
+        texts = sorted((path.parents[2]/'ocr'/path.parent.name).glob(image+'.*.txt'))
         self.assertEqual(b''.join(p.read_bytes() for p in texts).decode(),'영수증 금액 1000')
         self.assertTrue(all(p.stat().st_size<=8 and p.stat().st_mode&0o077==0 for p in texts))
         self.assertEqual(path.read_bytes(),IMAGE)
@@ -51,7 +51,7 @@ class PhotoMemoryTests(unittest.TestCase):
         first,_=self.remember('first')
         second,_=self.remember('second')
         self.assertFalse(self.photos.path('owner',first).exists())
-        self.assertFalse(list(self.photos.path('owner',first).parent.glob(first+'.*.txt')))
+        self.assertFalse(list(self.photos.root.glob('**/ocr/*/'+first+'.*.txt')))
         self.assertEqual([i['content'] for i in self.photos.search('owner','')],['second'])
         self.assertTrue(self.photos.path('owner',second).exists())
 
@@ -81,26 +81,26 @@ class PhotoMemoryTests(unittest.TestCase):
         self.photos.deletion_command('owner','기억사진 삭제확인 '+token)
         self.assertFalse(self.photos.path('owner',image).exists())
         self.assertEqual(len(self.photos.search('owner','1000')),1)
-        self.assertTrue(list(self.photos.root.glob('*/*.txt')))
+        self.assertTrue(list(self.photos.root.glob('**/ocr/*/*.txt')))
         response=self.photos.deletion_command('owner','기억사진 삭제 전체')
         token=re.search(r'삭제확인 ([0-9a-f]{32})',response)[1]
         self.photos.deletion_command('owner','기억사진 삭제확인 '+token)
         self.assertEqual(self.photos.search('owner',''),[])
-        self.assertFalse(list(self.photos.root.glob('*/*.txt')))
+        self.assertFalse(list(self.photos.root.glob('**/ocr/*/*.txt')))
 
     def test_existing_memory_deletion_removes_associated_photo_and_txt(self):
         image,_=self.remember()
         preview=handle_memory_command({'user_id':'owner','prompt':'기억킬 영수증'},self.path)
         handle_memory_command({'user_id':'owner','prompt':'기억킬 확인 '+preview['memory']['confirmation_token']},self.path)
         self.assertFalse(self.photos.path('owner',image).exists())
-        self.assertFalse(list(self.photos.root.glob('*/*.txt')))
+        self.assertFalse(list(self.photos.root.glob('**/ocr/*/*.txt')))
 
     def test_legacy_photo_memories_migrate_without_duplicate_memory(self):
         image=self.photos.save_image('owner',IMAGE)
         memory=ExplicitMemoryStore(self.path).remember('owner','old OCR',{'kind':'photo_ocr','image_id':image})
         items=self.photos.search('owner','old')
         self.assertEqual([item['id'] for item in items],[memory])
-        self.assertTrue(list(self.photos.root.glob('*/*.txt')))
+        self.assertTrue(list(self.photos.root.glob('**/ocr/*/*.txt')))
 
 
 class PhotoLimitsAPITests(unittest.TestCase):

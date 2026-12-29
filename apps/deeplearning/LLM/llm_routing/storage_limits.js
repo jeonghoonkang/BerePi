@@ -50,3 +50,51 @@ async function saveStorageLimits(kind) {
     document.getElementById(kind+'_limits_save').disabled=false;
   }
 }
+
+let categoryLimits = null;
+let categorySaving = false;
+let categorySequence = 0;
+function renderCategoryLimits() {
+  if (!categoryLimits) return;
+  const name = document.getElementById('category_path').value.trim();
+  const entry = Object.hasOwn(categoryLimits, name) ? categoryLimits[name] : {};
+  document.getElementById('category_count').value = entry.max_count || 0;
+  document.getElementById('category_size').value = (entry.max_bytes || 0) / 1048576;
+  document.getElementById('category_status').textContent = (name || '미분류') + ' · 현재 저장된 한도입니다.';
+}
+async function loadCategoryLimits() {
+  if (categorySaving) return;
+  const seq = ++categorySequence;
+  try {
+    const data = await api('/api/storage-limits/categories');
+    if (seq !== categorySequence) return;
+    categoryLimits = data.limits;
+    renderCategoryLimits();
+    document.getElementById('category_apply').disabled = false;
+  } catch (e) {
+    document.getElementById('category_status').textContent = e.message;
+  }
+}
+async function saveCategoryLimits(form) {
+  if (!categoryLimits || categorySaving) return;
+  const name = document.getElementById('category_path').value.trim();
+  const password = form.elements.password;
+  const payload = {category_path:name ? name.split('/') : [], password:password.value,
+    max_count:Number(document.getElementById('category_count').value),
+    max_bytes:Math.round(Number(document.getElementById('category_size').value)*1048576)};
+  password.value = '';
+  categorySaving = true;
+  ++categorySequence;
+  document.getElementById('category_apply').disabled = true;
+  try {
+    const data = await api('/api/storage-limits/categories',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    categoryLimits = data.limits;
+    renderCategoryLimits();
+    document.getElementById('category_status').textContent = (name || '미분류') + ' 한도를 저장했습니다.';
+  } catch (e) {
+    document.getElementById('category_status').textContent = e.message;
+  } finally {
+    categorySaving = false;
+    document.getElementById('category_apply').disabled = false;
+  }
+}
