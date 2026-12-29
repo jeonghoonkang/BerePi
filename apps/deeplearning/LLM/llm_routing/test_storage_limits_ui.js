@@ -79,3 +79,34 @@ test('DB history renders KST dates, escaped paths, missing backups and full revi
  await h.context.loadDbHistory(1);
  assert.match(h.element('db_history_rows').innerHTML,/이력이 없습니다/);
 });
+
+test('backup selector requires confirmation and clears the restore password',async()=>{
+ const h=setup(), select=h.element('backup_choice'), password=h.element('backup_password');
+ const backup={id:'memory.backup-1',kind:'manual',path:'/srv/memory.backup-1',size:1024,created:'2026-01-01T00:00:00Z'};
+ h.context.Option=class {constructor(text,value){this.text=text;this.value=value;}};
+ select.replaceChildren=()=>{select.selectedOptions=[];};
+ select.add=option=>select.selectedOptions.push(option);
+ h.context.window={confirm:()=>false};
+ const requests=[];
+ h.context.api=async (url,options)=>{
+   if(options) requests.push([url,JSON.parse(options.body)]);
+   return {items:[backup],backup,rows:[],page:1,pages:1,total:0,limits:{}};
+ };
+ h.context.loadPhotoLimits=()=>{};
+ h.context.browseMemories=()=>{};
+ await h.context.loadMemoryBackups();
+ assert.ok(h.element('backup_restore').disabled);
+ await h.context.changeMemoryBackup(false);
+ assert.equal(select.value,backup.id);
+ assert.equal(h.element('backup_path').textContent,backup.path);
+ password.value='secret';
+ await h.context.changeMemoryBackup(true);
+ assert.equal(password.value,'');
+ assert.equal(requests.length,1);
+ password.value='secret';
+ h.context.window.confirm=()=>true;
+ await h.context.changeMemoryBackup(true);
+ assert.equal(password.value,'');
+ assert.deepEqual(requests[1],['/api/memory-backups/restore',{id:backup.id,password:'secret',confirmed:true}]);
+ assert.match(h.element('backup_status').textContent,/복원 전 자동 백업/);
+});

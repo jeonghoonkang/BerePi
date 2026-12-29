@@ -41,7 +41,7 @@ from memory_commands import (
 )
 from memory_management import memory_page, memory_action, memory_photo
 from reliable_layer.memory import ExplicitMemoryStore
-from reliable_layer import memory_startup, memory_layout, memory_versions
+from reliable_layer import memory_startup, memory_layout, memory_versions, memory_backups
 from telegram_bridge import TelegramBridge, atomic_json
 from server_restart import RestartManager
 from types import SimpleNamespace
@@ -3714,10 +3714,27 @@ INDEX_HTML = """<!doctype html>
 </div>
     <div class="panel">
       <div class="test-toolbar">
+        <h3 style="margin:0">기억 DB 백업 및 복원</h3>
+        <button type="button" id="backup_create" onclick="changeMemoryBackup(false)">지금 백업</button>
+        <button type="button" id="backup_refresh" onclick="loadMemoryBackups()">목록 새로고침</button>
+      </div>
+      <p>모든 기억 ID의 DB, 원본 사진, OCR TXT, 메타데이터와 보관 한도를 함께 백업합니다. 복원하면 현재 기억 전체가 선택한 시점으로 돌아갑니다. 복원 직전의 상태도 자동 백업합니다.</p>
+      <form onsubmit="event.preventDefault();changeMemoryBackup(true)">
+        <label>복원할 백업<select id="backup_choice" required onchange="showBackupPath()"></select></label>
+        <p id="backup_path" style="overflow-wrap:anywhere"></p>
+        <div class="test-toolbar">
+          <label>접속 메인 암호<input id="backup_password" type="password" autocomplete="current-password" required></label>
+          <button type="submit" id="backup_restore" disabled>선택한 백업으로 복원</button>
+        </div>
+      </form>
+      <p role="status" id="backup_status"></p>
+    </div>
+    <div class="panel">
+      <div class="test-toolbar">
         <h3 style="margin:0">DB 코드 버전 및 마이그레이션 이력</h3>
         <select id="db_event" aria-label="DB 이력 유형" style="width:auto" onchange="loadDbHistory(1)">
           <option value="">전체 이력</option><option value="migration">마이그레이션</option>
-          <option value="create">신규 생성</option><option value="validated">검증 완료</option>
+          <option value="create">신규 생성</option><option value="validated">검증 완료</option><option value="restore">복원</option>
         </select>
         <button type="button" onclick="loadDbHistory(1)">이력 새로고침</button>
         <button type="button" id="db_prev" disabled onclick="loadDbHistory(dbHistoryPage-1)">이전</button>
@@ -3731,7 +3748,7 @@ INDEX_HTML = """<!doctype html>
           <tbody id="db_history_rows"></tbody>
         </table>
       </div>
-      <p class="model-status">마이그레이션 행은 이전을 실행한 코드입니다. 검증 행의 백업 경로는 최초 이전 백업을 가리킵니다. 폴더 존재 여부는 조회 시점 기준입니다.</p>
+      <p class="model-status">마이그레이션 행은 이전을 실행한 코드입니다. 검증 행은 최초 이전 백업을, 복원 행은 선택한 백업을 가리킵니다. 폴더 존재 여부는 조회 시점 기준입니다.</p>
     </div>
     <div class="panel">
       <h2 style="margin-top:0">기억 관리</h2>
@@ -4076,7 +4093,7 @@ for (const btn of document.querySelectorAll('nav button')) {
     document.getElementById(btn.dataset.tab).classList.add('active');
     if (btn.dataset.tab === 'imagegen') loadImageSettings();
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
-    if (btn.dataset.tab === 'memory') { openMemoryTab(); loadDbHistory(1); loadStorageLimits('memory'); loadCategoryLimits(); }
+    if (btn.dataset.tab === 'memory') { openMemoryTab(); loadMemoryBackups(); loadDbHistory(1); loadStorageLimits('memory'); loadCategoryLimits(); }
     if (btn.dataset.tab === 'telegram') loadTelegramSettings();
     if (btn.dataset.tab === 'documents') { loadDocumentLibrary(); loadStorageLimits('documents'); }
     if (btn.dataset.tab === 'service') { loadServiceActivity(); loadRoutingRanks(); }
@@ -6358,6 +6375,11 @@ class RoutingHandler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, 400)
             return
+        if request_path == '/api/memory-backups':
+            if not self.require_auth():
+                return
+            self.write_json({'ok':True,'items':memory_backups.listing(MEMORY_DB_PATH)})
+            return
         if request_path == '/api/storage-limits/db-history':
             if not self.require_auth():
                 return
@@ -6597,6 +6619,25 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(openai_chat_response(route_prompt(self, payload)))
                 return
             if not self.require_auth():
+                return
+            if request_path in ('/api/memory-backups','/api/memory-backups/restore'):
+                origin = self.headers.get('Origin')
+                if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
+                    self.write_json({'ok':False,'error':'허용되지 않은 요청 출처입니다.'},403)
+                    return
+                try:
+                    if request_path.endswith('/restore'):
+                        if not valid_admin_password(str(payload.pop('password','') or '')):
+                            self.write_json({'ok':False,'error':'접속 메인 암호가 올바르지 않습니다.'},403)
+                            return
+                        if payload.get('confirmed') is not True:
+                            raise ValueError('복원 확인이 필요합니다.')
+                        backup = memory_backups.restore(MEMORY_DB_PATH,payload.get('id'))
+                    else:
+                        backup = memory_backups.create(MEMORY_DB_PATH)
+                except (sqlite3.Error, KeyError, TypeError) as exc:
+                    raise ValueError('백업 형식 또는 DB 무결성을 확인하세요.') from exc
+                self.write_json({'ok':True,'backup':backup})
                 return
             if request_path == "/api/service/priorities":
                 origin = self.headers.get("Origin")

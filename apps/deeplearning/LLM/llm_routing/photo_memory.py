@@ -45,6 +45,8 @@ class PhotoMemory:
         if min(result_limit, chunk_bytes, text_limit, upload_limit) <= 0:
             raise ValueError('사진 보관 한도는 양수여야 합니다.')
         self.root = ExplicitMemoryStore(self.memory_path).root
+        self._defaults = (result_limit, chunk_bytes, text_limit, upload_limit)
+        self._loaded_limits = False
 
     def path(self, owner, image_id):
         if not re.fullmatch(r'[0-9a-f]{32}\.(jpg|png|gif|webp)', image_id):
@@ -66,13 +68,22 @@ class PhotoMemory:
 
     @contextmanager
     def _guard(self):
+        with layout.storage_lock(self.memory_path), self._photo_lock():
+            yield
+
+    @contextmanager
+    def _photo_lock(self):
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.root / '.lock', os.O_CREAT | os.O_RDWR, 0o600)
         with os.fdopen(fd, 'a') as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             try:
                 location = self.root / 'limits.json'
+                if self._loaded_limits and not location.exists():
+                    self.result_limit, self.chunk_bytes, self.text_limit, self.upload_limit = self._defaults
+                    self._loaded_limits = False
                 if location.exists():
+                    self._loaded_limits = True
                     for key,value in self._validate_limits(json.loads(location.read_text())).items():
                         setattr(self,key,value)
                 yield
@@ -102,6 +113,7 @@ class PhotoMemory:
         with self._guard():
             # Persist independently of bot credentials; no password is stored here.
             self._write(self.root/'limits.json',json.dumps(limits).encode())
+            self._loaded_limits = True
             for key,value in limits.items():
                 setattr(self,key,value)
             self._prune()

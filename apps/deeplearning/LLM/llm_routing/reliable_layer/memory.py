@@ -26,6 +26,7 @@ class ExplicitMemoryStore:
     def __init__(self, path: str | Path, *, max_file_bytes: int = MAX_MEMORY_FILE_BYTES, startup_check: bool = False) -> None:
         self.startup_check = startup_check
         self.path = Path(path).resolve()
+        self.source = self.path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.max_file_bytes = (max_file_bytes // 4096) * 4096
         if self.max_file_bytes < 65536:
@@ -34,7 +35,7 @@ class ExplicitMemoryStore:
         self.chunk_bytes = min(256 * 1024, self.max_file_bytes // 4)
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(str(self.path), threading.RLock())
-        with layout.prepare(self, self.path), self._guard(recover=False):
+        with layout.storage_lock(self.source), layout.prepare(self, self.path), self._guard(recover=False):
             self.path.touch(exist_ok=True)
             if self.path.stat().st_size:
                 self._initialize_file(self.path)
@@ -50,7 +51,7 @@ class ExplicitMemoryStore:
 
     @contextmanager
     def _guard(self, *, recover: bool = True) -> Iterator[None]:
-        with self._lock, self.path.with_name(self.path.name + ".lock").open("a+b") as lock:
+        with layout.storage_lock(self.source), self._lock, self.path.with_name(self.path.name + ".lock").open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 settings = self.path.with_name(self.path.name+'.limits.json')

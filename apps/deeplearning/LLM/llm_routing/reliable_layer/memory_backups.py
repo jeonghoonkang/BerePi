@@ -1,0 +1,180 @@
+"""Verified, whole-store snapshots and same-filesystem atomic restore."""
+import ctypes
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import memory_layout as layout, memory_startup, memory_versions
+from .memory import ExplicitMemoryStore
+
+
+def _exchange(current, staged):
+    """Keep a valid live directory even if the process dies at cutover."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    a, b = os.fsencode(current), os.fsencode(staged)
+    if sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        status = libc.renameat2(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    elif sys.platform == 'darwin' and hasattr(libc, 'renamex_np'):
+        status = libc.renamex_np(a, b, 2)  # RENAME_SWAP
+    else:
+        raise ValueError('이 시스템은 안전한 디렉터리 교체를 지원하지 않습니다.')
+    if status:
+        raise OSError(ctypes.get_errno(), '저장소 교체 실패. 현재 기억을 유지합니다.')
+
+
+def _files(folder):
+    for path in folder.rglob('*'):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError('백업에 허용되지 않는 파일이 있습니다.')
+        if path.is_file():
+            yield path
+
+
+def _digest(folder):
+    digest = hashlib.sha256()
+    size = 0
+    for path in sorted(_files(folder)):
+        file_hash = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024*1024), b''):
+                file_hash.update(block)
+                size += len(block)
+        digest.update(os.fsencode(path.relative_to(folder))+b'\0'+file_hash.digest())
+    return digest.hexdigest(), size
+
+
+def _info(path, root):
+    if not path.is_dir() or path.is_symlink() or not re.fullmatch(re.escape(root.name)+r'\.backup-[0-9a-f]{32}',path.name):
+        raise ValueError('잘못된 백업 경로입니다.')
+    manifest = path/'snapshot.json'
+    if manifest.is_symlink():
+        raise ValueError('잘못된 백업 정보입니다.')
+    if manifest.exists():
+        info = json.loads(manifest.read_text())
+        if info['kind'] not in ('manual','automatic') or info['version'] != 1:
+            raise ValueError('지원하지 않는 백업 형식입니다.')
+        return dict(id=path.name, path=str(path), kind=info['kind'], created=info['created'],
+                    size=info['size'], commit=info['commit'], checksum=info['checksum'])
+    return dict(id=path.name, path=str(path), kind='migration', size=None, commit=None,
+                created=datetime.fromtimestamp(path.stat().st_mtime,timezone.utc).isoformat())
+
+
+def listing(source):
+    root = layout.root_for(source)
+    rows = []
+    for path in root.parent.glob(root.name+'.backup-*'):
+        try:
+            row = _info(path,root)
+            if row['kind']=='migration':
+                if not layout.legacy_paths(path/Path(source).name)[0]:
+                    continue
+                sidecar = path/'migration-code.json'
+                if sidecar.is_file() and not sidecar.is_symlink():
+                    code = json.loads(sidecar.read_text())
+                    row.update(created=code['recorded_at'],commit=code['commit_hash'])
+            rows.append(row)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return sorted(rows, key=lambda r:r['created'], reverse=True)
+
+
+def _validate(source):
+    root = layout.root_for(source)
+    if not (root/'index.sqlite3').is_file():
+        raise ValueError('백업에 인덱스가 없습니다.')
+    memory_startup.check(source)
+    for folder in layout.folders(root):
+        for name in ('images','ocr','metadata'):
+            if not (folder/name).is_dir():
+                raise ValueError('백업에 분류별 저장 폴더가 없습니다.')
+
+
+def _snapshot(source, kind):
+    root = layout.root_for(source)
+    target = root.with_name(root.name+'.backup-'+uuid.uuid4().hex)
+    with tempfile.TemporaryDirectory(dir=root.parent,prefix='.snapshot-') as tmp:
+        tmp = Path(tmp)
+        dest = tmp/'snapshot'
+        dest.mkdir(mode=0o700)
+        data = dest/root.name
+        # All router writers are excluded, including OCR and quota cleanup.
+        for path in _files(root):
+            if path.name.endswith('.active') and time.time()-path.stat().st_mtime < 3600:
+                raise ValueError('사진 OCR 작업이 끝난 뒤 다시 시도하세요.')
+        shutil.copytree(root, data, ignore=shutil.ignore_patterns('*.lock','*.tmp','*.active','*-shm'))
+        _validate(dest/source.name)
+        checksum,size = _digest(data)
+        info = dict(version=1,kind=kind,created=datetime.now(timezone.utc).isoformat(),
+                    commit=memory_versions.code_version()['commit_hash'],size=size,checksum=checksum)
+        (dest/'snapshot.json').write_text(json.dumps(info))
+        dest.rename(target)
+    return _info(target,root)
+
+
+def create(source):
+    source = Path(source).resolve()
+    ExplicitMemoryStore(source)
+    with layout.storage_lock(source, exclusive=True):
+        return _snapshot(source,'manual')
+
+
+def restore(source, identifier):
+    source = Path(source).resolve()
+    root = layout.root_for(source)
+    if not isinstance(identifier,str) or not re.fullmatch(re.escape(root.name)+r'\.backup-[0-9a-f]{32}',identifier):
+        raise ValueError('목록에서 백업을 선택하세요.')
+    selected = root.parent/identifier
+    with layout.storage_lock(source,exclusive=True), tempfile.TemporaryDirectory(
+            dir=root.parent,prefix='.restore-',ignore_cleanup_errors=True) as tmp:
+        tmp = Path(tmp)
+        info = _info(selected,root)
+        staged = tmp/root.name
+        if info['kind']=='migration':
+            if not layout.legacy_paths(selected/source.name)[0]:
+                raise ValueError('구형 백업의 DB 파일이 없습니다.')
+            for _ in _files(selected):
+                pass
+            shutil.copytree(selected,tmp,dirs_exist_ok=True)
+            if staged.exists():
+                raise ValueError('구형 백업 구조가 올바르지 않습니다.')
+            memory_startup.check(tmp/source.name)
+            ExplicitMemoryStore(tmp/source.name)
+        else:
+            data = selected/root.name
+            if data.is_symlink() or not data.is_dir():
+                raise ValueError('백업 데이터 폴더가 없습니다.')
+            for _ in _files(data):
+                pass
+            shutil.copytree(data,staged)
+            if _digest(staged) != (info['checksum'],info['size']):
+                raise ValueError('백업 무결성 검사 실패. 현재 기억을 유지합니다.')
+        _validate(tmp/source.name)
+        # Preserve the live migration baseline and history across time travel.
+        marker = root/'migration.json'
+        if marker.exists():
+            shutil.copy2(marker,staged/'migration.json')
+        else:
+            (staged/'migration.json').unlink(missing_ok=True)
+        automatic = _snapshot(source,'automatic')
+        history = memory_versions.history(root)
+        memory_versions.record(staged,'restore',identifier)
+        if history:
+            with closing(sqlite3.connect(staged/'index.sqlite3')) as db, db:
+                db.execute('DELETE FROM db_code_history')
+                db.executemany('''INSERT INTO db_code_history
+                    (id,recorded_at,event,layout_version,commit_hash,committed_at,git_url,dirty,backup)
+                    VALUES (:id,:recorded_at,:event,:layout_version,:commit_hash,:committed_at,:git_url,:dirty,:backup)''',
+                    history)
+            memory_versions.record(staged,'restore',identifier)
+        _exchange(root,staged)
+        return automatic
