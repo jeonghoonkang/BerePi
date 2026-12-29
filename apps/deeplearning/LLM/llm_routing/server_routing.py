@@ -15,6 +15,8 @@ import queue
 import re
 import secrets
 import socket
+import sqlite3
+import sys
 import ssl
 import subprocess
 import threading
@@ -39,6 +41,7 @@ from memory_commands import (
 )
 from memory_management import memory_page, memory_action, memory_photo
 from reliable_layer.memory import ExplicitMemoryStore
+from reliable_layer import memory_startup
 from telegram_bridge import TelegramBridge, atomic_json
 from server_restart import RestartManager
 from types import SimpleNamespace
@@ -6798,15 +6801,40 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Route prompt requests to multiple LLM backends.")
     parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=PORT)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--memory-history', action='store_true', help='기억 DB 코드 버전 이력 조회')
+    mode.add_argument('--check-memory', action='store_true', help='기억 저장소 상태만 검사하고 종료')
+    mode.add_argument('--migrate-memory', action='store_true', help='서버 실행 없이 기억 저장소 이전 및 검증')
     args = parser.parse_args()
     HOST = args.host
     PORT = args.port
+    try:
+        if args.memory_history:
+            memory_startup.print_history(MEMORY_DB_PATH)
+            return 0
+        if args.check_memory:
+            memory_startup.startup(MEMORY_DB_PATH, check_only=True)
+            return 0
+        with memory_startup.router_lock(MEMORY_DB_PATH, APP_DIR/'server.pid'):
+            # Claim the port before migration, but do not listen or start workers yet.
+            with ThreadingHTTPServer((args.host, args.port), RoutingHandler, bind_and_activate=False) as httpd:
+                httpd.server_bind()
+                memory_startup.startup(MEMORY_DB_PATH)
+                if args.migrate_memory:
+                    return 0
+                return serve_router(httpd, args)
+    except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError) as exc:
+        print(f'LLM Routing 시작/검사 실패: {exc}', file=sys.stderr, flush=True)
+        return 1
+
+
+def serve_router(httpd, args):
     ensure_default_config()
     persist_assigned_api_numbers()
     ensure_admin_password()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    httpd.server_activate()
     start_webdav_reporter()
-    httpd = ThreadingHTTPServer((args.host, args.port), RoutingHandler)
     get_telegram_bridge().start_on_server_start()
     sync_ollama_proxy_servers()
     print(f"LLM Routing listening on http://{args.host}:{args.port}", flush=True)

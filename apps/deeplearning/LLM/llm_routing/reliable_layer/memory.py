@@ -23,7 +23,8 @@ _LOCKS_GUARD = threading.Lock()
 class ExplicitMemoryStore:
     """User documents in bounded SQLite shards, with recoverable cross-file deletion."""
 
-    def __init__(self, path: str | Path, *, max_file_bytes: int = MAX_MEMORY_FILE_BYTES) -> None:
+    def __init__(self, path: str | Path, *, max_file_bytes: int = MAX_MEMORY_FILE_BYTES, startup_check: bool = False) -> None:
+        self.startup_check = startup_check
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.max_file_bytes = (max_file_bytes // 4096) * 4096
