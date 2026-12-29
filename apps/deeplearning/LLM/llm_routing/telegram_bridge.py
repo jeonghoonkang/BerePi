@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 from pdf_summary import RoutingRequest, error_detail
 from photo_memory import PhotoMemory, search_query, photo_category
-from card_url import card_url, pictures
+from card_url import MAX_IMAGES, card_url, discover, pictures
 from business_card import CARD_PROMPT, parse_card
 from service_activity import activity_payload
 from telegram_history import TelegramHistory
@@ -393,6 +393,12 @@ class TelegramBridge:
             self._bot_name = bot.get('first_name') or self._username
             self._set_runtime(bot_username=self._username, bot_name=self._bot_name)
         state = self._state(self._bot_id)
+        jobs = state.get('card_batches', {})
+        expired = [key for key, job in jobs.items() if job['expires'] <= time.time()]
+        if expired:
+            for key in expired:
+                del jobs[key]
+            atomic_json(self.state_path, state)
         if self._history_reconciled_bot != self._bot_id:
             self.history.interrupt_unfinished(self._bot_id, (state.get('pending') or {}).get('history_id', ''))
             self._history_reconciled_bot = self._bot_id
@@ -758,7 +764,7 @@ class TelegramBridge:
                         '사용 가능한 명령어 (/help 또는 명령어로 다시 확인)\n'
                         '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
                         '/id: 사용자·채팅·기억 ID 확인 · /start, /help: 사용법\n'
-                        '명함: 사진·앨범 첫 사진 설명에 기억해 명함 "URL" (출처 선택), URL만 보내면 해당 주소에서 최대 10장 가져오기\n'
+                        '명함: 사진·앨범 첫 사진 설명에 기억해 명함 "URL" (출처 선택), URL만 보내면 해당 주소에서 10장씩 수집 · 명함 계속 / 명함 중지\n'
                         '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
                         '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
                         '사진 + 기억해: 원본과 OCR TXT 기억 · 기억사진 [검색어]: 관련 원본 회신\n'
@@ -797,6 +803,18 @@ class TelegramBridge:
             albums[album_key] = {'text':text, 'expires':time.time()+3600}
             state['card_albums'] = dict(list(albums.items())[-100:])
             atomic_json(self.state_path, state)
+        if not attachment and text in ('명함 계속', '명함 중지', '계속', '중지'):
+            state = self._state(self._bot_id)
+            jobs = state.get('card_batches', {})
+            job = jobs.pop(self._ocr_key(message), None)
+            if job:
+                atomic_json(self.state_path, state)
+            if job and job['expires'] > time.time():
+                if text.endswith('중지'):
+                    return self._pending_reply(message, history_id, '명함 수집을 중지했습니다. 이미 저장된 명함은 유지합니다.')
+                return self._photo_request(config, message, history_id, job['text'], batch=job)
+            if job or text.startswith('명함 '):
+                return self._pending_reply(message, history_id, '대기 중인 명함 수집이 없습니다. URL을 다시 보내세요.')
         if not attachment and card_url(text):
             return self._photo_request(config, message, history_id, text)
         if not attachment and REMEMBER_COMMAND.fullmatch(text):
@@ -896,7 +914,7 @@ class TelegramBridge:
                 or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
             raise ValueError('허용 설정 변경으로 사진 기억을 취소했습니다.')
 
-    def _photo_request(self, config, message, history_id, text, attachment=None):
+    def _photo_request(self, config, message, history_id, text, attachment=None, *, batch=None):
         owner = f"telegram:{self._bot_id}:{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
         self._acknowledge_memory(config, message, history_id, text, photo=attachment is not None or bool(card_url(text)))
         try:
@@ -926,7 +944,14 @@ class TelegramBridge:
                 return pending
             if not attachment and card_url(text):
                 lines, count, result = [], 0, {}
-                for index, (src, data, error) in enumerate(pictures(card_url(text)), 1):
+                if batch:
+                    urls, direct = batch['urls'], None
+                    done, saved = batch['done'], batch['saved']
+                else:
+                    urls, direct = discover(card_url(text))
+                    done = saved = 0
+                total = done + len(urls)
+                for index, (src, data, error) in enumerate(pictures(urls, direct), done + 1):
                     try:
                         if error:
                             raise ValueError(error)
@@ -937,6 +962,20 @@ class TelegramBridge:
                     except Exception as exc:
                         lines.append(f'{index}. 실패 · {self.safe_error(exc, config["bot_token"])}')
                 summary = f'명함 사진 {len(lines)}장 중 {count}장 저장, {len(lines)-count}장 실패'
+                done += len(lines)
+                saved += count
+                state = self._state(self._bot_id)
+                jobs = state.setdefault('card_batches', {})
+                key = self._ocr_key(message)
+                jobs.pop(key, None)
+                remaining = urls[MAX_IMAGES:]
+                if total > MAX_IMAGES:
+                    summary += f'\n전체 진행 {done}/{total}장 · 누적 저장 {saved}장 · 실패 {done-saved}장'
+                if remaining:
+                    jobs[key] = dict(text=text, urls=remaining, done=done, saved=saved, expires=time.time()+3600)
+                    lines.append(f'남은 {len(remaining)}장 중 다음 {min(MAX_IMAGES,len(remaining))}장을 처리할까요?'
+                                 '\n1시간 이내에 ‘명함 계속’ 또는 ‘명함 중지’를 보내세요.')
+                atomic_json(self.state_path, state)
                 return self._pending_reply(message, history_id, summary + '\n' + '\n'.join(lines),
                                            error='' if count else summary, metadata=result)
             file = self.download_file(config['bot_token'], attachment)
