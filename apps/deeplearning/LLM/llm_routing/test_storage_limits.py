@@ -85,6 +85,10 @@ class StorageLimitsTests(unittest.TestCase):
             return result
         try:
             with patch.object(routing,'MEMORY_DB_PATH',self.root/'memory.sqlite3'),patch.object(routing,'get_document_library',return_value=library),patch.object(routing,'valid_admin_password',side_effect=lambda value:value=='main-secret'):
+                with patch.object(routing.RoutingHandler,'is_authenticated',return_value=False):
+                    self.assertEqual(request('category-usage')[0],401)
+                with patch.object(routing.RoutingHandler,'is_authenticated',return_value=True):
+                    self.assertEqual(request('category-usage')[1]['rows'][0]['category'],'')
                 for kind in ('memory','documents','categories'):
                     with self.subTest(kind=kind):
                         with patch.object(routing.RoutingHandler,'is_authenticated',return_value=False):

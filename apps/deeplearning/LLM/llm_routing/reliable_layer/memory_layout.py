@@ -70,10 +70,14 @@ def register(root, parts):
     return folder
 
 
-def folders(root):
+def category_names(root):
     with closing(sqlite3.connect(root/'index.sqlite3')) as db:
         rows = db.execute('SELECT category FROM categories ORDER BY category').fetchall()
-    return [directory(root, label.split('/') if label else []) for label, in rows]
+    return [label for label, in rows]
+
+
+def folders(root):
+    return [directory(root, label.split('/') if label else []) for label in category_names(root)]
 
 
 def asset(image, kind):

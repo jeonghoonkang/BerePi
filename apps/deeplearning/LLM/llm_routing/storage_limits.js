@@ -91,10 +91,47 @@ async function saveCategoryLimits(form) {
     categoryLimits = data.limits;
     renderCategoryLimits();
     document.getElementById('category_status').textContent = (name || '미분류') + ' 한도를 저장했습니다.';
+    loadCategoryUsage();
   } catch (e) {
     document.getElementById('category_status').textContent = e.message;
   } finally {
     categorySaving = false;
     document.getElementById('category_apply').disabled = false;
+  }
+}
+
+let usageSequence = 0;
+function usageBytes(bytes) {
+  const units = ['B','KiB','MiB','GiB','TiB'];
+  const i = Math.min(units.length-1, Math.floor(Math.log2(Math.max(1, bytes))/10));
+  return `<span title="${bytes.toLocaleString('ko-KR')} B">${(bytes/1024**i).toLocaleString('ko-KR',{maximumFractionDigits:2})} ${units[i]}</span>`;
+}
+function renderCategoryUsage(rows) {
+  const limitCell = (n,max,format) => `<td class="${max && n>=max ? 'at-limit' : ''}">${format(n)} / ${max ? format(max) : '무제한'}</td>`;
+  const fields = ['db_bytes','image_bytes','ocr_bytes','metadata_bytes','total_bytes'];
+  const sizes = row => fields.map(key=>`<td>${usageBytes(row[key])}</td>`).join('');
+  const count = n => n.toLocaleString('ko-KR')+'건';
+  const sum = key => rows.reduce((total,row)=>total+row[key],0);
+  const body = rows.map(row=>{
+    const parts = row.db_files.filter(path=>path!==row.db_path);
+    const extra = parts.length ? `<details><summary>분할 파일 ${parts.length}개</summary>${parts.map(path=>`<code>${esc(path)}</code>`).join('<br>')}</details>` : '';
+    return `<tr><th scope="row">${esc(row.category || '미분류')}</th>
+      <td><code>${esc(row.db_path)}</code>${row.db_files.length ? '' : ' (생성 전)'}${extra}</td>
+      ${limitCell(row.count,row.max_count,count)}${sizes(row)}${limitCell(row.used_bytes,row.max_bytes,usageBytes)}</tr>`;
+  }).join('');
+  document.getElementById('category_usage_body').innerHTML = body +
+    `<tr><th scope="row" colspan="2">전체 합계</th><td>${count(sum('count'))}</td>${sizes(Object.fromEntries(fields.map(key=>[key,sum(key)])))}<td>${usageBytes(sum('used_bytes'))}</td></tr>`;
+}
+async function loadCategoryUsage() {
+  const seq = ++usageSequence;
+  const status = document.getElementById('category_usage_status');
+  status.textContent = '집계 중…';
+  try {
+    const data = await api('/api/storage-limits/category-usage');
+    if (seq !== usageSequence) return;
+    renderCategoryUsage(data.rows);
+    status.textContent = '전체 기억 ID · '+new Date().toLocaleTimeString('ko-KR')+' 기준';
+  } catch (e) {
+    if (seq === usageSequence) status.textContent = '사용량 조회 실패 · '+e.message;
   }
 }

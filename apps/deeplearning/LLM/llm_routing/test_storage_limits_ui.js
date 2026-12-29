@@ -49,3 +49,13 @@ test('category form loads and submits the selected path and clears the main pass
  assert.equal(password.value,'');
  assert.deepEqual(JSON.parse(h.calls[1].options.body),{category_path:['업무','회의'],password:'secret',max_bytes:2097152,max_count:0});
 });
+test('usage table escapes paths and shows shards, limits and totals',()=>{
+ const h=setup();
+ h.context.esc=value=>value.replaceAll('<','&lt;');
+ h.context.renderCategoryUsage([{category:'<tag>',db_path:'/<db>',db_files:['/<db>','/part-000001.sqlite3'],
+   count:2,max_count:2,db_bytes:1024,image_bytes:12,ocr_bytes:15,metadata_bytes:10,total_bytes:1061,used_bytes:27,max_bytes:0}]);
+ const html=h.element('category_usage_body').innerHTML;
+ assert.doesNotMatch(html,/<tag>|<db>/);
+ for(const text of ['&lt;tag>','&lt;db>','part-000001','2건 / 2건','at-limit','무제한','전체 합계','1 KiB','27 B'])
+   assert.ok(html.includes(text),text);
+});

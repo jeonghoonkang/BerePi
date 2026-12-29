@@ -90,6 +90,36 @@ class MemoryLayoutTests(unittest.TestCase):
             store.remember('a','bad',dict(category_path=['..']))
         self.assertTrue((self.root/'settings.json').is_file())
 
+    def test_usage_across_owners_shards_and_original_deletion(self):
+        from memory_management import memory_action
+        photos = PhotoMemory(self.source, chunk_bytes=4)
+        store = ExplicitMemoryStore(self.source)
+        store.remember('a','parent',{'category_path':['업무']})
+        store.remember('b','x'*2200000,{'category_path':['업무','출장']})
+        store.save_category_limits(dict(category_path=['업무','출장'],max_count=2,max_bytes=3000000))
+        store.save_category_limits(dict(category_path=['예정'],max_count=5,max_bytes=0))
+        image = photos.save_image('a',IMAGE)
+        mid = photos.remember('a',image,'출장','기억해 업무/출장')
+        rows = {row['category']:row for row in store.category_usage()}
+        self.assertEqual(rows['']['count'],0)
+        self.assertEqual(rows['예정']['db_files'],[])
+        self.assertFalse((store.root/'예정').exists())
+        self.assertEqual(rows['업무']['count'],1)
+        self.assertEqual(rows['업무']['image_bytes'],0)
+        sub = rows['업무/출장']
+        self.assertEqual((sub['count'],sub['max_count'],sub['max_bytes']),(2,2,3000000))
+        self.assertGreater(len(sub['db_files']),1)
+        self.assertEqual(sub['db_bytes'],sum(Path(p).stat().st_size for p in sub['db_files']))
+        self.assertEqual(sub['image_bytes'],len(IMAGE))
+        self.assertEqual(sub['ocr_bytes'],6)
+        self.assertGreater(sub['metadata_bytes'],0)
+        self.assertEqual(sub['used_bytes'],2200006+len(IMAGE))
+        self.assertEqual(sub['total_bytes'],sub['db_bytes']+len(IMAGE)+6+sub['metadata_bytes'])
+        memory_action(self.source, dict(action='delete_photo_original', user_id='a', memory_id=mid, confirmed=True))
+        updated = next(r for r in store.category_usage() if r['category']=='업무/출장')
+        self.assertEqual((updated['count'],updated['image_bytes'],updated['ocr_bytes']),(2,0,6))
+        self.assertEqual(updated['used_bytes'],2200006)
+
     def test_photo_bytes_and_edit_limits(self):
         photos = PhotoMemory(self.source)
         store = ExplicitMemoryStore(self.source)

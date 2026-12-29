@@ -3381,6 +3381,11 @@ INDEX_HTML = """<!doctype html>
     .runtime-card dd { margin:0; font-weight:700; overflow-wrap:anywhere; text-align:right; }
     table { width:100%; border-collapse:collapse; margin-top:12px; font-size:14px; }
     th, td { border-bottom:1px solid var(--line); padding:9px; text-align:left; vertical-align:top; }
+    #category_usage_table { min-width:940px; font-variant-numeric:tabular-nums; }
+    #category_usage_table :is(td,th):nth-child(n+3) { text-align:right; white-space:nowrap; }
+    #category_usage_table code { font-size:12px; overflow-wrap:anywhere; }
+    #category_usage_table summary { color:var(--accent); cursor:pointer; }
+    #category_usage_table .at-limit { color:#b42318; font-weight:700; }
     th { color:var(--muted); font-size:12px; text-transform:uppercase; }
     input, select, textarea { width:100%; min-height:36px; border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; background:#fff; }
     input[type="checkbox"] { width:auto; min-height:0; }
@@ -3671,6 +3676,18 @@ INDEX_HTML = """<!doctype html>
 <button id="memory_limits_apply" type="submit">암호 확인·적용</button><button type="button" onclick="cancelStorageLimitPassword('memory')">취소</button></form>
 <div id="memory_limits_status" role="status"></div></div>
 <div class="panel">
+  <div class="test-toolbar"><h3 style="margin:0">분류별 저장 현황</h3>
+    <button type="button" onclick="loadCategoryUsage()">사용량 새로고침</button>
+    <span id="category_usage_status" role="status"></span>
+  </div>
+  <div style="overflow-x:auto">
+    <table id="category_usage_table" aria-label="분류별 저장 현황">
+      <thead><tr><th>분류</th><th>DB 파일 경로</th><th>기억 / 개수 한도</th><th>DB</th>
+        <th>사진 원본</th><th>OCR TXT</th><th>메타데이터</th><th>전체 사용량</th><th>한도 적용량 / 용량 한도</th></tr></thead>
+      <tbody id="category_usage_body"></tbody>
+    </table>
+  </div>
+  <p>전체 사용량은 분류별 DB와 사진·OCR TXT·메타데이터 파일 크기의 합입니다. 공통 인덱스와 백업은 제외합니다. 한도 적용량은 원문과 OCR 본문, 사진 원본만 합산합니다.</p>
   <h3>분류별 보관 한도</h3>
   <p>같은 분류의 모든 사용자에게 합산 적용합니다. 원문·OCR 텍스트와 사진 원본 용량을 합산하며 하위 분류는 별도로 설정합니다. 0은 무제한입니다. 한도를 초과하면 기존 기억을 유지하고 새 저장을 거절합니다.</p>
   <form onsubmit="event.preventDefault();saveCategoryLimits(this)">
@@ -4573,6 +4590,7 @@ async function loadMemoryPage(page = 1) {
     const data = await api(`/api/memories?user_id=${encodeURIComponent(filterId)}&page=${Math.max(1, Number(page || 1))}&browse=1&kind=${encodeURIComponent(document.getElementById('memory_kind').value||'all')}&category=${encodeURIComponent(document.getElementById('memory_category').value || '')}`);
     if (sequence !== memoryRequestSequence || document.getElementById('memory_owner').value.trim() !== owner) return;
     renderMemoryPage(data);
+    if (typeof loadCategoryUsage === "function") loadCategoryUsage();
   } catch (err) {
     if (sequence === memoryRequestSequence && document.getElementById('memory_owner').value.trim() === owner)
       document.getElementById('memory_count_info').textContent = `기억 조회 실패: ${err.message || err}`;
@@ -6309,6 +6327,11 @@ class RoutingHandler(BaseHTTPRequestHandler):
                     self.write_json({"ok": False, "error": "잘못된 문서 경로입니다."}, 404)
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, 400)
+            return
+        if request_path == '/api/storage-limits/category-usage':
+            if not self.require_auth():
+                return
+            self.write_json({'ok':True,'rows':ExplicitMemoryStore(MEMORY_DB_PATH).category_usage()})
             return
         if request_path in {'/api/storage-limits/memory','/api/storage-limits/documents','/api/storage-limits/categories'}:
             if not self.require_auth():

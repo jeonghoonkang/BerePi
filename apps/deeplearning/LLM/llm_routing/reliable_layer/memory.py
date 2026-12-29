@@ -193,6 +193,46 @@ class ExplicitMemoryStore:
                 temp.unlink(missing_ok=True)
             return settings
 
+    @staticmethod
+    def _file_bytes(path):
+        try:
+            return path.stat().st_size if not path.is_symlink() and path.is_file() else 0
+        except FileNotFoundError:
+            return 0  # Concurrent original-only deletion.
+
+    def _retained_bytes(self, folder, owner, text, meta):
+        size = len(text.encode())
+        image = meta.get('image_id', '')
+        if meta.get('kind') == 'photo_ocr' and re.fullmatch(r'[a-f0-9]{32}\.(?:jpg|png|gif|webp)', image):
+            size += self._file_bytes(folder/'images'/layout.owner_dir(owner)/image)
+        return size
+
+    def category_usage(self):
+        """Report exact categories across owners without exposing memory contents."""
+        with self._guard():
+            settings = self._category_settings()
+            names = set(layout.category_names(self.root))
+            rows = []
+            for name in sorted(names | settings.keys()):
+                folder = layout.directory(self.root, name.split('/') if name else [])
+                base = folder/'memory.sqlite3'
+                paths = [p for p in self._shards(base) if p.is_file()] if name in names else []
+                docs = self._documents('memory', paths=paths)
+                used = sum(self._retained_bytes(folder, owner, doc['content'], doc['metadata'])
+                           for owner, _, doc in docs)
+                assets = {}
+                for kind, pattern in [('images','*/*'), ('ocr','*/*.txt'), ('metadata','*/*.meta.json')]:
+                    assets[kind] = sum(self._file_bytes(p) for p in (folder/kind).glob(pattern)
+                                       if not p.name.endswith(('.active','.tmp'))) if name in names else 0
+                db_size = sum(self._file_bytes(p) for p in paths)
+                limit = settings.get(name, {})
+                rows.append(dict(category=name, db_path=str(base), db_files=[str(p) for p in paths],
+                                 count=len(docs), db_bytes=db_size, image_bytes=assets['images'],
+                                 ocr_bytes=assets['ocr'], metadata_bytes=assets['metadata'],
+                                 total_bytes=db_size + sum(assets.values()), used_bytes=used,
+                                 max_count=limit.get('max_count',0), max_bytes=limit.get('max_bytes',0)))
+            return rows
+
     def _check_categories(self, changes):
         # Evaluate a batch before writing any rename intents. Count the logical
         # text once, plus retained image bytes, independent of SQLite overhead.
@@ -206,12 +246,7 @@ class ExplicitMemoryStore:
                 return
             usage = totals.setdefault(label,[0,0])
             usage[0] += 1
-            usage[1] += len(text.encode())
-            image = meta.get('image_id','')
-            if meta.get('kind') == 'photo_ocr' and re.fullmatch(r'[a-f0-9]{32}\.(?:jpg|png|gif|webp)',image):
-                path = folder/'images'/layout.owner_dir(owner)/image
-                if path.is_file():
-                    usage[1] += path.stat().st_size
+            usage[1] += self._retained_bytes(folder, owner, text, meta)
         for (owner, _), (text, meta) in changes.items():
             add(owner,text,meta)
         if not totals:
