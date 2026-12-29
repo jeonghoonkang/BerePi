@@ -59,3 +59,23 @@ test('usage table escapes paths and shows shards, limits and totals',()=>{
  for(const text of ['&lt;tag>','&lt;db>','part-000001','2건 / 2건','at-limit','무제한','전체 합계','1 KiB','27 B'])
    assert.ok(html.includes(text),text);
 });
+test('DB history renders KST dates, escaped paths, missing backups and full revisions',async()=>{
+ const h=setup();
+ h.context.esc=value=>String(value).replaceAll('<','&lt;');
+ h.element('db_event').value='migration';
+ h.context.api=async path=>{
+   assert.equal(path,'/api/storage-limits/db-history?page=1&event=migration');
+   return {page:1,pages:2,total:11,rows:[{event:'migration',layout_version:1,commit_hash:'a'.repeat(40),
+    committed_at:'2026-01-01T01:00:00+09:00', recorded_at:'2026-01-01T00:00:00Z',dirty:1,
+    git_url:'https://example.org/test.git',backup_path:'/<test>/backup',backup_exists:false}]};
+ };
+ await h.context.loadDbHistory(1);
+ const html=h.element('db_history_rows').innerHTML;
+ for(const text of ['마이그레이션','a'.repeat(40),'09:00:00','01:00:00','미커밋 변경 있음','example.org','폴더 없음','&lt;test>'])
+   assert.ok(html.includes(text),text);
+ assert.equal(h.element('db_prev').disabled,true);
+ assert.equal(h.element('db_next').disabled,false);
+ h.context.api=async()=>({page:1,pages:1,total:0,rows:[]});
+ await h.context.loadDbHistory(1);
+ assert.match(h.element('db_history_rows').innerHTML,/이력이 없습니다/);
+});

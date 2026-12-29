@@ -70,6 +70,17 @@ class MemoryStartupTests(unittest.TestCase):
         info = json.loads((self.base/rows[-1]['backup']/'migration-code.json').read_text())
         self.assertEqual(info, {k:v for k,v in rows[-1].items() if k!='id'})
         self.assertEqual(memory_versions.history(self.root),rows)
+        page = memory_versions.history_page(self.root, event='migration')
+        self.assertEqual(page['total'],1)
+        item, = page['rows']
+        self.assertEqual(item['backup_path'], str(self.base/rows[-1]['backup']))
+        self.assertTrue(item['backup_exists'])
+        Path(item['backup_path']).rename(self.base/'moved')
+        self.assertFalse(memory_versions.history_page(self.root)['rows'][0]['backup_exists'])
+        for _ in range(8):
+            memory_versions.record(self.root, 'validated')
+        self.assertEqual(memory_versions.history_page(self.root, 2)['rows'][0]['event'],'migration')
+        self.assertEqual(len(memory_versions.history_page(self.root)['rows']),10)
 
     def test_remote_sanitizing_and_missing_git(self):
         clean = memory_versions.public_remote

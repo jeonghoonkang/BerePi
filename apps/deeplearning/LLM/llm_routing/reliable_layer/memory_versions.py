@@ -80,3 +80,21 @@ def history(root):
 
 def write_backup_info(backup, data):
     (backup/'migration-code.json').write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+
+
+def history_page(root, page=1, event=''):
+    """Return an authenticated UI page without opening the memory store for writing."""
+    if event not in ('', 'create', 'migration', 'validated'):
+        raise ValueError('지원하지 않는 이력 유형입니다.')
+    rows = [row for row in history(root) if not event or row['event'] == event]
+    pages = max(1, (len(rows)+9)//10)
+    page = min(pages, max(1, page))
+    items = rows[(page-1)*10:page*10]
+    for row in items:
+        row['git_url'] = public_remote(row['git_url'])
+        name = row.pop('backup')
+        row.update(backup_path=None, backup_exists=False)
+        if name and re.fullmatch(re.escape(root.name)+r'\.backup-[0-9a-f]{32}', name):
+            path = root.parent/name
+            row.update(backup_path=str(path), backup_exists=not path.is_symlink() and path.is_dir())
+    return dict(ok=True, rows=items, page=page, pages=pages, total=len(rows))

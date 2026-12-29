@@ -41,7 +41,7 @@ from memory_commands import (
 )
 from memory_management import memory_page, memory_action, memory_photo
 from reliable_layer.memory import ExplicitMemoryStore
-from reliable_layer import memory_startup
+from reliable_layer import memory_startup, memory_layout, memory_versions
 from telegram_bridge import TelegramBridge, atomic_json
 from server_restart import RestartManager
 from types import SimpleNamespace
@@ -3384,6 +3384,12 @@ INDEX_HTML = """<!doctype html>
     .runtime-card dd { margin:0; font-weight:700; overflow-wrap:anywhere; text-align:right; }
     table { width:100%; border-collapse:collapse; margin-top:12px; font-size:14px; }
     th, td { border-bottom:1px solid var(--line); padding:9px; text-align:left; vertical-align:top; }
+    #db_versions { min-width:1040px; font-variant-numeric:tabular-nums; }
+    #db_versions code { font-size:12px; overflow-wrap:anywhere; }
+    #db_versions time, #db_versions th { white-space:nowrap; text-transform:none; }
+    #db_versions small { display:block; color:var(--muted); margin-top:4px; }
+    #db_versions small.warning { color:#b42318; }
+    #db_versions summary { cursor:pointer; color:var(--accent); white-space:nowrap; }
     #category_usage_table { min-width:940px; font-variant-numeric:tabular-nums; }
     #category_usage_table :is(td,th):nth-child(n+3) { text-align:right; white-space:nowrap; }
     #category_usage_table code { font-size:12px; overflow-wrap:anywhere; }
@@ -3706,6 +3712,27 @@ INDEX_HTML = """<!doctype html>
   </form>
   <div role="status" id="category_status"></div>
 </div>
+    <div class="panel">
+      <div class="test-toolbar">
+        <h3 style="margin:0">DB 코드 버전 및 마이그레이션 이력</h3>
+        <select id="db_event" aria-label="DB 이력 유형" style="width:auto" onchange="loadDbHistory(1)">
+          <option value="">전체 이력</option><option value="migration">마이그레이션</option>
+          <option value="create">신규 생성</option><option value="validated">검증 완료</option>
+        </select>
+        <button type="button" onclick="loadDbHistory(1)">이력 새로고침</button>
+        <button type="button" id="db_prev" disabled onclick="loadDbHistory(dbHistoryPage-1)">이전</button>
+        <span id="db_history_status" role="status"></span>
+        <button type="button" id="db_next" disabled onclick="loadDbHistory(dbHistoryPage+1)">다음</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table id="db_versions" aria-label="DB 코드 버전 및 마이그레이션 이력">
+          <thead><tr><th>작업</th><th>기록 일시 (KST)</th><th>DB 구조</th><th>코드 커밋</th>
+            <th>커밋 일시 (KST)</th><th>Git 주소</th><th>서버 백업 경로</th></tr></thead>
+          <tbody id="db_history_rows"></tbody>
+        </table>
+      </div>
+      <p class="model-status">마이그레이션 행은 이전을 실행한 코드입니다. 검증 행의 백업 경로는 최초 이전 백업을 가리킵니다. 폴더 존재 여부는 조회 시점 기준입니다.</p>
+    </div>
     <div class="panel">
       <h2 style="margin-top:0">기억 관리</h2>
       <p>텔레그램 사진 설명에 ‘기억해 명함’ 또는 ‘기억해 분류 업무/영수증’을 입력하세요. 아래 분류 필터에서 저장한 사진과 내용을 확인할 수 있습니다.</p>
@@ -4049,7 +4076,7 @@ for (const btn of document.querySelectorAll('nav button')) {
     document.getElementById(btn.dataset.tab).classList.add('active');
     if (btn.dataset.tab === 'imagegen') loadImageSettings();
     if (btn.dataset.tab === 'history') loadPromptHistoryPage(promptHistoryPage);
-    if (btn.dataset.tab === 'memory') { openMemoryTab(); loadStorageLimits('memory'); loadCategoryLimits(); }
+    if (btn.dataset.tab === 'memory') { openMemoryTab(); loadDbHistory(1); loadStorageLimits('memory'); loadCategoryLimits(); }
     if (btn.dataset.tab === 'telegram') loadTelegramSettings();
     if (btn.dataset.tab === 'documents') { loadDocumentLibrary(); loadStorageLimits('documents'); }
     if (btn.dataset.tab === 'service') { loadServiceActivity(); loadRoutingRanks(); }
@@ -6330,6 +6357,18 @@ class RoutingHandler(BaseHTTPRequestHandler):
                     self.write_json({"ok": False, "error": "잘못된 문서 경로입니다."}, 404)
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, 400)
+            return
+        if request_path == '/api/storage-limits/db-history':
+            if not self.require_auth():
+                return
+            query = urllib.parse.parse_qs(parsed_path.query)
+            try:
+                self.write_json(memory_versions.history_page(memory_layout.root_for(MEMORY_DB_PATH),
+                                int(query.get('page', ['1'])[0]), query.get('event', [''])[0]))
+            except ValueError as exc:
+                self.write_json({'ok':False,'error':str(exc)}, HTTPStatus.BAD_REQUEST)
+            except (OSError, sqlite3.Error):
+                self.write_json({'ok':False,'error':'DB 코드 이력을 읽지 못했습니다.'}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
         if request_path == '/api/storage-limits/category-usage':
             if not self.require_auth():
