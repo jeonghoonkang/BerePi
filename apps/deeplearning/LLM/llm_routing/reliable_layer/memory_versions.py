@@ -84,7 +84,7 @@ def write_backup_info(backup, data):
 
 def history_page(root, page=1, event=''):
     """Return an authenticated UI page without opening the memory store for writing."""
-    if event not in ('', 'create', 'migration', 'validated'):
+    if event not in ('', 'create', 'migration', 'validated', 'restore'):
         raise ValueError('지원하지 않는 이력 유형입니다.')
     rows = [row for row in history(root) if not event or row['event'] == event]
     pages = max(1, (len(rows)+9)//10)

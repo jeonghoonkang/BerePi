@@ -144,7 +144,7 @@ function dbHistoryTime(value) {
   return `<time title="${esc(value)}">${esc(date)}</time>`;
 }
 function dbHistoryRow(row) {
-  const event = {migration:'마이그레이션',create:'신규 생성',validated:'검증 완료'}[row.event] || row.event;
+  const event = {migration:'마이그레이션',create:'신규 생성',validated:'검증 완료',restore:'복원'}[row.event] || row.event;
   const hash = row.commit_hash;
   const commit = hash ? `<details><summary><code>${esc(hash.slice(0,12))}</code></summary><code>${esc(hash)}</code></details>` : '확인 불가';
   const changes = row.dirty === 1 ? '<small class="warning">미커밋 변경 있음</small>' :
@@ -175,4 +175,71 @@ async function loadDbHistory(page) {
     el('db_history_rows').innerHTML = '';
     el('db_history_status').textContent = '이력 조회 실패 · '+e.message;
   }
+}
+
+let memoryBackups = [];
+let backupBusy = false;
+const backupField = key => document.getElementById('backup_'+key);
+function showBackupPath() {
+  const item = memoryBackups.find(row=>row.id===backupField('choice').value);
+  backupField('path').textContent = item ? item.path : '';
+  backupField('restore').disabled = backupBusy || !item;
+  backupField('password').value = '';
+}
+function setBackupBusy(busy) {
+  backupBusy = busy;
+  for (const key of ['create','refresh','choice','password']) backupField(key).disabled = busy;
+  showBackupPath();
+}
+async function refreshBackupChoices(selected='') {
+  const data = await api('/api/memory-backups');
+  memoryBackups = data.items;
+  const select = backupField('choice');
+  select.replaceChildren(new Option(memoryBackups.length ? '백업을 선택하세요' : '저장된 백업이 없습니다',''));
+  const labels = {manual:'수동',automatic:'복원 전 자동',migration:'구형 DB 이전'};
+  for (const item of memoryBackups) {
+    const date = new Date(item.created).toLocaleString('sv-SE',{timeZone:'Asia/Seoul'});
+    const size = item.size == null ? '' : ' · '+(item.size/1048576).toFixed(2)+' MiB';
+    select.add(new Option(`${date} KST · ${labels[item.kind]}${size} · ${item.commit?.slice(0,12)||'버전 미확인'} · ${item.id.slice(-8)}`,item.id));
+  }
+  select.value = selected;
+}
+async function loadMemoryBackups() {
+  if (backupBusy) return;
+  setBackupBusy(true);
+  try {
+    await refreshBackupChoices();
+    backupField('status').textContent = '백업 '+memoryBackups.length+'개';
+  } catch (e) { backupField('status').textContent = e.message; }
+  finally { setBackupBusy(false); }
+}
+async function changeMemoryBackup(restore) {
+  if (backupBusy) return;
+  const payload = {};
+  if (restore) {
+    const choice = backupField('choice');
+    if (!choice.value || !backupField('password').value) return;
+    const password = backupField('password').value;
+    backupField('password').value = '';
+    if (!window.confirm('모든 사용자의 기억을 다음 백업으로 복원할까요?\n'+choice.selectedOptions[0].text+'\n현재 상태는 교체 전에 자동 백업합니다.')) return;
+    Object.assign(payload,{id:choice.value,password,confirmed:true});
+  }
+  setBackupBusy(true);
+  const status = backupField('status');
+  status.textContent = restore ? '백업 검증 및 복원 중…' : '전체 기억 백업 중…';
+  try {
+    const result = await api('/api/memory-backups'+(restore?'/restore':''),{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    status.textContent = (restore ? '복원 완료. 복원 전 자동 백업 경로 ' : '백업 완료. 저장 경로 ')+result.backup.path;
+    if (restore) {
+      loadDbHistory(1);
+      loadStorageLimits('memory');
+      loadCategoryLimits();
+      loadPhotoLimits();
+      browseMemories(true);
+    }
+    try { await refreshBackupChoices(restore ? '' : result.backup.id); }
+    catch (e) { status.textContent += ' · 목록 갱신 실패 '+e.message; }
+  } catch (e) { status.textContent = e.message; }
+  finally { setBackupBusy(false); }
 }

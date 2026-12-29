@@ -23,6 +23,18 @@ def root_for(source):
                             else source.name + '.memory')
 
 
+@contextmanager
+def storage_lock(source, *, exclusive=False):
+    # The lock must live outside the directory swapped during restore.
+    root = root_for(source)
+    with root.with_name(root.name+'.maintenance.lock').open('a+b') as lock:
+        try:
+            fcntl.flock(lock, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
+        except BlockingIOError:
+            raise ValueError('기억 저장소가 사용 중입니다. 잠시 후 다시 시도하세요.') from None
+        yield
+
+
 def owner_dir(owner):
     return hashlib.sha256(owner.encode()).hexdigest()
 
