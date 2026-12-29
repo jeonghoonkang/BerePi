@@ -19,17 +19,17 @@ class Pictures(HTMLParser):
     def __init__(self, base):
         super().__init__()
         self.base = base
-        self.urls = []
+        self.urls = {}
 
     def handle_starttag(self, tag, attrs):
-        if tag != 'img' or len(self.urls) >= MAX_IMAGES:
+        if tag != 'img':
             return
         values = dict(attrs)
         src = values.get('data-src') or values.get('data-original') or values.get('src')
         if src:
             url = urldefrag(urljoin(self.base, src))[0]
-            if urlsplit(url).scheme in ('http', 'https') and url not in self.urls:
-                self.urls.append(url)
+            if urlsplit(url).scheme in ('http', 'https'):
+                self.urls[url] = None
 
 
 def fetch(url, limit):
@@ -63,6 +63,8 @@ def fetch(url, limit):
             html = response.headers.get_content_type() in ('text/html', 'application/xhtml+xml')
             cap = min(limit, 2 * 1024 * 1024) if html else limit
             data = response.read(cap + 1)
+            if not html and len(data) > cap:
+                raise ValueError('이미지당 20 MiB 초과. 크기를 줄여 다시 보내세요.')
             if not data or len(data) > cap:
                 raise ValueError('빈 파일이거나 다운로드 한도를 초과했습니다.')
             return url, data, html
@@ -71,16 +73,22 @@ def fetch(url, limit):
     raise ValueError('주소 이동이 너무 많습니다.')
 
 
-def pictures(url):
+def discover(url):
     final, data, html = fetch(url, MAX_BYTES)
     if not html:
-        yield url, data, ''
-        return
+        return [url], data
     parser = Pictures(final)
     parser.feed(data.decode('utf-8', errors='replace'))
     if not parser.urls:
         raise ValueError('페이지에 사진이 없습니다. 이미지 주소 또는 사진을 직접 보내세요.')
-    for src in parser.urls:
+    return list(parser.urls), None
+
+
+def pictures(urls, direct=None):
+    if direct is not None:
+        yield urls[0], direct, ''
+        return
+    for src in urls[:MAX_IMAGES]:
         try:
             _, image, html = fetch(src, MAX_BYTES)
             if html:

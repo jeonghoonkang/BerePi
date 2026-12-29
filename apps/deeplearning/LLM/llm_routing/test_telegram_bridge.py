@@ -345,6 +345,50 @@ class TelegramBridgeTests(unittest.TestCase):
         self.route.assert_not_called()
         self.assertEqual(self.sent, [])
 
+    def test_card_batches_wait_for_owner_and_finish_without_refetch(self):
+        url = 'https://example.org/cards'
+        html = ''.join(f'<img src="/{i}">' for i in range(21)).encode()
+        def fetch(src, limit):
+            if src == url:
+                return url, html, True
+            if src.endswith('/4'):
+                raise ValueError('20 MiB 초과')
+            return src, b'image', False
+
+        with patch('card_url.fetch', side_effect=fetch) as get, patch.object(
+                self.bridge, '_save_photo', return_value=('ocr', {})):
+            self.poll(self.update(f'기억해 명함 "{url}"'))
+            self.assertEqual(get.call_count, 11)
+            self.assertIn('남은 11장', self.sent[-1]['text'])
+            self.poll(self.update('명함 계속', 2, chat=43))
+            self.assertIn('대기 중인 명함 수집이 없습니다', self.sent[-1]['text'])
+            self.poll(self.update('명함 계속', 3, user=43))
+            self.assertEqual(get.call_count, 11)
+            self.poll(self.update('명함 계속', 4))
+            self.assertEqual(get.call_count, 21)
+            self.assertIn('남은 1장', self.sent[-1]['text'])
+            self.poll(self.update('계속', 5))
+            self.assertIn('21/21장 · 누적 저장 20장 · 실패 1장', self.sent[-1]['text'])
+            self.assertNotIn('처리할까요', self.sent[-1]['text'])
+            self.poll(self.update('명함 계속', 6))
+            self.assertEqual([c.args[0] for c in get.call_args_list],
+                             [url] + [f'https://example.org/{i}' for i in range(21)])
+
+    def test_card_batches_stop_or_expire(self):
+        with patch('telegram_bridge.discover', return_value=([str(i) for i in range(11)], None)), \
+             patch('card_url.fetch', return_value=('src', b'image', False)) as get, \
+             patch.object(self.bridge, '_save_photo', return_value=('ocr', {})):
+            self.poll(self.update('기억해 명함 https://example.org'))
+            self.poll(self.update('명함 중지', 2))
+            self.assertIn('중지했습니다', self.sent[-1]['text'])
+            self.poll(self.update('명함 계속', 3))
+            self.assertEqual(get.call_count, 10)
+            self.poll(self.update('기억해 명함 https://example.org', 4))
+            with patch('telegram_bridge.time.time', return_value=9999999999):
+                self.poll(self.update('명함 계속', 5))
+            self.assertIn('대기 중인 명함 수집이 없습니다', self.sent[-1]['text'])
+            self.assertEqual(get.call_count, 20)
+
     def test_card_web_import_continues_after_failure(self):
         from contextlib import closing
         import sqlite3
