@@ -18,6 +18,18 @@ class MemoryFileTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = (Path(self.temp.name) / "memory.sqlite3").resolve()
 
+    def test_move_existing_classified_records_from_shared_database(self):
+        store = ExplicitMemoryStore(self.path)
+        with patch.object(store, 'category_file', return_value=self.path):
+            key = store.remember('owner', '출장', {'category_path': ['업무', '출장']})
+            store.remember('owner', '기타')
+        store = ExplicitMemoryStore(self.path)
+        with closing(sqlite3.connect(store.category_file(['업무', '출장']))) as db:
+            self.assertEqual(db.execute('SELECT id FROM memory_documents').fetchall(), [(key,)])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM memory_documents').fetchone()[0], 1)
+        self.assertEqual(len(ExplicitMemoryStore(self.path).list_for_user('owner')), 2)
+
     def assert_bounded(self, store):
         for path in store.files():
             self.assertLessEqual(path.stat().st_size, store.max_file_bytes, path.name)

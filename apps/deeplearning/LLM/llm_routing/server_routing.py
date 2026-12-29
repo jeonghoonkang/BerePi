@@ -3672,6 +3672,7 @@ INDEX_HTML = """<!doctype html>
 <div id="memory_limits_status" role="status"></div></div>
     <div class="panel">
       <h2 style="margin-top:0">기억 관리</h2>
+      <p>텔레그램 사진 설명에 ‘기억해 명함’ 또는 ‘기억해 분류 업무/영수증’을 입력하세요. 아래 분류 필터에서 저장한 사진과 내용을 확인할 수 있습니다.</p>
       <label for="memory_filter">저장된 기억 ID별 조회</label>
       <select id="memory_filter" size="6" style="width:100%" onchange="browseMemories()"><option value="">전체 기억</option></select>
       <div class="test-toolbar"><button onclick="browseMemories(true)">전체 기억 보기</button>
@@ -4542,7 +4543,8 @@ function renderMemoryPage(data) {
         ${memoryPhotoControls(item, item.user_id || data.user_id)}
         <button class="memory-write" data-photo-original="${esc(item.id)}" data-owner="${esc(item.user_id || data.user_id)}" ${memoryBusy ? 'disabled' : ''}>원본만 삭제</button>`}
       ${memoryBrowsing ? '' : `<button class="memory-write" data-memory-delete="${esc(item.id)}" ${memoryBusy ? 'disabled' : ''}>${item.metadata?.kind==='photo_ocr'?'기억 전체 삭제':'삭제'}</button>`}
-    </div><div class="memory-preview" hidden></div><div class="history-content" ${item.metadata?.pending_content_delete ? 'style="text-decoration:line-through"' : ''}>${esc(item.content)}</div></article>`).join('') ||
+    </div><div class="memory-preview" hidden></div>
+    ${item.metadata?.business_card ? `<dl style="display:grid;grid-template-columns:auto 1fr;gap:6px 14px;overflow-wrap:anywhere">${Object.entries({name:'이름',company:'회사명',title:'직급',phone:'전화번호',email:'이메일',address:'주소'}).map(([key,label]) => `<dt>${label}</dt><dd style="margin:0">${esc(item.metadata.business_card[key] || '—')}</dd>`).join('')}</dl>${item.metadata.source_url ? `<div>출처 URL · ${esc(item.metadata.source_url)}</div>` : ''}<strong>OCR 원문</strong>` : ''}<div class="history-content" ${item.metadata?.pending_content_delete ? 'style="text-decoration:line-through"' : ''}>${esc(item.content)}</div></article>`).join('') ||
     '<div class="panel model-status">저장된 기억이 없습니다.</div>';
 }
 async function loadMemoryPage(page = 1) {
