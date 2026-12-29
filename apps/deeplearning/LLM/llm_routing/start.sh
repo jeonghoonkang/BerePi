@@ -30,6 +30,19 @@ then
 fi
 
 cd "${APP_DIR}"
-nohup python3 server_routing.py --host "${LLM_ROUTING_HOST}" --port "${LLM_ROUTING_PORT}" > "${LOG_DIR}/server.log" 2>&1 &
-echo "$!" > "${PID_FILE}"
-echo "LLM Routing started at http://127.0.0.1:${LLM_ROUTING_PORT} with PID $(cat "${PID_FILE}")"
+: > "${LOG_DIR}/server.log"
+nohup python3 server_routing.py --host "${LLM_ROUTING_HOST}" --port "${LLM_ROUTING_PORT}" >> "${LOG_DIR}/server.log" 2>&1 &
+pid=$!
+echo "$pid" > "${PID_FILE}"
+echo "LLM Routing PID $pid: 기억 DB 검사 및 서버 시작 중 (logs/server.log)"
+while ! grep -q '^LLM Routing listening on ' "${LOG_DIR}/server.log"; do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    if [[ "$(cat "${PID_FILE}" 2>/dev/null || true)" == "$pid" ]]; then
+      rm -f "${PID_FILE}"
+    fi
+    tail -n 12 "${LOG_DIR}/server.log" >&2
+    exit 1
+  fi
+  sleep 1
+done
+echo "LLM Routing started at http://127.0.0.1:${LLM_ROUTING_PORT} with PID $pid"

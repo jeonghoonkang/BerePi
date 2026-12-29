@@ -45,7 +45,8 @@ class RestartManagerTests(unittest.TestCase):
             self.manager._run(shutdown)
         self.assertEqual([call.args[0] for call in run.call_args_list], [
             ['git', 'pull', '--ff-only'], ['bash', '-n', str(self.root / 'run.sh')],
-            [sys.executable, '-m', 'py_compile', str(self.root / 'server_routing.py')]])
+            [sys.executable, '-m', 'py_compile', str(self.root / 'server_routing.py')],
+            [sys.executable, str(self.root / 'server_routing.py'), '--check-memory']])
         self.assertTrue(self.manager.ready)
         self.assertEqual(self.manager.status()['phase'], 'restarting')
         shutdown.assert_called_once_with()
@@ -58,6 +59,7 @@ class RestartManagerTests(unittest.TestCase):
 
     def test_timeout_and_syntax_failure_never_stop_server(self):
         for results in ([subprocess.TimeoutExpired('git', 120)],
+                        [subprocess.CompletedProcess([], 0, 'ok')]*3 + [subprocess.CompletedProcess([], 1, 'DB check failed')],
                         [subprocess.CompletedProcess([], 0, 'ok'), subprocess.CompletedProcess([], 2, 'syntax error')]):
             with self.subTest(results=results):
                 manager = RestartManager(self.root, self.root / 'logs', 'instance')
@@ -143,6 +145,10 @@ class RestartEndpointTests(unittest.TestCase):
     def test_main_closes_server_before_executing_bash(self):
         events = []
         server = Mock(server_address=('127.0.0.1', 4567))
+        server.__enter__ = Mock(return_value=server)
+        server.__exit__ = Mock(return_value=False)
+        server.server_bind.side_effect = lambda: events.append('bind')
+        server.server_activate.side_effect = lambda: events.append('listen')
         server.serve_forever.side_effect = lambda: events.append('serve')
         server.server_close.side_effect = lambda: events.append('close')
         manager = Mock(ready=True)
@@ -150,6 +156,8 @@ class RestartEndpointTests(unittest.TestCase):
         manager.exec_run_script.side_effect = lambda *args: events.append('exec')
         with (patch.object(routing, 'HOST', '127.0.0.1'), patch.object(routing, 'PORT', 4567),
               patch.object(sys, 'argv', ['server_routing.py', '--host', '127.0.0.1', '--port', '4567']),
+              patch.object(routing.memory_startup,'router_lock',return_value=contextlib.nullcontext()),
+              patch.object(routing.memory_startup,'startup',side_effect=lambda path: events.append('migration')),
               patch.object(routing, 'ensure_default_config'), patch.object(routing, 'persist_assigned_api_numbers'),
               patch.object(routing, 'ensure_admin_password'), patch.object(routing, 'start_webdav_reporter'),
               patch.object(routing, 'sync_ollama_proxy_servers'), patch.object(routing, 'get_telegram_bridge', return_value=telegram),
@@ -157,7 +165,7 @@ class RestartEndpointTests(unittest.TestCase):
               patch.object(routing, 'ThreadingHTTPServer', return_value=server),
               patch.dict(routing.PROXY_SERVERS, {}, clear=True), contextlib.redirect_stdout(StringIO())):
             routing.main()
-        self.assertEqual(events, ['serve', 'close', 'exec'])
+        self.assertEqual(events, ['bind', 'migration', 'listen', 'serve', 'close', 'exec'])
         telegram.start_on_server_start.assert_called_once_with()
         telegram.stop.assert_called_once_with()
         manager.exec_run_script.assert_called_once_with('127.0.0.1', 4567)

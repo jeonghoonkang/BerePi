@@ -8,8 +8,10 @@ import sqlite3
 import tempfile
 import unicodedata
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
+
+from . import memory_versions
 
 RESERVED = {'default', 'settings.json', 'index.sqlite3', 'images', 'ocr', 'metadata',
             'memory.sqlite3', 'limits.json', 'deletions.json'}
@@ -106,14 +108,77 @@ def copy_photos(store, photos):
             shutil.copy2(photos/name,store.root/name)
 
 
+def legacy_paths(source):
+    pattern = re.compile(re.escape(source.stem) + r'(?:\.category-[a-f0-9]{64})?(?:\.part-\d{6,})?' + re.escape(source.suffix))
+    old = sorted(p for p in source.parent.iterdir() if pattern.fullmatch(p.name)) if source.parent.exists() else []
+    photos = source.with_name(source.stem+'_photos')
+    limits = source.with_name(source.name+'.limits.json')
+    return old, photos, limits
+
+
+def source_snapshot(source):
+    paths, photos, limits = legacy_paths(source)
+    result = {}
+    for path in paths:
+        # Hash logical rows so a WAL checkpoint or a touch is not a new write.
+        digest = hashlib.sha256()
+        if path.stat().st_size:
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
+                db.execute('BEGIN')
+                tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                for table in ('explicit_memories', 'memory_deletion_requests', 'memory_documents', 'business_cards'):
+                    if table in tables:
+                        digest.update(table.encode())
+                        for row in db.execute(f'SELECT * FROM {table} ORDER BY rowid'):
+                            for value in row:
+                                data = value if isinstance(value, bytes) else repr(value).encode()
+                                digest.update(len(data).to_bytes(8,'big'))
+                                digest.update(data)
+        result[path.name] = digest.hexdigest()
+    files = [limits]
+    if photos.is_dir():
+        files.extend(p for p in photos.rglob('*') if p.name != '.lock')
+    for path in files:
+        if path.is_file():
+            stat = path.stat()
+            result[str(path.relative_to(source.parent))] = [stat.st_size, stat.st_mtime_ns]
+    return result
+
+
+def check_capacity(source, old, photos, limits):
+    total = sum(p.stat().st_size for p in old)
+    for path in old:
+        wal = path.with_name(path.name+'-wal')
+        if wal.exists():
+            total += wal.stat().st_size
+    if photos.exists():
+        total += sum(p.stat().st_size for p in photos.rglob('*') if p.is_file())
+    if limits.exists():
+        total += limits.stat().st_size
+    required = 2 * total + 16 * 1024**2
+    parent = source.parent
+    while not parent.exists():
+        parent = parent.parent
+    free = shutil.disk_usage(parent).free
+    if free < required:
+        raise ValueError(f'기억 DB 이전 공간 부족: 필요 {required:,} B, 여유 {free:,} B')
+    return required
+
+
 @contextmanager
 def prepare(store, source):
     root = root_for(source)
     source.parent.mkdir(parents=True, exist_ok=True)
     if root.is_symlink():
         raise ValueError('잘못된 기억 저장 위치입니다.')
-    with source.with_name(source.name+'.lock').open('a+b') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with ExitStack() as guards, source.with_name(source.name+'.lock').open('a+b') as lock:
+        if getattr(store, 'startup_check', False):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('기존 기억 저장소 사용 중입니다. 구형 서버 종료 후 다시 실행하세요.') from None
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         store.root = root
         store.path = root/'default/memory.sqlite3'
         if root.exists():
@@ -122,10 +187,23 @@ def prepare(store, source):
                 raise ValueError(f'기억 저장소 구조를 확인하세요: {root}')
             yield
             return
-        pattern = re.compile(re.escape(source.stem) + r'(?:\.category-[a-f0-9]{64})?(?:\.part-\d{6,})?' + re.escape(source.suffix))
-        old = sorted(p for p in source.parent.iterdir() if pattern.fullmatch(p.name))
-        photos = source.with_name(source.stem+'_photos')
-        limits = source.with_name(source.name+'.limits.json')
+        old, photos, limits = legacy_paths(source)
+        check_capacity(source, old, photos, limits)
+        if photos.exists():
+            photo_lock = guards.enter_context((photos/'.lock').open('a+b'))
+            try:
+                fcntl.flock(photo_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('기존 사진 저장소 사용 중입니다. 구형 서버 종료 후 다시 실행하세요.') from None
+        # Legacy SQL writers may not know about the router's file lock.
+        for path in old:
+            if path.stat().st_size:
+                writer = guards.enter_context(closing(sqlite3.connect(path, timeout=0)))
+                try:
+                    writer.execute('BEGIN IMMEDIATE')
+                except sqlite3.OperationalError as exc:
+                    raise ValueError(f'기존 DB 쓰기 잠금 확보 실패: {path} ({exc})') from exc
+        snapshot = source_snapshot(source)
         stage = Path(tempfile.mkdtemp(dir=root.parent, prefix='.'+root.name+'-'))
         try:
             store.root = stage
@@ -148,7 +226,10 @@ def prepare(store, source):
                     dest = store.path.with_name('memory'+suffix)
                 if path.stat().st_size:
                     with closing(sqlite3.connect(path)) as src, closing(sqlite3.connect(dest)) as db:
-                        src.backup(db)
+                        def progress(status, remaining, total):
+                            if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                                raise ValueError(f'기존 DB를 사용 중입니다: {path}')
+                        src.backup(db, progress=progress)
                         if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
                             raise ValueError(f'기억 DB 무결성 검사 실패: {path}')
                         db.execute('PRAGMA user_version=0')
@@ -174,6 +255,7 @@ def prepare(store, source):
                 (stage/group).rmdir()
             yield
             store._documents('memory', strict=True)
+            store._documents('request', strict=True)
             copy_photos(store, photos)
             for path in store.files():
                 if path.stat().st_size:
@@ -182,6 +264,7 @@ def prepare(store, source):
                             raise ValueError('이전한 기억 DB 무결성 검사 실패')
             originals = old + [p for p in (photos,limits) if p.exists()]
             originals += [p.with_name(p.name+ext) for p in old for ext in ('-wal','-shm','-journal') if p.with_name(p.name+ext).exists()]
+            backup = None
             if originals:
                 backup = root.with_name(root.name+'.backup-'+uuid.uuid4().hex)
                 backup.mkdir(mode=0o700)
@@ -190,6 +273,15 @@ def prepare(store, source):
                         shutil.copytree(path,backup/path.name)
                     else:
                         shutil.copy2(path,backup/path.name)
+            if snapshot != source_snapshot(source):
+                raise ValueError('이전 도중 구형 데이터가 변경되어 전환을 중단했습니다.')
+            version = memory_versions.record(stage, 'migration' if backup else 'create',
+                                             backup.name if backup else None)
+            if backup:
+                memory_versions.write_backup_info(backup, version)
+            (stage/'migration.json').write_text(json.dumps({
+                'version': memory_versions.LAYOUT_VERSION, 'legacy': snapshot, 'backup': backup.name if backup else None,
+            }, ensure_ascii=False))
             stage.rename(root)
             store.root = root
             store.path = root/'default/memory.sqlite3'

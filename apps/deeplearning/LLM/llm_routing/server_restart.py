@@ -81,6 +81,8 @@ class RestartManager:
                 raise RuntimeError('run.sh 문법 검사 실패: 현재 서버는 계속 실행합니다.')
             if not self._command([sys.executable, '-m', 'py_compile', str(self.app_dir / 'server_routing.py')], 30):
                 raise RuntimeError('서버 코드 문법 검사 실패: 현재 서버는 계속 실행합니다.')
+            if not self._command([sys.executable, str(self.app_dir / 'server_routing.py'), '--check-memory'], 300):
+                raise RuntimeError('기억 DB 사전 검사 실패: 현재 서버는 계속 실행합니다.')
             with self._lock:
                 self._ready = True
                 self._state['phase'] = 'restarting'

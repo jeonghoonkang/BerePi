@@ -1,0 +1,82 @@
+"""Keep a recovery history in the shared memory index, never in rotated shards."""
+import json
+import re
+import sqlite3
+import subprocess
+from contextlib import closing
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+APP_DIR = Path(__file__).resolve().parents[1]
+LAYOUT_VERSION = 1
+
+
+def public_remote(remote):
+    """Discard userinfo, query strings and fragments. Reject opaque remotes."""
+    if not remote:
+        return None
+    if '://' not in remote:
+        match = re.fullmatch(r'(?:[^@/\s]+@)?([\w.-]+):([^?#\s]+)(?:[?#].*)?', remote)
+        return f'ssh://{match[1]}/{match[2]}' if match else None
+    try:
+        url = urlsplit(remote)
+        if url.scheme not in ('ssh', 'git', 'http', 'https') or not url.hostname:
+            return None
+        host = url.hostname
+        if ':' in host:
+            host = f'[{host}]'
+        if url.port:
+            host += f':{url.port}'
+        return urlunsplit((url.scheme, host, url.path, '', ''))
+    except ValueError:
+        return None
+
+
+def git(*args):
+    try:
+        return subprocess.run(['git', '-C', str(APP_DIR), *args], timeout=4, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+
+
+@lru_cache(maxsize=1)
+def code_version():
+    # Freeze the running revision. A subsequent git pull does not reload Python.
+    revision = git('log', '-1', '--format=%H %cI', 'HEAD')
+    commit, _, date = (revision or '').partition(' ')
+    status = git('status', '--porcelain', '--untracked-files=normal', '--', '.') if commit else None
+    return dict(commit_hash=commit or None, committed_at=date or None,
+                git_url=public_remote(git('remote', 'get-url', 'origin')),
+                dirty=None if status is None else int(bool(status)))
+
+
+def record(root, event, backup=None):
+    data = dict(code_version(), event=event, layout_version=LAYOUT_VERSION,
+                recorded_at=datetime.now(timezone.utc).isoformat(timespec='seconds'), backup=backup)
+    with closing(sqlite3.connect(root/'index.sqlite3')) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS db_code_history (
+            id INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, event TEXT NOT NULL,
+            layout_version INTEGER NOT NULL, commit_hash TEXT, committed_at TEXT,
+            git_url TEXT, dirty INTEGER, backup TEXT)""")
+        db.execute("""INSERT INTO db_code_history
+            (recorded_at,event,layout_version,commit_hash,committed_at,git_url,dirty,backup)
+            VALUES (:recorded_at,:event,:layout_version,:commit_hash,:committed_at,:git_url,:dirty,:backup)""", data)
+    return data
+
+
+def history(root):
+    index = root/'index.sqlite3'
+    if not index.is_file():
+        return []
+    with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_code_history'").fetchone():
+            return []
+        return [dict(row) for row in db.execute('SELECT * FROM db_code_history ORDER BY id DESC')]
+
+
+def write_backup_info(backup, data):
+    (backup/'migration-code.json').write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
