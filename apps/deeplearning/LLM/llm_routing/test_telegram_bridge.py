@@ -47,6 +47,8 @@ class TelegramBridgeTests(unittest.TestCase):
             return {'url': ''}
         if method == 'getUpdates':
             return self.updates
+        if method in ('answerCallbackQuery', 'editMessageReplyMarkup'):
+            return True
         if method == 'sendMessage':
             self.sent.append(payload)
             return {'message_id': 10}
@@ -344,6 +346,37 @@ class TelegramBridgeTests(unittest.TestCase):
             self.poll(self.update(text, index, chat=-100, kind='supergroup'))
         self.route.assert_not_called()
         self.assertEqual(self.sent, [])
+
+    def test_one_time_card_buttons(self):
+        def click(update_id, button, user=42, thread=7):
+            self.poll({'update_id': update_id, 'callback_query': {
+                'id': str(update_id), 'from': {'id':user}, 'data':button['callback_data'],
+                'message': {'chat': {'id':42}, 'message_id':10, 'message_thread_id':thread}}})
+
+        with patch('telegram_bridge.discover', return_value=([str(i) for i in range(21)], None)), \
+             patch('card_url.fetch', return_value=('src', b'image', False)) as get, \
+             patch.object(self.bridge, '_save_photo', return_value=('ocr', {})):
+            self.poll(self.update('기억해 명함 https://example.org', message_thread_id=7))
+            buttons = self.sent[-1]['reply_markup']['inline_keyboard'][0]
+            self.assertEqual([b['text'] for b in buttons], ['명함 계속','명함 중지'])
+            self.assertIn('callback_query', next(c.args[2] for c in self.bridge.api.call_args_list
+                                                 if c.args[1] == 'getUpdates')['allowed_updates'])
+            click(2, buttons[0], user=43)
+            click(3, buttons[1], thread=8)
+            self.assertEqual(get.call_count, 10)
+            click(4, buttons[0])
+            self.assertEqual(get.call_count, 20)
+            next_buttons = self.sent[-1]['reply_markup']['inline_keyboard'][0]
+            self.assertNotEqual(buttons, next_buttons)
+            click(5, buttons[0])
+            click(6, next_buttons[1])
+            self.assertIn('중지했습니다', self.sent[-1]['text'])
+            self.assertNotIn('reply_markup', self.sent[-1])
+            click(7, next_buttons[0])
+            self.assertEqual(get.call_count, 20)
+            methods = [c.args[1] for c in self.bridge.api.call_args_list]
+            self.assertEqual(methods.count('answerCallbackQuery'), 6)
+            self.assertEqual(methods.count('editMessageReplyMarkup'), 2)
 
     def test_card_batches_wait_for_owner_and_finish_without_refetch(self):
         url = 'https://example.org/cards'

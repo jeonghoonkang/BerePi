@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -413,7 +414,7 @@ class TelegramBridge:
             return
         self._set_runtime(status='polling')
         updates = self.api(token, 'getUpdates', {'offset': state['offset'], 'limit': 1,
-                           'timeout': 10, 'allowed_updates': ['message']}, timeout=20)
+                           'timeout': 10, 'allowed_updates': ['message', 'callback_query']}, timeout=20)
         for update in sorted(updates, key=lambda item: item['update_id']):
             if update['update_id'] < state['offset']:
                 continue
@@ -527,6 +528,8 @@ class TelegramBridge:
             payload['message_thread_id'] = pending['thread_id']
         if pending.get('reply_to'):
             payload['reply_parameters'] = {'message_id': pending['reply_to'], 'allow_sending_without_reply': True}
+        if pending.get('reply_markup') and pending['next'] == len(pending['parts']) - 1:
+            payload['reply_markup'] = pending['reply_markup']
         try:
             self.api(config['bot_token'], 'sendMessage', payload)
         except TelegramAPIError as exc:
@@ -715,7 +718,55 @@ class TelegramBridge:
         pending['final_status'] = 'awaiting_ocr'
         return pending
 
+    def _card_callback(self, config, update):
+        query = update['callback_query']
+        original = query.get('message') or {}
+        user = query.get('from') or {}
+        chat = original.get('chat') or {}
+        action = re.fullmatch(r'cards:(next|stop):([0-9a-f]{32})', query.get('data') or '')
+        if not action or not query.get('id'):
+            return None
+        message = {'chat': chat, 'from': user, 'message_id': original.get('message_id'),
+                   'text': '명함 계속' if action[1] == 'next' else '명함 중지'}
+        if original.get('message_thread_id'):
+            message['message_thread_id'] = original['message_thread_id']
+        state = self._state(self._bot_id)
+        jobs = state.get('card_batches', {})
+        job = None
+        if (user.get('id') and chat.get('id') and not user.get('is_bot')
+                and str(user['id']) in config['allowed_user_ids']
+                and (not config['allowed_chat_ids'] or str(chat['id']) in config['allowed_chat_ids'])):
+            key = self._ocr_key(message)
+            candidate = jobs.get(key)
+            if candidate and candidate.get('token') == action[2] and candidate['expires'] > time.time():
+                # Consume before acknowledging so a delayed click cannot advance another batch.
+                job = jobs.pop(key)
+                atomic_json(self.state_path, state)
+        notice = message['text'] + ' 요청을 받았습니다.' if job else '요청자만 사용할 수 있으며, 이미 처리했거나 만료된 버튼은 사용할 수 없습니다.'
+        try:
+            self.api(config['bot_token'], 'answerCallbackQuery',
+                     {'callback_query_id': query['id'], 'text': notice}, timeout=5)
+        except Exception as exc:
+            self._set_runtime(last_error=self.safe_error(exc, config['bot_token']))
+        if not job:
+            return None
+        try:
+            self.api(config['bot_token'], 'editMessageReplyMarkup',
+                     {'chat_id': chat['id'], 'message_id': original['message_id'],
+                      'reply_markup': {'inline_keyboard': []}}, timeout=5)
+        except Exception as exc:
+            self._set_runtime(last_error=self.safe_error(exc, config['bot_token']))
+        history_id = self._record_message({'update_id': update['update_id'], 'message': message})
+        return self._apply_card_choice(config, message, history_id, message['text'], job)
+
+    def _apply_card_choice(self, config, message, history_id, text, job):
+        if text.endswith('중지'):
+            return self._pending_reply(message, history_id, '명함 수집을 중지했습니다. 이미 저장된 명함은 유지합니다.')
+        return self._photo_request(config, message, history_id, job['text'], batch=job)
+
     def process_update(self, config: dict[str, Any], update: dict[str, Any]) -> dict[str, Any] | None:
+        if update.get('callback_query'):
+            return self._card_callback(config, update)
         message = update.get('message') or {}
         user, chat = message.get('from') or {}, message.get('chat') or {}
         history_id = self._record_message(update)
@@ -810,9 +861,7 @@ class TelegramBridge:
             if job:
                 atomic_json(self.state_path, state)
             if job and job['expires'] > time.time():
-                if text.endswith('중지'):
-                    return self._pending_reply(message, history_id, '명함 수집을 중지했습니다. 이미 저장된 명함은 유지합니다.')
-                return self._photo_request(config, message, history_id, job['text'], batch=job)
+                return self._apply_card_choice(config, message, history_id, text, job)
             if job or text.startswith('명함 '):
                 return self._pending_reply(message, history_id, '대기 중인 명함 수집이 없습니다. URL을 다시 보내세요.')
         if not attachment and card_url(text):
@@ -972,12 +1021,19 @@ class TelegramBridge:
                 if total > MAX_IMAGES:
                     summary += f'\n전체 진행 {done}/{total}장 · 누적 저장 {saved}장 · 실패 {done-saved}장'
                 if remaining:
-                    jobs[key] = dict(text=text, urls=remaining, done=done, saved=saved, expires=time.time()+3600)
+                    token = secrets.token_hex(16)
+                    jobs[key] = dict(token=token, text=text, urls=remaining, done=done, saved=saved, expires=time.time()+3600)
                     lines.append(f'남은 {len(remaining)}장 중 다음 {min(MAX_IMAGES,len(remaining))}장을 처리할까요?'
-                                 '\n1시간 이내에 ‘명함 계속’ 또는 ‘명함 중지’를 보내세요.')
+                                 '\n1시간 이내에 아래 버튼을 선택하세요. ‘명함 계속’ 또는 ‘명함 중지’를 입력해도 됩니다.')
                 atomic_json(self.state_path, state)
-                return self._pending_reply(message, history_id, summary + '\n' + '\n'.join(lines),
-                                           error='' if count else summary, metadata=result)
+                pending = self._pending_reply(message, history_id, summary + '\n' + '\n'.join(lines),
+                                              error='' if count else summary, metadata=result)
+                if remaining:
+                    pending['reply_markup'] = {'inline_keyboard': [[
+                        {'text': '명함 계속', 'callback_data': f'cards:next:{token}'},
+                        {'text': '명함 중지', 'callback_data': f'cards:stop:{token}'},
+                    ]]}
+                return pending
             file = self.download_file(config['bot_token'], attachment)
             ocr, result = self._save_photo(config, message, owner, text, file)
             return self._pending_reply(message, history_id, '사진 원본과 OCR 내용을 기억했습니다.\n\n' + ocr, metadata=result)
