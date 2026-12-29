@@ -42,6 +42,7 @@ class ExplicitMemoryStore:
                 with self._connect(self.path):
                     pass
             self._recover_deletions()
+            self._migrate_categories()
             self._compact_files()
 
     @contextmanager
@@ -116,27 +117,86 @@ class ExplicitMemoryStore:
                 part INTEGER NOT NULL, parts INTEGER NOT NULL, payload BLOB NOT NULL,
                 PRIMARY KEY (kind, user_id, id, part))""")
 
-    def files(self) -> list[Path]:
-        pattern = re.compile(re.escape(self.path.stem) + r"\.part-(\d{6,})" + re.escape(self.path.suffix))
+    def _migrate_categories(self):
+        # Only old shared shards can contain previously classified records.
+        pending = []
+        for path in self._shards(self.path):
+            if path.stat().st_size:
+                with self._connect(path) as db:
+                    if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                        pending.append(path)
+        if not pending:
+            return
+        for owner, key, doc in self._documents("memory", paths=self._shards(self.path)):
+            if doc.get("metadata", {}).get("category_path"):
+                self._write_document("deletion", owner, uuid.uuid4().hex, {
+                    "targets": [("memory", key)], "photo_stub": doc})
+                self._recover_deletions()
+        for path in pending:
+            if path.stat().st_size:
+                with self._connect(path) as db:
+                    db.execute("PRAGMA user_version=1")
+
+    def _shards(self, base) -> list[Path]:
+        pattern = re.compile(re.escape(base.stem) + r"\.part-(\d{6,})" + re.escape(base.suffix))
         numbered = []
-        for path in self.path.parent.iterdir():
+        for path in base.parent.iterdir():
             match = pattern.fullmatch(path.name)
             if match:
                 numbered.append((int(match[1]), path))
-        return [self.path, *(path for _, path in sorted(numbered))]
+        return [base, *(path for _, path in sorted(numbered))]
 
-    def _next_file(self) -> Path:
-        last = self.files()[-1]
-        index = 1 if last == self.path else int(last.stem.rsplit("-", 1)[1]) + 1
-        path = self.path.with_name(f"{self.path.stem}.part-{index:06d}{self.path.suffix}")
+    def _next_file(self, base) -> Path:
+        last = self._shards(base)[-1]
+        index = 1 if last == base else int(last.stem.rsplit("-", 1)[1]) + 1
+        path = base.with_name(f"{base.stem}.part-{index:06d}{base.suffix}")
         self._initialize_file(path)
         return path
+
+    def files(self) -> list[Path]:
+        pattern = re.compile(re.escape(self.path.stem) + r"\.category-[a-f0-9]{64}(?:\.part-\d{6,})?" + re.escape(self.path.suffix))
+        return self._shards(self.path) + sorted(p for p in self.path.parent.iterdir() if pattern.fullmatch(p.name))
+
+    def category_file(self, parts):
+        if not parts:
+            return self.path
+        digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+        return self.path.with_name(f"{self.path.stem}.category-{digest}{self.path.suffix}")
 
     def _write_document(self, kind: str, owner: str, doc_id: str, document: dict[str, Any],
                         *, numbered_only: bool = False) -> None:
         data = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         total = max(1, (len(data) + self.chunk_bytes - 1) // self.chunk_bytes)
-        candidates = [path for path in self.files() if not numbered_only or path != self.path]
+        meta = document.get("metadata", {}) if kind == "memory" else {}
+        base = self.category_file(meta.get("category_path"))
+        if not base.exists():
+            base.touch(mode=0o600)
+        candidates = self._shards(base)[int(numbered_only):]
+
+        def insert(db, part, payload):
+            db.execute("INSERT INTO memory_documents VALUES (?, ?, ?, ?, ?, ?)",
+                       (doc_id, kind, owner, part, total, payload))
+            card = meta.get("business_card")
+            if part == 0 and card:
+                db.execute("""CREATE TABLE IF NOT EXISTS business_cards (
+                    user_id TEXT NOT NULL, memory_id TEXT NOT NULL, name TEXT, company TEXT,
+                    title TEXT, phone TEXT, email TEXT, address TEXT, ocr TEXT,
+                    PRIMARY KEY(user_id, memory_id))""")
+                db.execute("""CREATE TRIGGER IF NOT EXISTS remove_card AFTER DELETE ON memory_documents
+                    WHEN OLD.kind='memory' AND OLD.part=0 BEGIN
+                    DELETE FROM business_cards WHERE memory_id=OLD.id AND user_id=OLD.user_id;
+                    END""")
+                columns = {row[1] for row in db.execute("PRAGMA table_info(business_cards)")}
+                for column in ("source_url", "image_url"):
+                    if column not in columns:
+                        db.execute(f"ALTER TABLE business_cards ADD COLUMN {column} TEXT")
+                db.execute("""INSERT INTO business_cards
+                           (user_id,memory_id,name,company,title,phone,email,address,ocr,source_url,image_url)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                           (owner, doc_id, card["name"], card["company"], card["title"],
+                            card["phone"], card["email"], card["address"], document["content"],
+                            meta.get("source_url", ""), meta.get("image_url", "")))
+
         for part in range(total):
             payload = data[part * self.chunk_bytes:(part + 1) * self.chunk_bytes]
             # Refill existing smaller/zero-byte files before allocating another number.
@@ -145,23 +205,21 @@ class ExplicitMemoryStore:
                     if not path.stat().st_size:
                         self._initialize_file(path)
                     with self._connect(path) as db:
-                        db.execute("INSERT INTO memory_documents VALUES (?, ?, ?, ?, ?, ?)",
-                                   (doc_id, kind, owner, part, total, payload))
+                        insert(db, part, payload)
                     break
                 except sqlite3.DatabaseError as exc:
                     if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
                         raise
             else:
-                path = self._next_file()
+                path = self._next_file(base)
                 candidates.append(path)
                 # A failure on a fresh file is not ordinary rotation (e.g. disk full).
                 with self._connect(path) as db:
-                    db.execute("INSERT INTO memory_documents VALUES (?, ?, ?, ?, ?, ?)",
-                               (doc_id, kind, owner, part, total, payload))
+                    insert(db, part, payload)
 
-    def _documents(self, kind: str, owner: str | None = None) -> list[tuple[str, str, dict[str, Any]]]:
+    def _documents(self, kind: str, owner: str | None = None, *, paths=None) -> list[tuple[str, str, dict[str, Any]]]:
         groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
-        for path in self.files():
+        for path in self.files() if paths is None else paths:
             if not path.stat().st_size:
                 continue
             with self._connect(path, enforce_limit=False) as db:
@@ -233,6 +291,7 @@ class ExplicitMemoryStore:
             if doc is None:
                 raise ValueError("사진 기억을 찾을 수 없습니다.")
             doc["content"] = ""
+            doc["metadata"].pop("business_card", None)
             doc["metadata"]["ocr_deleted"] = True
             doc["metadata"].pop("pending_content_delete", None)
             doc["updated_at"] = time.time()

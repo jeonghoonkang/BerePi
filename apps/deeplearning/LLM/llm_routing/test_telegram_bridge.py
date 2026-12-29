@@ -345,6 +345,86 @@ class TelegramBridgeTests(unittest.TestCase):
         self.route.assert_not_called()
         self.assertEqual(self.sent, [])
 
+    def test_card_web_import_continues_after_failure(self):
+        from contextlib import closing
+        import sqlite3
+        from reliable_layer.memory import ExplicitMemoryStore
+        url = 'https://example.org/cards'
+        image = bytes.fromhex('89504e470d0a1a0a') + b'card'
+        self.route.return_value = {'response':'이름: 홍길동'}
+        with patch('card_url.fetch', side_effect=[
+                (url, b'<img src="/a"><img src="/a"><img src="/bad"><img data-src="/b">', True),
+                ('a',image,False), ValueError('HTTP 404'), ('b',image,False)]):
+            self.poll(self.update(f'기억해 명함 "{url}"'))
+        self.assertIn('3장 중 2장 저장', self.sent[-1]['text'])
+        self.assertIn('HTTP 404', self.sent[-1]['text'])
+        store = ExplicitMemoryStore(self.bridge.photo_memory.memory_path)
+        with closing(sqlite3.connect(store.category_file(['명함']))) as db:
+            self.assertEqual(db.execute('SELECT source_url,image_url,name FROM business_cards ORDER BY image_url').fetchall(),
+                             [(url,'https://example.org/'+x,'홍길동') for x in 'ab'])
+
+    def test_album_caption_is_reused_only_in_matching_album(self):
+        import base64
+        data = bytes.fromhex('89504e470d0a1a0a') + b'card'
+        self.bridge.download_file = Mock(return_value={'name':'card.png','content_base64':base64.b64encode(data).decode()})
+        self.route.return_value = {'response':'이름: 김하나'}
+        self.poll(self.file_update(name='x.png', caption='기억해 명함 "https://example.org"', media_group_id='A'))
+        self.poll(self.file_update(2, name='y.png', caption='', media_group_id='A'))
+        self.poll(self.file_update(3, name='z.png', caption='', media_group_id='B'))
+        items = self.bridge.photo_memory.search('telegram:123456:42:42:0', '명함')
+        self.assertEqual(len(items), 2)
+        self.assertTrue(all(item['metadata']['source_url']=='https://example.org' for item in items))
+
+    def test_card_direct_image_excludes_logo(self):
+        image = bytes.fromhex('89504e470d0a1a0a') + b'logo'
+        self.route.return_value = {'response':'NOT_A_CARD'}
+        with patch('card_url.fetch', return_value=('url',image,False)):
+            self.poll(self.update('기억해 명함 https://example.org/logo.png'))
+        self.assertIn('명함이 아닌', self.sent[-1]['text'])
+        self.assertEqual(self.bridge.photo_memory.search('telegram:123456:42:42:0', ''), [])
+
+    def test_card_blocks_private_addresses(self):
+        from card_url import fetch
+        with self.assertRaisesRegex(ValueError,'내부망'):
+            fetch('http://127.0.0.1/', 1024)
+
+    def test_card_category_storage_and_ocr_removal(self):
+        import base64
+        import json
+        import sqlite3
+        from contextlib import closing
+        from reliable_layer.memory import ExplicitMemoryStore
+        from memory_management import memory_page
+        from business_card import parse_card
+
+        owner = 'telegram:123456:42:42:0'
+        photos = self.bridge.photo_memory
+        self.bridge.download_file = Mock(return_value={'name': 'card.png',
+            'content_base64': base64.b64encode(bytes.fromhex('89504e470d0a1a0a') + b'card').decode()})
+        fields = dict(name='홍길동', company='테스트', title='이사', phone='010-1234-5678',
+                      email='test@example.org', address='서울')
+        raw = '\n'.join(fields.values())
+        self.route.return_value = {'response': '~~~' + json.dumps(dict(fields, ocr=raw)) + '~~~'}
+        self.poll(self.file_update(name='card.png', caption='기억해 명함'))
+        self.assertIn('company', self.route.call_args.args[0]['prompt'])
+        store = ExplicitMemoryStore(photos.memory_path)
+        store.remember(owner, '다른 기억', {'category_path':['업무']})
+        db = store.category_file(['명함'])
+        self.assertTrue(store.category_file(['업무']).is_file())
+        self.assertNotEqual(db, store.category_file(['업무']))
+        item, = memory_page(photos.memory_path, owner, category='명함')['items']
+        self.assertEqual(item['content'], raw)
+        self.assertEqual(item['metadata']['business_card'], fields)
+        self.assertEqual(photos.search(owner, '명함 홍길동')[0]['id'], item['id'])
+        self.assertEqual(parse_card('이름: 홍길동\n' + raw)[1]['email'], fields['email'])
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute('SELECT name,company,title,phone,email,address,ocr FROM business_cards WHERE user_id=?',
+                                          (owner,)).fetchone(), (*fields.values(), raw))
+        photos.delete_ocr(owner, item['id'])
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM business_cards').fetchone()[0], 0)
+        self.assertNotIn('business_card', photos.search(owner,'명함')[0]['metadata'])
+
     def test_photo_memory_caption_and_search_upload_original(self):
         import base64
         image = b'\x89PNG\r\n\x1a\noriginal image bytes'

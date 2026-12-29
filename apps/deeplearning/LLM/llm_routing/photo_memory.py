@@ -11,6 +11,20 @@ from pathlib import Path
 from reliable_layer.memory import ExplicitMemoryStore
 
 
+from memory_commands import REMEMBER_COMMAND, parse_categorized_memory, category_matches
+from business_card import parse_card
+
+
+def photo_category(note):
+    match = REMEMBER_COMMAND.fullmatch(note.strip())
+    tokens = (match[1] or '').split() if match else []
+    if tokens and tokens[0] == '분류':
+        tokens.pop(0)
+    if tokens:
+        return parse_categorized_memory(f'분류 {tokens[0]} 사진')[1]
+    return []
+
+
 def search_query(text):
     recall = re.fullmatch(r'기억\s*사진(?:\s+(.*))?', text.strip(), re.DOTALL)
     if recall:
@@ -259,8 +273,15 @@ class PhotoMemory:
                 raise ValueError('사진 보관 한도에 도달했습니다. 처리 중인 사진이 끝난 뒤 다시 요청하세요.')
         return image_id
 
-    def remember(self, owner, image_id, text, note=''):
+    def remember(self, owner, image_id, text, note='', *, source_url='', image_url=''):
         image = self.path(owner, image_id)
+        metadata = {'kind':'photo_ocr', 'image_id':image_id, 'note':note, 'source':'telegram'}
+        category = photo_category(note)
+        if category:
+            metadata['category_path'] = category
+        if '명함' in category:
+            text, metadata['business_card'] = parse_card(text)
+            metadata.update(source_url=source_url, image_url=image_url)
         content = text.encode('utf-8')
         with self._guard():
             if len(content) > self.text_limit:
@@ -278,8 +299,7 @@ class PhotoMemory:
                         raise ValueError('TXT 분할 크기가 UTF-8 문자보다 작습니다.')
                     self._write(image.with_name(image.name+f'.{index:06d}.txt'), content[offset:end])
                     offset, index = end, index+1
-                memory_id = ExplicitMemoryStore(self.memory_path).remember(owner, text,
-                    {'kind':'photo_ocr', 'image_id':image_id, 'note':note, 'source':'telegram'})
+                memory_id = ExplicitMemoryStore(self.memory_path).remember(owner, text, metadata)
                 self._write(image.with_name(image.name+'.meta.json'), json.dumps({
                     'owner':owner, 'image_id':image_id, 'memory_id':memory_id,
                     'created_at':time.time(), 'text_bytes':len(content)},ensure_ascii=False).encode())
@@ -296,7 +316,16 @@ class PhotoMemory:
 
     def search(self, owner, query):
         self.cleanup(owner)
-        terms = query.casefold().split()
-        return [item for item in reversed(ExplicitMemoryStore(self.memory_path).list_for_user(owner, None))
-                if item['metadata'].get('kind') == 'photo_ocr'
-                and all(term in (item['content'] + ' ' + item['metadata'].get('note', '')).casefold() for term in terms)]
+        photos = [item for item in reversed(ExplicitMemoryStore(self.memory_path).list_for_user(owner, None))
+                  if item['metadata'].get('kind') == 'photo_ocr']
+        terms = query.split()
+        if terms:
+            selected = [item for item in photos if category_matches(item['metadata'], terms[0])]
+            if selected:
+                photos = selected
+                terms.pop(0)
+        for term in terms:
+            photos = [item for item in photos if term.casefold() in ' '.join([
+                item['content'], item['metadata'].get('note', ''),
+                *item['metadata'].get('business_card', {}).values()]).casefold()]
+        return photos

@@ -22,7 +22,7 @@ function setup() {
   const context = vm.createContext({
     resolveStoredDocumentFiles:async payload=>payload,
     document: {getElementById(id) {
-      return elements[id] ||= {value:'', textContent:'', innerHTML:'', disabled:false, checked:id === 'image_continue', options:[{textContent:'Mac'}], selectedIndex:0, focus() {}, addEventListener() {}};
+      return elements[id] ||= {dataset:{}, value:'', textContent:'', innerHTML:'', disabled:false, checked:id === 'image_continue', options:[{textContent:'Mac'}], selectedIndex:0, focus() {}, addEventListener() {}};
     }, querySelectorAll:() => []},
     localStorage: {getItem:key => saved.get(key) || null, setItem:(key,value) => saved.set(key,value), removeItem:key => saved.delete(key)},
     state: {targets}, esc:String, testModelLookupKey:null, testModelLookupSequence:0,
@@ -687,4 +687,14 @@ test('memory photo links use each item owner and disappear after original deleti
   assert.match(html,/download=1.*원본 다운로드/);
   h.context.renderMemoryPage({items:[{...item,original_bytes:null}]});
   assert.doesNotMatch(h.get('memory_items').innerHTML,/data-preview-url|원본 다운로드/);
+});
+
+test('card category renders contact fields alongside OCR', () => {
+  const h = setup();
+  h.context.renderMemoryPage({page:1,total_pages:1,total_count:1,files:[],
+    category:'명함',categories:[{name:'명함',count:1}],
+    items:[{id:'card',number:1,created_at:1,category_label:'명함',content:'OCR text',
+      metadata:{kind:'photo_ocr',source_url:'https://example.org',business_card:{name:'홍길동',company:'가나다'}}}]});
+  assert.equal(h.get('memory_category').value,'명함');
+  assert.match(h.get('memory_items').innerHTML,/홍길동.*가나다.*example.org.*OCR text/s);
 });
