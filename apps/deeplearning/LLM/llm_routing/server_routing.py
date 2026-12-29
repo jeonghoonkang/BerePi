@@ -3720,10 +3720,12 @@ INDEX_HTML = """<!doctype html>
       </div>
       <p>모든 기억 ID의 DB, 원본 사진, OCR TXT, 메타데이터와 보관 한도를 함께 백업합니다. 복원하면 현재 기억 전체가 선택한 시점으로 돌아갑니다. 복원 직전의 상태도 자동 백업합니다.</p>
       <form onsubmit="event.preventDefault();changeMemoryBackup(true)">
-        <label>복원할 백업<select id="backup_choice" required onchange="showBackupPath()"></select></label>
+        <label>백업 선택<select id="backup_choice" required onchange="showBackupPath()"></select></label>
         <p id="backup_path" style="overflow-wrap:anywhere"></p>
         <div class="test-toolbar">
           <label>접속 메인 암호<input id="backup_password" type="password" autocomplete="current-password" required></label>
+          <button type="button" id="backup_download" disabled onclick="downloadMemoryBackup()">ZIP 다운로드</button>
+          <button type="button" id="backup_delete" disabled onclick="changeMemoryBackup('delete')">선택한 백업 삭제</button>
           <button type="submit" id="backup_restore" disabled>선택한 백업으로 복원</button>
         </div>
       </form>
@@ -6375,6 +6377,28 @@ class RoutingHandler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as exc:
                 self.write_json({"ok": False, "error": str(exc)}, 400)
             return
+        if request_path == '/api/memory-backups/download':
+            if not self.require_auth():
+                return
+            identifier = urllib.parse.parse_qs(parsed_path.query).get('id', [''])[0]
+            started = False
+            try:
+                with memory_backups.download(MEMORY_DB_PATH, identifier) as send:
+                    started = True
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/zip')
+                    self.send_header('Content-Disposition', f'attachment; filename="{identifier}.zip"')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    send(self.wfile)
+            except (OSError, ValueError) as exc:
+                if not started:
+                    self.write_json({'ok':False,'error':str(exc)},400)
+                else:
+                    self.log_error('Backup download interrupted: %s', exc)
+            return
         if request_path == '/api/memory-backups':
             if not self.require_auth():
                 return
@@ -6620,19 +6644,20 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 return
             if not self.require_auth():
                 return
-            if request_path in ('/api/memory-backups','/api/memory-backups/restore'):
+            if request_path in ('/api/memory-backups','/api/memory-backups/restore','/api/memory-backups/delete'):
                 origin = self.headers.get('Origin')
                 if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
                     self.write_json({'ok':False,'error':'허용되지 않은 요청 출처입니다.'},403)
                     return
                 try:
-                    if request_path.endswith('/restore'):
+                    if request_path.endswith(('/restore','/delete')):
                         if not valid_admin_password(str(payload.pop('password','') or '')):
                             self.write_json({'ok':False,'error':'접속 메인 암호가 올바르지 않습니다.'},403)
                             return
                         if payload.get('confirmed') is not True:
-                            raise ValueError('복원 확인이 필요합니다.')
-                        backup = memory_backups.restore(MEMORY_DB_PATH,payload.get('id'))
+                            raise ValueError('작업 확인이 필요합니다.')
+                        action = memory_backups.delete if request_path.endswith('/delete') else memory_backups.restore
+                        backup = action(MEMORY_DB_PATH,payload.get('id'))
                     else:
                         backup = memory_backups.create(MEMORY_DB_PATH)
                 except (sqlite3.Error, KeyError, TypeError) as exc:

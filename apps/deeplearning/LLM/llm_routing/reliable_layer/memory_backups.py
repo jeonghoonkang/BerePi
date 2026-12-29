@@ -10,7 +10,8 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing
+import zipfile
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -128,12 +129,44 @@ def create(source):
         return _snapshot(source,'manual')
 
 
-def restore(source, identifier):
+def _selected_path(source, identifier):
     source = Path(source).resolve()
     root = layout.root_for(source)
     if not isinstance(identifier,str) or not re.fullmatch(re.escape(root.name)+r'\.backup-[0-9a-f]{32}',identifier):
         raise ValueError('목록에서 백업을 선택하세요.')
-    selected = root.parent/identifier
+    return root.parent/identifier
+
+
+@contextmanager
+def download(source, identifier):
+    with layout.storage_lock(source):
+        folder = _selected_path(source, identifier)
+        if not any(row['id'] == identifier for row in listing(source)):
+            raise ValueError('백업을 찾을 수 없습니다.')
+        entries = list(_files(folder))
+        entries.extend(path for path in folder.rglob('*') if path.is_dir())
+        # Stream ZIP64 directly to the client, including empty category directories.
+        def send(stream):
+            with zipfile.ZipFile(stream, 'w', strict_timestamps=False) as archive:
+                for path in entries:
+                    archive.write(path, path.relative_to(folder.parent))
+        yield send
+
+
+def delete(source, identifier):
+    with layout.storage_lock(source, exclusive=True):
+        folder = _selected_path(source, identifier)
+        row = next((item for item in listing(source) if item['id'] == identifier), None)
+        if not row:
+            raise ValueError('백업을 찾을 수 없습니다.')
+        shutil.rmtree(folder)
+        return row
+
+
+def restore(source, identifier):
+    source = Path(source).resolve()
+    root = layout.root_for(source)
+    selected = _selected_path(source, identifier)
     with layout.storage_lock(source,exclusive=True), tempfile.TemporaryDirectory(
             dir=root.parent,prefix='.restore-',ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
