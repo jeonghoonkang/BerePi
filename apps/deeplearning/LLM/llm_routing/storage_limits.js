@@ -135,3 +135,44 @@ async function loadCategoryUsage() {
     if (seq === usageSequence) status.textContent = '사용량 조회 실패 · '+e.message;
   }
 }
+
+let dbHistoryPage = 1;
+let dbHistorySequence = 0;
+function dbHistoryTime(value) {
+  if (!value || !Number.isFinite(Date.parse(value))) return '확인 불가';
+  const date = new Date(value).toLocaleString('sv-SE',{timeZone:'Asia/Seoul'});
+  return `<time title="${esc(value)}">${esc(date)}</time>`;
+}
+function dbHistoryRow(row) {
+  const event = {migration:'마이그레이션',create:'신규 생성',validated:'검증 완료'}[row.event] || row.event;
+  const hash = row.commit_hash;
+  const commit = hash ? `<details><summary><code>${esc(hash.slice(0,12))}</code></summary><code>${esc(hash)}</code></details>` : '확인 불가';
+  const changes = row.dirty === 1 ? '<small class="warning">미커밋 변경 있음</small>' :
+    row.dirty === 0 ? '' : '<small>변경 여부 미확인</small>';
+  const backup = row.backup_path ? `<code>${esc(row.backup_path)}</code>` +
+    (row.backup_exists ? '<small>폴더 있음</small>' : '<small class="warning">폴더 없음</small>') : '—';
+  return `<tr><td>${esc(event)}</td><td>${dbHistoryTime(row.recorded_at)}</td><td>v${esc(row.layout_version)}</td>
+    <td>${commit}${changes}</td><td>${dbHistoryTime(row.committed_at)}</td>
+    <td><code>${esc(row.git_url || '확인 불가')}</code></td><td>${backup}</td></tr>`;
+}
+async function loadDbHistory(page) {
+  const seq = ++dbHistorySequence;
+  const el = id => document.getElementById(id);
+  const event = el('db_event').value;
+  el('db_prev').disabled = el('db_next').disabled = true;
+  el('db_history_status').textContent = '조회 중…';
+  try {
+    const data = await api('/api/storage-limits/db-history?page='+page+'&event='+encodeURIComponent(event));
+    if (seq !== dbHistorySequence) return;
+    dbHistoryPage = data.page;
+    el('db_history_rows').innerHTML = data.rows.map(dbHistoryRow).join('') ||
+      '<tr><td colspan="7">해당하는 DB 이력이 없습니다.</td></tr>';
+    el('db_history_status').textContent = `${data.page} / ${data.pages} · 총 ${data.total}건`;
+    el('db_prev').disabled = data.page <= 1;
+    el('db_next').disabled = data.page >= data.pages;
+  } catch (e) {
+    if (seq !== dbHistorySequence) return;
+    el('db_history_rows').innerHTML = '';
+    el('db_history_status').textContent = '이력 조회 실패 · '+e.message;
+  }
+}
