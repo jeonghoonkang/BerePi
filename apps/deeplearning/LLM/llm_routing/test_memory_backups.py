@@ -1,3 +1,5 @@
+import io
+import zipfile
 import http.client
 import json
 import sqlite3
@@ -100,11 +102,14 @@ class BackupTests(unittest.TestCase):
                 client.request('GET' if payload is None else 'POST','/api/memory-backups'+suffix,
                                None if payload is None else json.dumps(payload),headers or {})
                 response = client.getresponse()
+                if response.getheader('Content-Type') == 'application/zip':
+                    return response.status,response.read()
                 return response.status,json.loads(response.read())
         with patch.object(routing,'MEMORY_DB_PATH',self.source), patch.object(
                 routing.RoutingHandler,'is_authenticated',return_value=False) as auth, patch.object(
                 routing,'valid_admin_password',side_effect=lambda text:text=='secret'):
             self.assertEqual(call()[0],401)
+            self.assertEqual(call(None,'/download?id=no')[0],401)
             self.assertEqual(call({})[0],401)
             auth.return_value=True
             row=call({})[1]['backup']
@@ -115,3 +120,23 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(len(call()[1]['items']),1)
             self.assertEqual(call(payload,'/restore')[0],200)
             self.assertEqual(len(call()[1]['items']),2)
+
+            self.assertEqual(call(None,'/download?id=../memory')[0],400)
+            code,data=call(None,'/download?id='+row['id'])
+            self.assertEqual(code,200)
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertIn(row['id']+'/snapshot.json',archive.namelist())
+                self.assertIn(row['id']+'/'+memory_layout.root_for(self.source).name+'/index.sqlite3',archive.namelist())
+            self.assertEqual(call(dict(payload,password='bad'),'/delete')[0],403)
+            self.assertEqual(call(dict(payload,confirmed=False),'/delete')[0],400)
+            self.assertEqual(call(dict(payload,id='../memory'),'/delete')[0],400)
+            self.assertEqual(call(payload,'/delete',{'Origin':'https://other.example'})[0],403)
+            with backups.download(self.source,row['id']):
+                self.assertEqual(call(payload,'/delete')[0],400)
+            self.store.remember('user','keep')
+            self.assertEqual(call(payload,'/delete')[0],200)
+            self.assertFalse(Path(row['path']).exists())
+            self.assertEqual(self.store.list_for_user('user')[0]['content'],'keep')
+            self.assertEqual(len(call()[1]['items']),1)
+            self.assertEqual(call(payload,'/delete')[0],400)

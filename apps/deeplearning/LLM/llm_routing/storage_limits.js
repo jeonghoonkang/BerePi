@@ -183,7 +183,7 @@ const backupField = key => document.getElementById('backup_'+key);
 function showBackupPath() {
   const item = memoryBackups.find(row=>row.id===backupField('choice').value);
   backupField('path').textContent = item ? item.path : '';
-  backupField('restore').disabled = backupBusy || !item;
+  for (const key of ['restore','download','delete']) backupField(key).disabled = backupBusy || !item;
   backupField('password').value = '';
 }
 function setBackupBusy(busy) {
@@ -213,24 +213,34 @@ async function loadMemoryBackups() {
   } catch (e) { backupField('status').textContent = e.message; }
   finally { setBackupBusy(false); }
 }
-async function changeMemoryBackup(restore) {
+function downloadMemoryBackup() {
+  const id = backupField('choice').value;
+  if (!backupBusy && id) window.location.assign('/api/memory-backups/download?id='+encodeURIComponent(id));
+}
+async function changeMemoryBackup(action) {
+  const deleting = action === 'delete';
+  const restore = action === true;
   if (backupBusy) return;
   const payload = {};
-  if (restore) {
+  if (restore || deleting) {
     const choice = backupField('choice');
-    if (!choice.value || !backupField('password').value) return;
+    if (!choice.value || !backupField('password').value) { backupField('password').reportValidity(); return; }
     const password = backupField('password').value;
     backupField('password').value = '';
-    if (!window.confirm('모든 사용자의 기억을 다음 백업으로 복원할까요?\n'+choice.selectedOptions[0].text+'\n현재 상태는 교체 전에 자동 백업합니다.')) return;
+    const name = choice.selectedOptions[0].text;
+    const question = deleting
+      ? '이 백업을 영구 삭제할까요?\n'+name+'\n현재 기억은 유지되며 삭제한 백업은 되돌릴 수 없습니다.'
+      : '모든 사용자의 기억을 다음 백업으로 복원할까요?\n'+name+'\n현재 상태는 교체 전에 자동 백업합니다.';
+    if (!window.confirm(question)) return;
     Object.assign(payload,{id:choice.value,password,confirmed:true});
   }
   setBackupBusy(true);
   const status = backupField('status');
-  status.textContent = restore ? '백업 검증 및 복원 중…' : '전체 기억 백업 중…';
+  status.textContent = deleting ? '백업 삭제 중…' : restore ? '백업 검증 및 복원 중…' : '전체 기억 백업 중…';
   try {
-    const result = await api('/api/memory-backups'+(restore?'/restore':''),{
+    const result = await api('/api/memory-backups'+(deleting?'/delete':restore?'/restore':''),{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    status.textContent = (restore ? '복원 완료. 복원 전 자동 백업 경로 ' : '백업 완료. 저장 경로 ')+result.backup.path;
+    status.textContent = deleting ? '선택한 백업을 삭제했습니다.' : (restore ? '복원 완료. 복원 전 자동 백업 경로 ' : '백업 완료. 저장 경로 ')+result.backup.path;
     if (restore) {
       loadDbHistory(1);
       loadStorageLimits('memory');
@@ -238,7 +248,7 @@ async function changeMemoryBackup(restore) {
       loadPhotoLimits();
       browseMemories(true);
     }
-    try { await refreshBackupChoices(restore ? '' : result.backup.id); }
+    try { await refreshBackupChoices(restore || deleting ? '' : result.backup.id); }
     catch (e) { status.textContent += ' · 목록 갱신 실패 '+e.message; }
   } catch (e) { status.textContent = e.message; }
   finally { setBackupBusy(false); }

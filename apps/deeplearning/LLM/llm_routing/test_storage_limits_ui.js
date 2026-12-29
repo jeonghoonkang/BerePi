@@ -109,4 +109,14 @@ test('backup selector requires confirmation and clears the restore password',asy
  assert.equal(password.value,'');
  assert.deepEqual(requests[1],['/api/memory-backups/restore',{id:backup.id,password:'secret',confirmed:true}]);
  assert.match(h.element('backup_status').textContent,/복원 전 자동 백업/);
+ select.value=backup.id;
+ h.context.window.location={assign:url=>assert.equal(url,'/api/memory-backups/download?id='+backup.id)};
+ h.context.downloadMemoryBackup();
+ password.value='secret';
+ await h.context.changeMemoryBackup('delete');
+ assert.equal(password.value,'');
+ assert.deepEqual(requests[2],['/api/memory-backups/delete',{id:backup.id,password:'secret',confirmed:true}]);
+ assert.equal(select.value,'');
+ assert.ok(h.element('backup_delete').disabled);
+ assert.ok(h.element('backup_download').disabled);
 });
