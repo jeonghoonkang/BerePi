@@ -20,13 +20,13 @@ class MemoryFileTests(unittest.TestCase):
 
     def test_move_existing_classified_records_from_shared_database(self):
         store = ExplicitMemoryStore(self.path)
-        with patch.object(store, 'category_file', return_value=self.path):
+        with patch.object(store, 'category_file', return_value=store.path):
             key = store.remember('owner', '출장', {'category_path': ['업무', '출장']})
             store.remember('owner', '기타')
         store = ExplicitMemoryStore(self.path)
         with closing(sqlite3.connect(store.category_file(['업무', '출장']))) as db:
             self.assertEqual(db.execute('SELECT id FROM memory_documents').fetchall(), [(key,)])
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(sqlite3.connect(store.path)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM memory_documents').fetchone()[0], 1)
         self.assertEqual(len(ExplicitMemoryStore(self.path).list_for_user('owner')), 2)
 
@@ -161,14 +161,14 @@ for i in range(8):
         store = ExplicitMemoryStore(self.path)
         store.remember("owner", "삭제할 기록 " + "가" * 200000)
         survivor_id = store.remember("owner", "유지할 기록 " + "나" * 1000)
-        original_size = self.path.stat().st_size
-        inode = self.path.stat().st_ino
+        original_size = store.path.stat().st_size
+        inode = store.path.stat().st_ino
         preview = store.preview_deletion("owner", "삭제할 기록")
         self.assertEqual(store.confirm_deletion("owner", preview["token"]), 1)
-        self.assertGreater(self.path.stat().st_size, 0)
-        self.assertLess(self.path.stat().st_size, original_size)
-        self.assertEqual(self.path.stat().st_ino, inode)
-        self.assertEqual(store.files(), [self.path])
+        self.assertGreater(store.path.stat().st_size, 0)
+        self.assertLess(store.path.stat().st_size, original_size)
+        self.assertEqual(store.path.stat().st_ino, inode)
+        self.assertEqual(store.files(), [store.path])
         reopened = ExplicitMemoryStore(self.path)
         self.assertEqual(reopened.list_for_user("owner")[0]["id"], survivor_id)
         self.assert_bounded(reopened)
@@ -193,7 +193,7 @@ for i in range(8):
         names = reopened.files()
         reopened.remember("owner", "새 기억🙂")
         self.assertEqual(reopened.files(), names)
-        self.assertGreater(self.path.stat().st_size, 0)
+        self.assertGreater(store.path.stat().st_size, 0)
         self.assertTrue(all(path.stat().st_size == 0 for path in names[1:]))
         self.assertEqual(reopened.list_for_user("owner")[0]["content"], "새 기억🙂")
         self.assert_bounded(reopened)
@@ -209,11 +209,11 @@ for i in range(8):
             }, numbered_only=True)
         self.assertGreater(len(store.files()), 1)
         store.delete("owner", first)
-        self.assertEqual(self.path.stat().st_size, 0)
+        self.assertEqual(store.path.stat().st_size, 0)
         names = store.files()
         store.remember("owner", "재사용 " + "다" * 5000)
         self.assertEqual(store.files(), names)
-        self.assertGreater(self.path.stat().st_size, 0)
+        self.assertGreater(store.path.stat().st_size, 0)
         self.assertEqual(store.list_for_user("other")[0]["content"], "뒷 파일 " + "나" * 10000)
         self.assert_bounded(store)
 

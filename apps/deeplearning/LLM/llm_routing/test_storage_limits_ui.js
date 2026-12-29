@@ -5,7 +5,7 @@ const fs=require('node:fs');
 function setup(){
  const elements=new Map(),calls=[];
  const element=id=>{if(!elements.has(id))elements.set(id,{value:'',hidden:true,disabled:false,textContent:'',focus(){}});return elements.get(id);};
- const policies={memory:{max_file_bytes:2097152,total_text_bytes:0},documents:{result_limit:1000,chunk_bytes:2097152,text_limit:524288000,upload_limit:10737418240}};
+ const policies={categories:{'명함':{max_count:5,max_bytes:1048576}},memory:{max_file_bytes:2097152,total_text_bytes:0},documents:{result_limit:1000,chunk_bytes:2097152,text_limit:524288000,upload_limit:10737418240}};
  let fail=false;
  const context=vm.createContext({document:{getElementById:element},api:async(path,options)=>{calls.push({path,options});if(fail)throw Error('암호 오류');return {limits:policies[path.split('/').pop()]};}});
  vm.runInContext(fs.readFileSync(__dirname+'/storage_limits.js','utf8'),context);
@@ -34,3 +34,18 @@ for(const kind of ['memory','documents']){
   assert.match(h.element(kind+'_limits_status').textContent,/암호 오류/);
  });
 }
+test('category form loads and submits the selected path and clears the main password',async()=>{
+ const h=setup();
+ h.element('category_path').value='명함';
+ await h.context.loadCategoryLimits();
+ assert.equal(h.element('category_count').value,5);
+ assert.equal(h.element('category_size').value,1);
+ h.element('category_path').value='업무/회의';
+ h.context.renderCategoryLimits();
+ assert.equal(h.element('category_count').value,0);
+ h.element('category_size').value=2;
+ const password={value:'secret'};
+ await h.context.saveCategoryLimits({elements:{password}});
+ assert.equal(password.value,'');
+ assert.deepEqual(JSON.parse(h.calls[1].options.body),{category_path:['업무','회의'],password:'secret',max_bytes:2097152,max_count:0});
+});

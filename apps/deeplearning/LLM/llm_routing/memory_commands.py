@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from reliable_layer.memory_layout import root_for
 from reliable_layer.memory import ExplicitMemoryStore
 
 REMEMBER_COMMAND = re.compile(r"기억해(?:[\s:：,]+(.*))?", re.DOTALL)
@@ -179,7 +180,7 @@ def memory_summary_payload(payload: dict[str, Any], text: str) -> dict[str, Any]
 def with_memory_context(payload: dict[str, Any], path: Path, *, limit: int = 20,
                         max_chars: int = 4000) -> dict[str, Any]:
     owner = memory_owner(payload)
-    if not owner or payload.get("use_memory") is False or not path.exists():
+    if not owner or payload.get("use_memory") is False or not (path.exists() or root_for(path).exists()):
         return payload
     items = ExplicitMemoryStore(path).list_for_user(owner, limit=limit)
     contents, remaining = [], max_chars

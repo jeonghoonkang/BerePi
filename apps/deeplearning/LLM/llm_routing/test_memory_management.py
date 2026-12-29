@@ -297,7 +297,7 @@ class MemoryManagementTests(unittest.TestCase):
         self.assertEqual(photos.search('a','content'), [])
         self.assertEqual(photos.search('a','')[0]['content'], '')
         self.assertTrue(photos.path('a',image).exists())
-        self.assertFalse(list(photos.root.glob('*/*.txt')))
+        self.assertFalse(list(photos.root.glob('**/ocr/*/*.txt')))
         memory_action(self.path, dict(body, confirmed=True, user_id='b', memory_id=tid))
         self.assertEqual(memory_page(self.path, 'b')['total_count'],25)
 
@@ -353,7 +353,7 @@ class MemoryManagementTests(unittest.TestCase):
         row = memory_page(self.path, 'a')['items'][0]
         self.assertIsNone(row['original_bytes'])
         self.assertEqual(row['content'], '영수증')
-        self.assertEqual(next(photos.root.glob('*/*.txt')).read_text(), '영수증')
+        self.assertEqual(next(photos.root.glob('**/ocr/*/*.txt')).read_text(), '영수증')
 
     def test_admin_browse_all_and_filtered(self):
         store = ExplicitMemoryStore(self.path)

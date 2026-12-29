@@ -1,5 +1,5 @@
 """Private original images linked to persistent, owner-scoped OCR memories."""
-import hashlib
+from reliable_layer import memory_layout as layout
 import fcntl
 import json
 import time
@@ -44,12 +44,25 @@ class PhotoMemory:
         self.text_limit, self.upload_limit = text_limit, upload_limit
         if min(result_limit, chunk_bytes, text_limit, upload_limit) <= 0:
             raise ValueError('사진 보관 한도는 양수여야 합니다.')
-        self.root = self.memory_path.parent / (self.memory_path.stem + '_photos')
+        self.root = ExplicitMemoryStore(self.memory_path).root
 
     def path(self, owner, image_id):
         if not re.fullmatch(r'[0-9a-f]{32}\.(jpg|png|gif|webp)', image_id):
             raise ValueError('잘못된 사진 ID입니다.')
-        return self.root / hashlib.sha256(owner.encode()).hexdigest() / image_id
+        user = layout.owner_dir(owner)
+        for folder in layout.folders(self.root):
+            image = folder/'images'/user/image_id
+            if image.exists() or self._meta(image).exists():
+                return image
+        return self.root/'default/images'/user/image_id
+
+    @staticmethod
+    def _meta(image):
+        return layout.asset(image,'metadata').with_name(image.name+'.meta.json')
+
+    def _images(self):
+        for folder in layout.folders(self.root):
+            yield from (folder/'images').glob('*/*')
 
     @contextmanager
     def _guard(self):
@@ -94,7 +107,7 @@ class PhotoMemory:
             self._prune()
             for _,row in self._records():
                 image = self.path(row['owner'],row['image_id'])
-                files = sorted(image.parent.glob(image.name+'.*.txt'))
+                files = sorted(layout.asset(image,'ocr').parent.glob(image.name+'.*.txt'))
                 if any(path.stat().st_size > self.chunk_bytes for path in files):
                     content = b''.join(path.read_bytes() for path in files)
                     offset,index = 0,0
@@ -102,7 +115,7 @@ class PhotoMemory:
                         end = min(offset+self.chunk_bytes,len(content))
                         while end < len(content) and end > offset and content[end] & 0xc0 == 0x80:
                             end -= 1
-                        self._write(image.with_name(image.name+f'.{index:06d}.txt'),content[offset:end])
+                        self._write(layout.asset(image,'ocr').with_name(image.name+f'.{index:06d}.txt'),content[offset:end])
                         offset,index = end,index+1
                     for path in files:
                         if int(path.name.split('.')[-2]) >= index:
@@ -110,6 +123,7 @@ class PhotoMemory:
             return limits
 
     def _write(self, path, content):
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
@@ -122,7 +136,8 @@ class PhotoMemory:
             temporary.unlink(missing_ok=True)
 
     def _records(self):
-        return [(path, json.loads(path.read_text())) for path in self.root.glob('*/*.meta.json')]
+        return [(path, json.loads(path.read_text())) for folder in layout.folders(self.root)
+                for path in (folder/'metadata').glob('*/*.meta.json')]
 
     def _remove(self, record, *, original_only=False):
         path, row = record
@@ -131,7 +146,7 @@ class PhotoMemory:
         image.with_name(image.name+'.active').unlink(missing_ok=True)
         if not original_only:
             ExplicitMemoryStore(self.memory_path).delete(row['owner'], row['memory_id'])
-            for text in image.parent.glob(image.name + '.*.txt'):
+            for text in layout.asset(image,'ocr').parent.glob(image.name + '.*.txt'):
                 text.unlink(missing_ok=True)
             path.unlink(missing_ok=True)
 
@@ -142,7 +157,7 @@ class PhotoMemory:
             record = records.pop(0)
             text_size -= record[1]['text_bytes']
             self._remove(record)
-        images = sorted((path for path in self.root.glob('*/*') if re.fullmatch(r'[0-9a-f]{32}\.(jpg|png|gif|webp)', path.name)), key=lambda path:path.stat().st_mtime)
+        images = sorted((path for path in self._images() if re.fullmatch(r'[0-9a-f]{32}\.(jpg|png|gif|webp)', path.name)), key=lambda path:path.stat().st_mtime)
         size = sum(path.stat().st_size for path in images)
         for path in images:
             if size <= self.upload_limit:
@@ -159,7 +174,7 @@ class PhotoMemory:
             if item['metadata'].get('kind') != 'photo_ocr':
                 continue
             image = self.path(owner,item['metadata']['image_id'])
-            meta = image.with_name(image.name+'.meta.json')
+            meta = self._meta(image)
             if meta.exists():
                 continue
             content = item['content'].encode('utf-8')
@@ -171,7 +186,7 @@ class PhotoMemory:
                     end -= 1
                 if end == offset:
                     raise ValueError('TXT 분할 크기가 UTF-8 문자보다 작습니다.')
-                self._write(image.with_name(image.name+f'.{index:06d}.txt'),content[offset:end])
+                self._write(layout.asset(image,'ocr').with_name(image.name+f'.{index:06d}.txt'),content[offset:end])
                 offset,index = end,index+1
             self._write(meta,json.dumps({'owner':owner,'image_id':image.name,'memory_id':item['id'],
                 'created_at':item['created_at'],'text_bytes':len(content)}).encode())
@@ -188,7 +203,7 @@ class PhotoMemory:
                     self._remove((path, row))
                     return
                 store.erase_ocr(owner, memory_id)
-                for text in image.parent.glob(image.name+'.*.txt'):
+                for text in layout.asset(image,'ocr').parent.glob(image.name+'.*.txt'):
                     text.unlink(missing_ok=True)
                 self._write(path, json.dumps(dict(row, text_bytes=0)).encode())
                 return
@@ -266,7 +281,7 @@ class PhotoMemory:
             self._write(path, content)
             self._write(path.with_name(path.name+'.active'),b'')
             self._prune(protected=path)
-            total = sum(image.stat().st_size for image in self.root.glob('*/*') if re.fullmatch(r'[0-9a-f]{32}\.(jpg|png|gif|webp)',image.name))
+            total = sum(image.stat().st_size for image in self._images() if re.fullmatch(r'[0-9a-f]{32}\.(jpg|png|gif|webp)',image.name))
             if total > self.upload_limit:
                 path.unlink(missing_ok=True)
                 path.with_name(path.name+'.active').unlink(missing_ok=True)
@@ -288,6 +303,12 @@ class PhotoMemory:
                 raise ValueError('사진 OCR 내용이 TXT 전체 보관 한도를 초과합니다.')
             if not image.is_file():
                 raise ValueError('사진 원본이 정리되었습니다. 다시 업로드하세요.')
+            if category:
+                target = layout.register(self.root,category)/'images'/layout.owner_dir(owner)/image_id
+                target.parent.mkdir(exist_ok=True,mode=0o700)
+                image.replace(target)
+                image.with_name(image.name+'.active').replace(target.with_name(image.name+'.active'))
+                image = target
             memory_id = None
             try:
                 offset, index = 0, 0
@@ -297,10 +318,10 @@ class PhotoMemory:
                         end -= 1
                     if end == offset:
                         raise ValueError('TXT 분할 크기가 UTF-8 문자보다 작습니다.')
-                    self._write(image.with_name(image.name+f'.{index:06d}.txt'), content[offset:end])
+                    self._write(layout.asset(image,'ocr').with_name(image.name+f'.{index:06d}.txt'), content[offset:end])
                     offset, index = end, index+1
                 memory_id = ExplicitMemoryStore(self.memory_path).remember(owner, text, metadata)
-                self._write(image.with_name(image.name+'.meta.json'), json.dumps({
+                self._write(self._meta(image), json.dumps({
                     'owner':owner, 'image_id':image_id, 'memory_id':memory_id,
                     'created_at':time.time(), 'text_bytes':len(content)},ensure_ascii=False).encode())
                 image.with_name(image.name+'.active').unlink(missing_ok=True)
@@ -309,9 +330,9 @@ class PhotoMemory:
             except Exception:
                 if memory_id:
                     ExplicitMemoryStore(self.memory_path).delete(owner,memory_id)
-                for path in image.parent.glob(image.name+'.*.txt'):
+                for path in layout.asset(image,'ocr').parent.glob(image.name+'.*.txt'):
                     path.unlink(missing_ok=True)
-                image.with_name(image.name+'.meta.json').unlink(missing_ok=True)
+                self._meta(image).unlink(missing_ok=True)
                 raise
 
     def search(self, owner, query):

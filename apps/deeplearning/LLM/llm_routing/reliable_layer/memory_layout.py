@@ -1,0 +1,194 @@
+"""Physical category catalog and one-time conversion of the flat memory store."""
+import fcntl
+import hashlib
+import json
+import re
+import shutil
+import sqlite3
+import tempfile
+import unicodedata
+import uuid
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+RESERVED = {'default', 'settings.json', 'index.sqlite3', 'images', 'ocr', 'metadata',
+            'memory.sqlite3', 'limits.json', 'deletions.json'}
+
+
+def root_for(source):
+    source = Path(source).resolve()
+    return source.parent / ('memory' if source.name in ('explicit_memory.sqlite3', 'memory.sqlite3')
+                            else source.name + '.memory')
+
+
+def owner_dir(owner):
+    return hashlib.sha256(owner.encode()).hexdigest()
+
+
+def directory(root, parts):
+    if not parts:
+        if (root/'default').is_symlink():
+            raise ValueError('잘못된 기본 분류 경로입니다.')
+        return root / 'default'
+    if not isinstance(parts, list) or len(parts) > 2:
+        raise ValueError('분류는 두 단계까지 지원합니다.')
+    target = root
+    for part in parts:
+        if not isinstance(part, str) or not part or len(part)>64 or re.search(r'[\s/\\\x00-\x1f]', part) or part in ('.','..'):
+            raise ValueError('잘못된 분류 이름입니다.')
+        name = unicodedata.normalize('NFC', part)
+        if name.casefold() in RESERVED or name.startswith(('.', '~')) or name.casefold().startswith(('memory.', 'index.sqlite3-')):
+            name = '~' + hashlib.sha256(part.encode()).hexdigest()
+        target /= name
+        if target.is_symlink():
+            raise ValueError('분류 경로에 심볼릭 링크를 사용할 수 없습니다.')
+    return target
+
+
+def register(root, parts):
+    folder = directory(root, parts)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if (folder/'memory.sqlite3').is_symlink():
+        raise ValueError('잘못된 기억 DB 경로입니다.')
+    for kind in ('images', 'ocr', 'metadata'):
+        path = folder / kind
+        if path.is_symlink():
+            raise ValueError('잘못된 기억 저장 경로입니다.')
+        path.mkdir(exist_ok=True, mode=0o700)
+    with closing(sqlite3.connect(root/'index.sqlite3')) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS categories (category TEXT PRIMARY KEY, directory TEXT UNIQUE NOT NULL)')
+        label = '/'.join(parts or [])
+        relative = folder.relative_to(root).as_posix()
+        # Case-insensitive filesystems may resolve differently spelled labels
+        # to one database. Reject aliases rather than reading a shard twice.
+        for other, name in db.execute('SELECT category,directory FROM categories'):
+            if other != label and name.casefold() == relative.casefold() and folder.samefile(root/name):
+                raise ValueError('동일한 분류 디렉터리가 이미 있습니다.')
+        db.execute('INSERT OR IGNORE INTO categories VALUES (?,?)', (label, relative))
+        if db.execute('SELECT category FROM categories WHERE directory=?', (relative,)).fetchone() != (label,):
+            raise ValueError('동일한 분류 디렉터리가 이미 있습니다.')
+    return folder
+
+
+def folders(root):
+    with closing(sqlite3.connect(root/'index.sqlite3')) as db:
+        rows = db.execute('SELECT category FROM categories ORDER BY category').fetchall()
+    return [directory(root, label.split('/') if label else []) for label, in rows]
+
+
+def asset(image, kind):
+    return image.parents[2] / kind / image.parent.name / image.name
+
+
+def copy_photos(store, photos):
+    if not photos.exists():
+        return
+    targets = {}
+    for owner, _, doc in store._documents('memory'):
+        meta = doc['metadata']
+        if meta.get('kind') == 'photo_ocr':
+            targets[owner_dir(owner),meta['image_id']] = directory(store.root, meta.get('category_path'))
+    for path in photos.glob('*/*'):
+        if not path.is_file() or not re.fullmatch('[a-f0-9]{64}', path.parent.name):
+            continue
+        ident = '.'.join(path.name.split('.')[:2])
+        folder = targets.get((path.parent.name,ident), store.root/'default')
+        kind = 'ocr' if path.suffix == '.txt' else 'metadata' if path.name.endswith('.meta.json') else 'images'
+        target = folder / kind / path.parent.name / path.name
+        target.parent.mkdir(exist_ok=True, mode=0o700)
+        shutil.copy2(path, target)
+    for name in ('limits.json','deletions.json'):
+        if (photos/name).exists():
+            shutil.copy2(photos/name,store.root/name)
+
+
+@contextmanager
+def prepare(store, source):
+    root = root_for(source)
+    source.parent.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise ValueError('잘못된 기억 저장 위치입니다.')
+    with source.with_name(source.name+'.lock').open('a+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store.root = root
+        store.path = root/'default/memory.sqlite3'
+        if root.exists():
+            if (not (root/'index.sqlite3').is_file() or not store.path.is_file()
+                    or not (root/'settings.json').is_file() or (root/'default').is_symlink()):
+                raise ValueError(f'기억 저장소 구조를 확인하세요: {root}')
+            yield
+            return
+        pattern = re.compile(re.escape(source.stem) + r'(?:\.category-[a-f0-9]{64})?(?:\.part-\d{6,})?' + re.escape(source.suffix))
+        old = sorted(p for p in source.parent.iterdir() if pattern.fullmatch(p.name))
+        photos = source.with_name(source.stem+'_photos')
+        limits = source.with_name(source.name+'.limits.json')
+        stage = Path(tempfile.mkdtemp(dir=root.parent, prefix='.'+root.name+'-'))
+        try:
+            store.root = stage
+            store.path = register(stage, [])/'memory.sqlite3'
+            (stage/'settings.json').write_text('{"categories": {}}')
+            if limits.exists():
+                shutil.copy2(limits,store.path.with_name('memory.sqlite3.limits.json'))
+            # Preserve shard numbers and business_cards tables for already
+            # categorized files. Resolve their old hash from the stored payload.
+            groups = {}
+            for path in old:
+                suffix = path.stem[len(source.stem):] + '.sqlite3'
+                group = re.match(r'\.category-[a-f0-9]{64}',suffix)
+                if group:
+                    tempdir = stage/group[0]
+                    tempdir.mkdir(exist_ok=True)
+                    dest = tempdir/('memory'+suffix[group.end():])
+                    groups.setdefault(group[0], []).append(dest)
+                else:
+                    dest = store.path.with_name('memory'+suffix)
+                if path.stat().st_size:
+                    with closing(sqlite3.connect(path)) as src, closing(sqlite3.connect(dest)) as db:
+                        src.backup(db)
+                        if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
+                            raise ValueError(f'기억 DB 무결성 검사 실패: {path}')
+                        db.execute('PRAGMA user_version=0')
+                else:
+                    dest.touch()
+            for group, paths in groups.items():
+                docs = store._documents('memory', paths=paths, strict=True)
+                if not docs:
+                    # Empty categories have no recoverable label. Keep the
+                    # original placeholders in the backup.
+                    if any(p.stat().st_size for p in paths):
+                        raise ValueError('분류가 없는 기존 기억 DB입니다.')
+                    shutil.rmtree(stage/group)
+                    continue
+                parts = docs[0][2]['metadata'].get('category_path')
+                if not parts or any(doc['metadata'].get('category_path') != parts for _,_,doc in docs):
+                    raise ValueError('기존 분류 DB의 분류 정보가 일치하지 않습니다.')
+                folder = register(stage,parts)
+                for path in paths:
+                    if (folder/path.name).exists():
+                        raise ValueError('기존 분류 DB의 파일 이름이 중복됩니다.')
+                    path.rename(folder/path.name)
+                (stage/group).rmdir()
+            yield
+            store._documents('memory', strict=True)
+            copy_photos(store, photos)
+            for path in store.files():
+                if path.stat().st_size:
+                    with closing(sqlite3.connect(path)) as db:
+                        if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
+                            raise ValueError('이전한 기억 DB 무결성 검사 실패')
+            originals = old + [p for p in (photos,limits) if p.exists()]
+            originals += [p.with_name(p.name+ext) for p in old for ext in ('-wal','-shm','-journal') if p.with_name(p.name+ext).exists()]
+            if originals:
+                backup = root.with_name(root.name+'.backup-'+uuid.uuid4().hex)
+                backup.mkdir(mode=0o700)
+                for path in originals:
+                    if path.is_dir():
+                        shutil.copytree(path,backup/path.name)
+                    else:
+                        shutil.copy2(path,backup/path.name)
+            stage.rename(root)
+            store.root = root
+            store.path = root/'default/memory.sqlite3'
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
