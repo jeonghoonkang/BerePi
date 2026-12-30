@@ -188,7 +188,7 @@ function showBackupPath() {
 }
 function setBackupBusy(busy) {
   backupBusy = busy;
-  for (const key of ['create','refresh','choice','password']) backupField(key).disabled = busy;
+  for (const key of ['create','refresh','choice','password','upload_file','upload_password','upload_restore']) backupField(key).disabled = busy;
   showBackupPath();
 }
 async function refreshBackupChoices(selected='') {
@@ -251,5 +251,38 @@ async function changeMemoryBackup(action) {
     try { await refreshBackupChoices(restore || deleting ? '' : result.backup.id); }
     catch (e) { status.textContent += ' · 목록 갱신 실패 '+e.message; }
   } catch (e) { status.textContent = e.message; }
+  finally { setBackupBusy(false); }
+}
+
+async function uploadMemoryBackup() {
+  if (backupBusy) return;
+  const file = backupField('upload_file').files[0];
+  const password = backupField('upload_password').value;
+  if (!file) { backupField('upload_file').reportValidity(); return; }
+  if (!password) { backupField('upload_password').reportValidity(); return; }
+  backupField('upload_password').value = '';
+  const status = backupField('status');
+  if (!file.name.toLowerCase().endsWith('.zip') || !file.size || file.size > 2 * 1024**3) {
+    status.textContent = '비어 있지 않은 2 GiB 이하의 백업 ZIP을 선택하세요.';
+    return;
+  }
+  if (!window.confirm(`다운로드한 백업 ZIP으로 모든 사용자의 기억을 교체할까요?\n${file.name}\n현재 DB는 검증 후 교체 직전에 자동 백업됩니다.`)) return;
+  setBackupBusy(true);
+  status.textContent = 'ZIP 업로드·검증·자동 백업·복원 중… 창을 닫지 마세요.';
+  try {
+    const result = await api('/api/memory-backups/upload-restore', {
+      method:'POST', headers:{'Content-Type':'application/zip',
+        'X-Memory-Restore-Password':encodeURIComponent(password), 'X-Memory-Restore-Confirmed':'true'},
+      body:file});
+    status.textContent = 'ZIP 복원 완료. 복원 전 자동 백업 경로 '+result.backup.path;
+    backupField('upload_file').value = '';
+    loadDbHistory(1);
+    loadStorageLimits('memory');
+    loadCategoryLimits();
+    loadPhotoLimits();
+    browseMemories(true);
+    try { await refreshBackupChoices(result.backup.id); }
+    catch (error) { status.textContent += ' · 백업 목록 갱신 실패 '+error.message; }
+  } catch (error) { status.textContent = 'ZIP 복원 실패 · '+error.message; }
   finally { setBackupBusy(false); }
 }

@@ -19,6 +19,7 @@ import sqlite3
 import sys
 import ssl
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -3730,6 +3731,12 @@ INDEX_HTML = """<!doctype html>
         </div>
       </form>
       <p role="status" id="backup_status"></p>
+      <form onsubmit="event.preventDefault();uploadMemoryBackup()">
+        <label>다운로드한 백업 ZIP<input id="backup_upload_file" type="file" accept=".zip,application/zip" required></label>
+        <label>복원 확인용 접속 메인 암호<input id="backup_upload_password" type="password" autocomplete="current-password" required></label>
+        <button id="backup_upload_restore" type="submit">ZIP 업로드·복원</button>
+        <small>최대 ZIP 2 GiB / 압축 해제 20 GiB. 검증 후 현재 DB를 자동 백업하고 모든 기억을 교체합니다.</small>
+      </form>
     </div>
     <div class="panel">
       <div class="test-toolbar">
@@ -6534,8 +6541,54 @@ class RoutingHandler(BaseHTTPRequestHandler):
         )
         self.end_headers()
 
+    def restore_uploaded_memory_backup(self) -> None:
+        self.close_connection = True
+        if not self.require_auth():
+            return
+        origin = self.headers.get('Origin')
+        if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
+            self.write_json({'ok':False,'error':'허용되지 않은 요청 출처입니다.'},403)
+            return
+        password = urllib.parse.unquote(self.headers.get('X-Memory-Restore-Password', ''))
+        if len(password) > 4096 or not valid_admin_password(password):
+            self.write_json({'ok':False,'error':'접속 메인 암호가 올바르지 않습니다.'},403)
+            return
+        if self.headers.get('X-Memory-Restore-Confirmed') != 'true':
+            raise ValueError('전체 기억 복원을 먼저 확인하세요.')
+        length = int(self.headers.get('Content-Length') or 0)
+        if self.headers.get('Transfer-Encoding') or not 0 < length <= memory_backups.MAX_UPLOAD_BYTES:
+            self.write_json({'ok':False,'error':'ZIP 업로드는 Content-Length가 필요하며 최대 2 GiB입니다.'},413)
+            return
+        if self.headers.get_content_type() not in ('application/zip', 'application/octet-stream'):
+            raise ValueError('백업 ZIP 파일을 업로드하세요.')
+        parent = MEMORY_DB_PATH.resolve().parent
+        previous_timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(120)
+            with tempfile.TemporaryDirectory(dir=parent, prefix='.memory-upload-') as temporary:
+                archive_path = Path(temporary) / 'backup.zip'
+                with archive_path.open('xb') as upload:
+                    os.chmod(archive_path, 0o600)
+                    remaining = length
+                    while remaining:
+                        block = self.rfile.read(min(1024**2, remaining))
+                        if not block:
+                            raise ValueError('ZIP 업로드가 끝나기 전에 연결이 종료되었습니다.')
+                        upload.write(block)
+                        remaining -= len(block)
+                try:
+                    backup = memory_backups.restore_uploaded(MEMORY_DB_PATH, archive_path)
+                except (sqlite3.Error, KeyError, TypeError) as exc:
+                    raise ValueError('백업 ZIP 형식 또는 DB 무결성을 확인하세요.') from exc
+            self.write_json({'ok':True,'backup':backup})
+        finally:
+            self.connection.settimeout(previous_timeout)
+
     def do_POST(self) -> None:
         try:
+            if urllib.parse.urlparse(self.path).path == '/api/memory-backups/upload-restore':
+                self.restore_uploaded_memory_backup()
+                return
             if urllib.parse.urlparse(self.path).path == "/api/documents/resolve":
                 if not self.require_auth(): return
                 if int(self.headers.get('Content-Length') or 0)>65536:

@@ -120,3 +120,45 @@ test('backup selector requires confirmation and clears the restore password',asy
  assert.ok(h.element('backup_delete').disabled);
  assert.ok(h.element('backup_download').disabled);
 });
+
+test('uploaded ZIP restore sends binary only after password and confirmation',async()=>{
+ const h=setup(), file={name:'memory.zip',size:1024};
+ h.element('backup_upload_file').files=[file];
+ h.element('backup_upload_password').value='한글 password';
+ h.context.window={confirm:()=>false};
+ await h.context.uploadMemoryBackup();
+ assert.equal(h.calls.length,0);
+ assert.equal(h.element('backup_upload_password').value,'');
+ h.element('backup_upload_password').value='한글 password';
+ h.context.window.confirm=()=>true;
+ let request;
+ h.context.api=async(url,options)=>{
+   request={url,options};
+   return {backup:{id:'auto',path:'/automatic'}};
+ };
+ for(const name of ['loadDbHistory','loadStorageLimits','loadCategoryLimits','loadPhotoLimits','browseMemories','refreshBackupChoices']) h.context[name]=async()=>{};
+ await h.context.uploadMemoryBackup();
+ assert.equal(request.url,'/api/memory-backups/upload-restore');
+ assert.equal(request.options.body,file);
+ assert.equal(request.options.headers['X-Memory-Restore-Password'],encodeURIComponent('한글 password'));
+ assert.equal(request.options.headers['X-Memory-Restore-Confirmed'],'true');
+ assert.equal(h.element('backup_upload_password').value,'');
+ assert.match(h.element('backup_status').textContent,/자동 백업/);
+ assert.equal(h.element('backup_upload_restore').disabled,false);
+});
+
+test('uploaded ZIP restore reports rejection and unlocks inputs',async()=>{
+ const h=setup();
+ h.context.window={confirm:()=>true};
+ h.element('backup_upload_file').files=[{name:'wrong.txt',size:100}];
+ h.element('backup_upload_password').value='secret';
+ await h.context.uploadMemoryBackup();
+ assert.equal(h.calls.length,0);
+ h.element('backup_upload_file').files=[{name:'backup.zip',size:100}];
+ h.element('backup_upload_password').value='secret';
+ h.setFailure(true);
+ await h.context.uploadMemoryBackup();
+ assert.match(h.element('backup_status').textContent,/복원 실패/);
+ assert.equal(h.element('backup_upload_file').disabled,false);
+ assert.equal(h.element('backup_upload_password').value,'');
+});

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -13,10 +14,14 @@ import uuid
 import zipfile
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import memory_layout as layout, memory_startup, memory_versions
 from .memory import ExplicitMemoryStore
+
+MAX_UPLOAD_BYTES = 2 * 1024**3
+MAX_EXPANDED_BYTES = 20 * 1024**3
+MAX_ARCHIVE_ENTRIES = 100000
 
 
 def _exchange(current, staged):
@@ -163,10 +168,68 @@ def delete(source, identifier):
         return row
 
 
-def restore(source, identifier):
+def restore_uploaded(source, archive_path):
+    """Validate a downloaded ZIP in isolation, then use the normal restore path."""
     source = Path(source).resolve()
     root = layout.root_for(source)
-    selected = _selected_path(source, identifier)
+    if Path(archive_path).stat().st_size > MAX_UPLOAD_BYTES:
+        raise ValueError('업로드 ZIP은 최대 2 GiB까지 지원합니다.')
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix='.upload-restore-') as tmp:
+        tmp = Path(tmp)
+        try:
+            with zipfile.ZipFile(archive_path) as archive:
+                entries = archive.infolist()
+                if not entries or len(entries) > MAX_ARCHIVE_ENTRIES:
+                    raise ValueError('ZIP 항목 수가 비어 있거나 허용 한도를 초과합니다.')
+                seen, top, expanded = set(), set(), 0
+                for entry in entries:
+                    name = entry.filename.rstrip('/')
+                    parts = PurePosixPath(name).parts
+                    if (not name or entry.filename.startswith('/') or '\\' in name or ':' in name
+                            or any(part in ('', '.', '..') for part in name.split('/'))
+                            or name in seen or entry.flag_bits & 1):
+                        raise ValueError('ZIP에 중복·암호화 또는 안전하지 않은 경로가 있습니다.')
+                    mode = stat.S_IFMT(entry.external_attr >> 16)
+                    if mode not in (0, stat.S_IFREG, stat.S_IFDIR) or (mode == stat.S_IFDIR and not entry.is_dir()):
+                        raise ValueError('ZIP의 링크·특수 파일은 복원할 수 없습니다.')
+                    seen.add(name)
+                    top.add(parts[0])
+                    expanded += entry.file_size
+                    if expanded > MAX_EXPANDED_BYTES:
+                        raise ValueError('ZIP 압축 해제 크기가 최대 20 GiB를 초과합니다.')
+                if len(top) != 1 or not re.fullmatch(re.escape(root.name)+r'\.backup-[0-9a-f]{32}', next(iter(top))):
+                    raise ValueError('기억 관리에서 다운로드한 백업 ZIP을 선택하세요.')
+                if expanded * 2 + 64 * 1024**2 > shutil.disk_usage(root.parent).free:
+                    raise ValueError('ZIP 검증·복원을 위한 여유 공간이 부족합니다.')
+                actual = 0
+                for entry in entries:
+                    dest = tmp.joinpath(*PurePosixPath(entry.filename).parts)
+                    if entry.is_dir():
+                        dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    with archive.open(entry) as src, dest.open('xb') as out:
+                        os.chmod(dest, 0o600)
+                        written = 0
+                        for block in iter(lambda: src.read(1024**2), b''):
+                            written += len(block)
+                            actual += len(block)
+                            if written > entry.file_size or actual > MAX_EXPANDED_BYTES:
+                                raise ValueError('ZIP 압축 해제 크기가 올바르지 않습니다.')
+                            out.write(block)
+                selected = tmp / next(iter(top))
+                return _restore_from(source, selected, 'uploaded:'+selected.name)
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as exc:
+            raise ValueError('ZIP 파일이 손상되었거나 지원하지 않는 형식입니다.') from exc
+
+
+def restore(source, identifier):
+    return _restore_from(source, _selected_path(source, identifier), identifier)
+
+
+def _restore_from(source, selected, identifier):
+    source = Path(source).resolve()
+    root = layout.root_for(source)
     with layout.storage_lock(source,exclusive=True), tempfile.TemporaryDirectory(
             dir=root.parent,prefix='.restore-',ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
