@@ -1587,6 +1587,36 @@ GPU 표시는 라우터 선택 설정 기준입니다. 모델 서버가 자동 �
 
 ### 구형 DB 백업·복원 CLI (util)
 
+#### Git clone 없이 curl로 CLI 받기
+
+`util/download_legacy_db_tools.sh`가 CLI 세 파일과 필수 `reliable_layer` 모듈·README를 함께 받습니다. CLI Python 파일 하나만 다운로드하면 공통 모듈이 없어 실행되지 않으므로 이 스크립트를 사용하세요. Linux/macOS의 Bash, curl, Python 3.10 이상이 필요하며 Git·pip 설치는 필요하지 않습니다.
+
+```bash
+mkdir -p "$HOME/llm-db-tool-download"
+cd "$HOME/llm-db-tool-download"
+
+curl --fail --show-error --location --retry 3 \
+  'https://raw.githubusercontent.com/jeonghoonkang/BerePi/master/apps/deeplearning/LLM/llm_routing/util/download_legacy_db_tools.sh' \
+  --output download_legacy_db_tools.sh
+
+bash download_legacy_db_tools.sh --dest "$HOME/llm-memory-tools"
+
+python3 "$HOME/llm-memory-tools/util/backup_legacy_db.py" --help
+python3 "$HOME/llm-memory-tools/util/restore_legacy_db.py" --help
+python3 "$HOME/llm-memory-tools/util/migrate_legacy_backup.py" --help
+```
+
+기본은 `master`이며 GitHub API로 커밋 SHA를 조회한 뒤 모든 파일을 그 커밋에서 받습니다. 브랜치·태그·40자리 커밋 SHA를 `--ref`로 지정할 수도 있습니다. 지정한 버전에는 CLI 및 공통 모듈이 있어야 합니다. 설치 경로가 이미 있으면 중단하므로 다시 받을 때는 `--dest "$HOME/llm-memory-tools-v2"`처럼 새 경로를 지정하세요. 다운로드 파일 목록·커밋은 설치 폴더의 `DOWNLOAD_INFO.json`에 기록됩니다. 스크립트는 Python 문법만 검사하고 다운로드한 DB 명령을 자동 실행하지 않습니다. GitHub API 접근 제한 또는 다운로드 오류가 나면 설치하지 않고 중단합니다.
+
+저장소가 이미 있다면 다음처럼 바로 실행할 수도 있습니다.
+
+```bash
+cd ~/devel_opment/BerePi/apps/deeplearning/LLM/llm_routing
+bash util/download_legacy_db_tools.sh --dest "$HOME/llm-memory-tools"
+```
+
+다운로드가 끝나면 아래 CLI 예제의 `python3 util/...` 대신 `python3 "$HOME/llm-memory-tools/util/..."` 경로를 사용하세요. DB와 ZIP 경로는 실제 서버 위치로 지정하고, 작업 전에 해당 DB를 사용하는 서버를 종료해야 합니다.
+
 세 실행 파일은 `apps/deeplearning/LLM/llm_routing/util/`에 있습니다. Linux/macOS에서 Python 3.10 이상으로 사용하며 외부 Python 패키지는 필요하지 않습니다. CLI는 웹 로그인 대신 로컬 파일 권한으로 동작합니다. 실행 전 해당 DB를 사용하는 구형 서버·현재 라우터·사진 OCR 작업을 모두 종료하세요. `--server-stopped`는 종료 여부를 사용자가 확인했다는 표시이며 DB·파일 잠금도 확인합니다. 복원에는 `--yes`도 필요합니다.
 
 지원하는 구형 원본은 `explicit_memories` 테이블 또는 분할 `memory_documents` 구조의 SQLite입니다. `--source`와 같은 이름 계열의 `.part-*`, `.category-*` 분할 DB, `*_photos/` 사진·OCR·메타데이터와 `.limits.json`을 함께 처리합니다. 파일명은 원래 DB 이름을 유지해야 합니다. 임의의 SQL 덤프나 다른 프로그램 DB는 지원하지 않습니다.
@@ -1626,3 +1656,53 @@ python3 util/migrate_legacy_backup.py \
 ZIP 검증 후 임시 사본을 현재의 분류별 `memory/` 구조로 변환합니다. 대상의 현재 상태는 일반 복원과 동일하게 `memory.backup-<고유값>/`에 자동 백업한 뒤 교체합니다. 신규 대상이면 빈 저장소를 생성하고, 기존 구형 대상이면 먼저 안전한 자동 이전 절차로 보존합니다. 원본 ZIP과 원본 구형 DB는 변경하지 않습니다. 두 복원 CLI는 위 1번에서 생성한 ZIP 및 기존 웹의 **구형 DB 이전 백업**에서 다운로드한 ZIP을 지원합니다. 새 규격 백업을 구형 규격으로 역변환하지는 않습니다.
 
 출력은 생성 시각·건수·자동 백업 경로 등을 포함한 JSON이며 실패 시 종료 코드 1입니다. 각 파일의 `--help`로 옵션을 확인할 수 있습니다. 충분한 여유 공간을 준비하세요. CLI는 서버의 데이터 디렉터리에 직접 접근하므로 신뢰할 수 있는 로컬 관리자만 실행해야 합니다.
+
+#### tinyos 계정의 실제 저장소 경로로 실행하는 예
+
+먼저 DB를 사용하는 LLM Routing·구형 서버·OCR 작업을 종료하세요. `--server-stopped` 옵션이 서버를 자동으로 종료해 주지는 않습니다. 아래 예시는 같은 Bash 세션에서 순서대로 실행합니다.
+
+```bash
+ROUTING_DIR="$HOME/devel_opment/BerePi/apps/deeplearning/LLM/llm_routing"
+LEGACY_DB="${LLM_ROUTING_MEMORY_DB:-$ROUTING_DIR/reliable_layer/data/explicit_memory.sqlite3}"
+BACKUP_ZIP="$HOME/llm-memory-backups/legacy-memory-$(date +%Y%m%d_%H%M%S).zip"
+
+cd "$ROUTING_DIR"
+mkdir -p "$HOME/llm-memory-backups"
+```
+
+`LLM_ROUTING_MEMORY_DB` 환경 변수가 현재 셸에 설정되어 있으면 그 값을 사용하고, 없으면 라우터 기본 경로를 사용합니다. systemd 등 별도 실행 환경에서 DB 경로를 지정했다면 `LEGACY_DB`를 그 경로로 직접 바꾸세요. 이 경로의 **구형 SQLite 파일이 실제로 있어야** 1번을 실행할 수 있습니다.
+
+**1) 구형 DB 백업 ZIP 생성**
+
+```bash
+python3 util/backup_legacy_db.py \
+  --source "$LEGACY_DB" \
+  --output "$BACKUP_ZIP" \
+  --server-stopped
+```
+
+결과 JSON의 `backup`, `created`, `memory_count`를 확인하세요. 이미 새 규격으로 운영 중인 경우 남아 있는 구형 파일만 백업하며, 현재 새 DB 전체 백업은 웹에서 실행해야 합니다.
+
+**2) 위 ZIP을 별도 디렉터리에 구형 규격으로 복원**
+
+```bash
+python3 util/restore_legacy_db.py \
+  --backup "$BACKUP_ZIP" \
+  --source "$HOME/llm-memory-restored-old/$(basename "$LEGACY_DB")" \
+  --server-stopped --yes
+```
+
+원본 저장소 대신 별도의 구형 DB 전용 디렉터리에 복원합니다. 이 대상에 기존 구형 DB가 있으면 자동 백업 ZIP을 만든 뒤 교체합니다.
+
+**3) 위 ZIP을 현재 라우터 DB 경로에 새 규격으로 복원**
+
+```bash
+python3 util/migrate_legacy_backup.py \
+  --backup "$BACKUP_ZIP" \
+  --source "$LEGACY_DB" \
+  --server-stopped --yes
+```
+
+3번은 현재 라우터의 기억을 실제로 교체합니다. 결과 JSON의 `automatic_backup` 경로를 보관하세요. 먼저 시험만 하려면 3번의 `--source`를 `"$HOME/llm-memory-restored-new/$(basename "$LEGACY_DB")"`로 바꾸면 됩니다. 검증 후 운영 DB에 적용하고 LLM Routing을 다시 시작하세요.
+
+이미 보관한 ZIP을 사용한다면 위 준비 단계의 `BACKUP_ZIP`을 해당 파일의 절대 경로로 지정하고 1번을 건너뛰세요. ZIP 내부 원본 DB 이름과 복원 대상 DB의 파일명은 같아야 합니다.
