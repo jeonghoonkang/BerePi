@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -177,6 +178,64 @@ def check_capacity(source, old, photos, limits):
     return required
 
 
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024**2), b''):
+            digest.update(block)
+    return digest.digest()
+
+
+def backup_before_migration(root, old, photos, limits):
+    originals = old + [path for path in (photos, limits) if path.exists()]
+    originals += [path.with_name(path.name+ext) for path in old for ext in ('-wal','-shm','-journal')
+                  if path.with_name(path.name+ext).exists()]
+    if not originals:
+        return None, None
+    backup = root.with_name(root.name+'.backup-'+uuid.uuid4().hex)
+    entry = memory_versions.entry_data('migration', backup.name)
+    # Publish only a complete, checked backup. No migration stage exists yet.
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix='.pre-migration-backup-') as temporary:
+        staged = Path(temporary)/'backup'
+        staged.mkdir(mode=0o700)
+        for path in originals:
+            files = [path] if not path.is_dir() else [path, *path.rglob('*')]
+            if any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in files):
+                raise ValueError('구형 백업에 링크 또는 특수 파일을 포함할 수 없습니다.')
+            if path.is_dir():
+                shutil.copytree(path,staged/path.name)
+            else:
+                shutil.copy2(path,staged/path.name)
+            for original in files:
+                if original.is_file():
+                    relative = original.relative_to(path.parent)
+                    if _file_digest(original) != _file_digest(staged/relative):
+                        raise ValueError('구형 DB 백업 사본 검증에 실패했습니다. 이전을 시작하지 않습니다.')
+        memory_versions.write_backup_info(staged, entry)
+        for path in staged.rglob('*'):
+            if os.name == 'posix' and path.is_file():
+                with path.open('rb') as stream:
+                    os.fsync(stream.fileno())
+        if os.name == 'posix':
+            directories = sorted((path for path in staged.rglob('*') if path.is_dir()),
+                                 key=lambda path: len(path.parts), reverse=True)
+            for directory_path in [*directories, staged]:
+                descriptor = os.open(directory_path, os.O_RDONLY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+        staged.rename(backup)
+        if os.name == 'posix':
+            for directory_path in (backup, root.parent):
+                descriptor = os.open(directory_path, os.O_RDONLY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+    return backup, entry
+
+
 @contextmanager
 def prepare(store, source):
     root = root_for(source)
@@ -216,6 +275,9 @@ def prepare(store, source):
                 except sqlite3.OperationalError as exc:
                     raise ValueError(f'기존 DB 쓰기 잠금 확보 실패: {path} ({exc})') from exc
         snapshot = source_snapshot(source)
+        backup, backup_entry = backup_before_migration(root, old, photos, limits)
+        if snapshot != source_snapshot(source):
+            raise ValueError('백업 도중 구형 데이터가 변경되어 이전을 시작하지 않습니다.')
         stage = Path(tempfile.mkdtemp(dir=root.parent, prefix='.'+root.name+'-'))
         try:
             store.root = stage
@@ -274,23 +336,10 @@ def prepare(store, source):
                     with closing(sqlite3.connect(path)) as db:
                         if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
                             raise ValueError('이전한 기억 DB 무결성 검사 실패')
-            originals = old + [p for p in (photos,limits) if p.exists()]
-            originals += [p.with_name(p.name+ext) for p in old for ext in ('-wal','-shm','-journal') if p.with_name(p.name+ext).exists()]
-            backup = None
-            if originals:
-                backup = root.with_name(root.name+'.backup-'+uuid.uuid4().hex)
-                backup.mkdir(mode=0o700)
-                for path in originals:
-                    if path.is_dir():
-                        shutil.copytree(path,backup/path.name)
-                    else:
-                        shutil.copy2(path,backup/path.name)
             if snapshot != source_snapshot(source):
                 raise ValueError('이전 도중 구형 데이터가 변경되어 전환을 중단했습니다.')
             version = memory_versions.record(stage, 'migration' if backup else 'create',
-                                             backup.name if backup else None)
-            if backup:
-                memory_versions.write_backup_info(backup, version)
+                                             backup.name if backup else None, entry=backup_entry)
             (stage/'migration.json').write_text(json.dumps({
                 'version': memory_versions.LAYOUT_VERSION, 'legacy': snapshot, 'backup': backup.name if backup else None,
             }, ensure_ascii=False))

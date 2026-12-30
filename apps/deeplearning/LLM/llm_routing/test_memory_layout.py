@@ -9,11 +9,83 @@ from unittest.mock import patch
 from photo_memory import PhotoMemory
 from reliable_layer.memory import ExplicitMemoryStore
 from reliable_layer.memory_layout import owner_dir
+from reliable_layer import memory_layout as layout, memory_versions
 
 IMAGE = b'\xff\xd8\xfforiginal'
 
 
 class MemoryLayoutTests(unittest.TestCase):
+    def make_single_legacy(self):
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.execute('CREATE TABLE explicit_memories(id,user_id,content,metadata_json,created_at,updated_at)')
+            db.execute("INSERT INTO explicit_memories VALUES('m','owner','기존 원문','{}',1,2)")
+
+    def test_legacy_backup_is_complete_before_first_migration_operation(self):
+        self.make_single_legacy()
+        original = self.source.read_bytes()
+        register = layout.register
+        observed = []
+        def checked_register(root, parts):
+            backups = list(self.base.glob('memory.backup-*'))
+            self.assertEqual(len(backups),1)
+            backup = backups[0]
+            self.assertEqual((backup/self.source.name).read_bytes(),original)
+            self.assertTrue((backup/'migration-code.json').is_file())
+            self.assertFalse(self.root.exists())
+            observed.append(backup)
+            return register(root,parts)
+        with patch.object(layout,'register',side_effect=checked_register):
+            store = ExplicitMemoryStore(self.source)
+        self.assertTrue(observed)
+        self.assertEqual(store.list_for_user('owner')[0]['content'],'기존 원문')
+        self.assertEqual(self.source.read_bytes(),original)
+        self.assertEqual(json.loads((observed[0]/'migration-code.json').read_text()),
+                         {key:value for key,value in memory_versions.history(self.root)[0].items() if key!='id'})
+
+    def test_backup_copy_or_metadata_failure_never_starts_migration(self):
+        self.make_single_legacy()
+        original = self.source.read_bytes()
+        for target in ('copy2','write_backup_info'):
+            with self.subTest(target=target):
+                module = layout.shutil if target=='copy2' else memory_versions
+                with patch.object(module,target,side_effect=OSError('backup failed')), \
+                     patch.object(layout,'register') as register, \
+                     patch.object(ExplicitMemoryStore,'_migrate_legacy') as migrate:
+                    with self.assertRaises(OSError):
+                        ExplicitMemoryStore(self.source)
+                    register.assert_not_called()
+                    migrate.assert_not_called()
+                self.assertFalse(self.root.exists())
+                self.assertEqual(list(self.base.glob('memory.backup-*')),[])
+                self.assertEqual(list(self.base.glob('.pre-migration-backup-*')),[])
+                self.assertEqual(self.source.read_bytes(),original)
+
+    def test_migration_failure_retains_the_completed_pre_migration_backup(self):
+        self.make_single_legacy()
+        original = self.source.read_bytes()
+        with patch.object(layout,'register',side_effect=ValueError('migration failed')):
+            with self.assertRaises(ValueError):
+                ExplicitMemoryStore(self.source)
+        backup, = self.base.glob('memory.backup-*')
+        self.assertEqual((backup/self.source.name).read_bytes(),original)
+        self.assertTrue((backup/'migration-code.json').exists())
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.source.read_bytes(),original)
+
+    def test_corrupt_backup_copy_aborts_before_migration_stage(self):
+        self.make_single_legacy()
+        original = self.source.read_bytes()
+        def corrupt_copy(source, target):
+            Path(target).write_bytes(b'broken backup')
+        with patch.object(layout.shutil,'copy2',side_effect=corrupt_copy), \
+             patch.object(layout,'register') as register:
+            with self.assertRaisesRegex(ValueError,'사본 검증'):
+                ExplicitMemoryStore(self.source)
+            register.assert_not_called()
+        self.assertFalse(self.root.exists())
+        self.assertEqual(list(self.base.glob('memory.backup-*')),[])
+        self.assertEqual(self.source.read_bytes(),original)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -45,6 +117,7 @@ class MemoryLayoutTests(unittest.TestCase):
                 ExplicitMemoryStore(self.source)
         self.assertFalse(self.root.exists())
         self.assertTrue(old.exists())
+        self.assertEqual(len(list(self.base.glob('memory.backup-*'))),1)
         original = old.read_bytes()
         photos = PhotoMemory(self.source)
         self.assertEqual(photos.path(owner,image), self.root/'명함/images'/user/image)
@@ -54,12 +127,12 @@ class MemoryLayoutTests(unittest.TestCase):
         self.assertEqual(photos.search(owner,'명함')[0]['id'],'m')
         with closing(sqlite3.connect(self.root/'명함/memory.sqlite3')) as db:
             self.assertEqual(db.execute('SELECT name FROM business_cards').fetchone(),('홍길동',))
-        backup, = self.base.glob('memory.backup-*')
+        backup = self.base/json.loads((self.root/'migration.json').read_text())['backup']
         self.assertEqual((backup/old.name).read_bytes(),original)
         self.assertEqual((backup/'explicit_memory_photos'/user/image).read_bytes(),IMAGE)
         photos.delete_ocr(owner,'m')
         self.assertEqual(ExplicitMemoryStore(self.source).list_for_user(owner)[0]['content'],'')
-        self.assertEqual(len(list(self.base.glob('memory.backup-*'))),1)
+        self.assertEqual(len(list(self.base.glob('memory.backup-*'))),2)
 
     def test_incomplete_shard_does_not_publish(self):
         with closing(sqlite3.connect(self.source)) as db, db:

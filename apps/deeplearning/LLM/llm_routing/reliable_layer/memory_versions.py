@@ -53,9 +53,13 @@ def code_version():
                 dirty=None if status is None else int(bool(status)))
 
 
-def record(root, event, backup=None):
-    data = dict(code_version(), event=event, layout_version=LAYOUT_VERSION,
+def entry_data(event, backup=None):
+    return dict(code_version(), event=event, layout_version=LAYOUT_VERSION,
                 recorded_at=datetime.now(timezone.utc).isoformat(timespec='seconds'), backup=backup)
+
+
+def record(root, event, backup=None, *, entry=None):
+    data = dict(entry) if entry is not None else entry_data(event, backup)
     with closing(sqlite3.connect(root/'index.sqlite3')) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS db_code_history (
             id INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, event TEXT NOT NULL,
