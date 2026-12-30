@@ -179,16 +179,18 @@ async function loadDbHistory(page) {
 
 let memoryBackups = [];
 let backupBusy = false;
+let backupUploadPreview = null;
 const backupField = key => document.getElementById('backup_'+key);
 function showBackupPath() {
   const item = memoryBackups.find(row=>row.id===backupField('choice').value);
   backupField('path').textContent = item ? item.path : '';
   for (const key of ['restore','download','delete']) backupField(key).disabled = backupBusy || !item;
+  backupField('upload_restore').disabled = backupBusy || !backupUploadPreview;
   backupField('password').value = '';
 }
 function setBackupBusy(busy) {
   backupBusy = busy;
-  for (const key of ['create','refresh','choice','password','upload_file','upload_password','upload_restore']) backupField(key).disabled = busy;
+  for (const key of ['create','refresh','choice','password','upload_file','upload_password','upload_restore','upload_preview']) backupField(key).disabled = busy;
   showBackupPath();
 }
 async function refreshBackupChoices(selected='') {
@@ -254,6 +256,33 @@ async function changeMemoryBackup(action) {
   finally { setBackupBusy(false); }
 }
 
+function clearBackupUploadPreview() {
+  backupUploadPreview = null;
+  backupField('upload_restore').disabled = true;
+  backupField('upload_info').textContent = '미리보기에서 생성 시각과 저장된 메모 수를 확인하세요.';
+}
+async function previewMemoryBackup() {
+  if (backupBusy) return;
+  clearBackupUploadPreview();
+  const file = backupField('upload_file').files[0];
+  const password = backupField('upload_password').value;
+  backupField('upload_password').value = '';
+  if (!file || !password) { backupField('status').textContent = '백업 ZIP과 접속 메인 암호를 입력하세요.'; return; }
+  if (!file.name.toLowerCase().endsWith('.zip') || !file.size || file.size > 2 * 1024**3) {
+    backupField('status').textContent = '2 GiB 이하의 백업 ZIP을 선택하세요.'; return;
+  }
+  setBackupBusy(true);
+  backupField('status').textContent = 'ZIP 업로드·무결성 검증·메모 수 확인 중… 현재 DB는 변경하지 않습니다.';
+  try {
+    const result = await api('/api/memory-backups/upload-preview', {method:'POST',
+      headers:{'Content-Type':'application/zip','X-Memory-Restore-Password':encodeURIComponent(password)}, body:file});
+    backupUploadPreview = {file, ...result.preview};
+    const created = result.preview.created ? new Date(result.preview.created).toLocaleString('sv-SE',{timeZone:'Asia/Seoul'})+' KST' : '생성 시각 정보 없음 (구형 백업)';
+    backupField('upload_info').textContent = `백업 생성 시각: ${created}\n저장된 메모: ${result.preview.memory_count}건 (사진 OCR ${result.preview.photo_count}건 포함)\n기억 ID: ${result.preview.owner_count}개`;
+    backupField('status').textContent = '미리보기 완료. 내용을 확인하고 메인 암호를 다시 입력한 후 복원하세요.';
+  } catch(error) { backupField('status').textContent = '미리보기 실패 · '+error.message; }
+  finally { setBackupBusy(false); }
+}
 async function uploadMemoryBackup() {
   if (backupBusy) return;
   const file = backupField('upload_file').files[0];
@@ -262,20 +291,23 @@ async function uploadMemoryBackup() {
   if (!password) { backupField('upload_password').reportValidity(); return; }
   backupField('upload_password').value = '';
   const status = backupField('status');
+  if (!backupUploadPreview || backupUploadPreview.file !== file) { status.textContent = '선택한 ZIP의 미리보기를 먼저 실행하세요.'; return; }
   if (!file.name.toLowerCase().endsWith('.zip') || !file.size || file.size > 2 * 1024**3) {
     status.textContent = '비어 있지 않은 2 GiB 이하의 백업 ZIP을 선택하세요.';
     return;
   }
-  if (!window.confirm(`다운로드한 백업 ZIP으로 모든 사용자의 기억을 교체할까요?\n${file.name}\n현재 DB는 검증 후 교체 직전에 자동 백업됩니다.`)) return;
+  if (!window.confirm(`다운로드한 백업 ZIP으로 모든 사용자의 기억을 교체할까요?\n${file.name}\n저장된 메모 ${backupUploadPreview.memory_count}건 · 기억 ID ${backupUploadPreview.owner_count}개\n현재 DB는 검증 후 교체 직전에 자동 백업됩니다.`)) return;
   setBackupBusy(true);
   status.textContent = 'ZIP 업로드·검증·자동 백업·복원 중… 창을 닫지 마세요.';
   try {
     const result = await api('/api/memory-backups/upload-restore', {
       method:'POST', headers:{'Content-Type':'application/zip',
-        'X-Memory-Restore-Password':encodeURIComponent(password), 'X-Memory-Restore-Confirmed':'true'},
+        'X-Memory-Restore-Password':encodeURIComponent(password), 'X-Memory-Restore-Confirmed':'true',
+        'X-Memory-Archive-Digest':backupUploadPreview.archive_digest},
       body:file});
     status.textContent = 'ZIP 복원 완료. 복원 전 자동 백업 경로 '+result.backup.path;
     backupField('upload_file').value = '';
+    clearBackupUploadPreview();
     loadDbHistory(1);
     loadStorageLimits('memory');
     loadCategoryLimits();

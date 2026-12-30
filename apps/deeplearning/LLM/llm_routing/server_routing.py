@@ -3732,9 +3732,11 @@ INDEX_HTML = """<!doctype html>
       </form>
       <p role="status" id="backup_status"></p>
       <form onsubmit="event.preventDefault();uploadMemoryBackup()">
-        <label>다운로드한 백업 ZIP<input id="backup_upload_file" type="file" accept=".zip,application/zip" required></label>
+        <label>다운로드한 백업 ZIP<input id="backup_upload_file" type="file" accept=".zip,application/zip" required onchange="clearBackupUploadPreview()"></label>
         <label>복원 확인용 접속 메인 암호<input id="backup_upload_password" type="password" autocomplete="current-password" required></label>
-        <button id="backup_upload_restore" type="submit">ZIP 업로드·복원</button>
+        <button id="backup_upload_preview" type="button" onclick="previewMemoryBackup()">ZIP 미리보기</button>
+        <pre id="backup_upload_info" style="white-space:pre-wrap" aria-live="polite">미리보기에서 생성 시각과 저장된 메모 수를 확인하세요.</pre>
+        <button id="backup_upload_restore" type="submit" disabled>확인한 ZIP으로 복원</button>
         <small>최대 ZIP 2 GiB / 압축 해제 20 GiB. 검증 후 현재 DB를 자동 백업하고 모든 기억을 교체합니다.</small>
       </form>
     </div>
@@ -6542,6 +6544,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def restore_uploaded_memory_backup(self) -> None:
+        preview = urllib.parse.urlparse(self.path).path.endswith('/upload-preview')
         self.close_connection = True
         if not self.require_auth():
             return
@@ -6553,8 +6556,11 @@ class RoutingHandler(BaseHTTPRequestHandler):
         if len(password) > 4096 or not valid_admin_password(password):
             self.write_json({'ok':False,'error':'접속 메인 암호가 올바르지 않습니다.'},403)
             return
-        if self.headers.get('X-Memory-Restore-Confirmed') != 'true':
+        if not preview and self.headers.get('X-Memory-Restore-Confirmed') != 'true':
             raise ValueError('전체 기억 복원을 먼저 확인하세요.')
+        expected_digest = self.headers.get('X-Memory-Archive-Digest', '')
+        if not preview and not re.fullmatch('[0-9a-f]{64}', expected_digest):
+            raise ValueError('ZIP 미리보기로 생성 시각과 메모 수를 먼저 확인하세요.')
         length = int(self.headers.get('Content-Length') or 0)
         if self.headers.get('Transfer-Encoding') or not 0 < length <= memory_backups.MAX_UPLOAD_BYTES:
             self.write_json({'ok':False,'error':'ZIP 업로드는 Content-Length가 필요하며 최대 2 GiB입니다.'},413)
@@ -6577,16 +6583,17 @@ class RoutingHandler(BaseHTTPRequestHandler):
                         upload.write(block)
                         remaining -= len(block)
                 try:
-                    backup = memory_backups.restore_uploaded(MEMORY_DB_PATH, archive_path)
+                    backup = memory_backups.restore_uploaded(MEMORY_DB_PATH, archive_path,
+                        preview=preview, expected_digest=None if preview else expected_digest)
                 except (sqlite3.Error, KeyError, TypeError) as exc:
                     raise ValueError('백업 ZIP 형식 또는 DB 무결성을 확인하세요.') from exc
-            self.write_json({'ok':True,'backup':backup})
+            self.write_json({'ok':True, 'preview' if preview else 'backup':backup})
         finally:
             self.connection.settimeout(previous_timeout)
 
     def do_POST(self) -> None:
         try:
-            if urllib.parse.urlparse(self.path).path == '/api/memory-backups/upload-restore':
+            if urllib.parse.urlparse(self.path).path in ('/api/memory-backups/upload-restore', '/api/memory-backups/upload-preview'):
                 self.restore_uploaded_memory_backup()
                 return
             if urllib.parse.urlparse(self.path).path == "/api/documents/resolve":

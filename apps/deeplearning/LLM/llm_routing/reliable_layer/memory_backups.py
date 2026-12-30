@@ -46,10 +46,12 @@ def _files(folder):
             yield path
 
 
-def _digest(folder):
+def _digest(folder, exclude=()):
     digest = hashlib.sha256()
     size = 0
     for path in sorted(_files(folder)):
+        if path.relative_to(folder).as_posix() in exclude:
+            continue
         file_hash = hashlib.sha256()
         with path.open('rb') as stream:
             for block in iter(lambda: stream.read(1024*1024), b''):
@@ -168,12 +170,20 @@ def delete(source, identifier):
         return row
 
 
-def restore_uploaded(source, archive_path):
+@contextmanager
+def uploaded_archive(source, archive_path, *, expected_digest=None):
     """Validate a downloaded ZIP in isolation, then use the normal restore path."""
     source = Path(source).resolve()
     root = layout.root_for(source)
     if Path(archive_path).stat().st_size > MAX_UPLOAD_BYTES:
         raise ValueError('업로드 ZIP은 최대 2 GiB까지 지원합니다.')
+    digest = hashlib.sha256()
+    with Path(archive_path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024**2), b''):
+            digest.update(block)
+    archive_digest = digest.hexdigest()
+    if expected_digest is not None and archive_digest != expected_digest:
+        raise ValueError('미리보기한 ZIP과 파일이 다릅니다. 다시 미리보기를 실행하세요.')
     with tempfile.TemporaryDirectory(dir=root.parent, prefix='.upload-restore-') as tmp:
         tmp = Path(tmp)
         try:
@@ -218,13 +228,76 @@ def restore_uploaded(source, archive_path):
                                 raise ValueError('ZIP 압축 해제 크기가 올바르지 않습니다.')
                             out.write(block)
                 selected = tmp / next(iter(top))
-                return _restore_from(source, selected, 'uploaded:'+selected.name)
+                yield selected, archive_digest
         except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as exc:
             raise ValueError('ZIP 파일이 손상되었거나 지원하지 않는 형식입니다.') from exc
 
 
+def restore_uploaded(source, archive_path, *, preview=False, expected_digest=None):
+    with uploaded_archive(source, archive_path, expected_digest=expected_digest) as (selected, digest):
+        if preview:
+            return preview_selected(source, selected) | {'archive_digest': digest}
+        return _restore_from(source, selected, 'uploaded:'+selected.name)
+
+
 def restore(source, identifier):
     return _restore_from(source, _selected_path(source, identifier), identifier)
+
+
+def verify_legacy(selected, source):
+    manifest = selected/'legacy-backup.json'
+    if manifest.exists():
+        info = json.loads(manifest.read_text(encoding='utf-8'))
+        if (info.get('version') != 1 or info.get('source_name') != source.name
+                or _digest(selected, ('legacy-backup.json',)) != (info.get('checksum'), info.get('size'))):
+            raise ValueError('구형 백업 무결성 또는 DB 파일명이 일치하지 않습니다.')
+
+
+def _stage_backup(source, selected, tmp):
+    root = layout.root_for(source)
+    staged = tmp/root.name
+    info = _info(selected,root)
+    if info['kind']=='migration':
+        verify_legacy(selected, source)
+        if not layout.legacy_paths(selected/source.name)[0]:
+            raise ValueError('구형 백업의 DB 파일이 없습니다.')
+        for _ in _files(selected):
+            pass
+        shutil.copytree(selected,tmp,dirs_exist_ok=True)
+        if staged.exists():
+            raise ValueError('구형 백업 구조가 올바르지 않습니다.')
+        memory_startup.check(tmp/source.name)
+        ExplicitMemoryStore(tmp/source.name)
+    else:
+        data = selected/root.name
+        if data.is_symlink() or not data.is_dir():
+            raise ValueError('백업 데이터 폴더가 없습니다.')
+        for _ in _files(data):
+            pass
+        shutil.copytree(data,staged)
+        if _digest(staged) != (info['checksum'],info['size']):
+            raise ValueError('백업 무결성 검사 실패. 현재 기억을 유지합니다.')
+    _validate(tmp/source.name)
+    return info
+
+
+def preview_selected(source, selected):
+    source = Path(source).resolve()
+    root = layout.root_for(source)
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix='.backup-preview-') as tmp:
+        tmp = Path(tmp)
+        info = _stage_backup(source, selected, tmp)
+        store = ExplicitMemoryStore(tmp/source.name)
+        rows = store.admin_snapshot()['items']
+        created = info['created'] if info['kind'] != 'migration' else None
+        for name, field in (('legacy-backup.json', 'created'), ('migration-code.json', 'recorded_at')):
+            if info['kind'] == 'migration' and (selected/name).is_file():
+                created = json.loads((selected/name).read_text(encoding='utf-8')).get(field)
+                if created:
+                    break
+        return {'created': created, 'kind': info['kind'], 'memory_count': len(rows),
+                'owner_count': len({row['user_id'] for row in rows}),
+                'photo_count': sum(row['metadata'].get('kind') == 'photo_ocr' for row in rows)}
 
 
 def _restore_from(source, selected, identifier):
@@ -233,28 +306,8 @@ def _restore_from(source, selected, identifier):
     with layout.storage_lock(source,exclusive=True), tempfile.TemporaryDirectory(
             dir=root.parent,prefix='.restore-',ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
-        info = _info(selected,root)
+        _stage_backup(source, selected, tmp)
         staged = tmp/root.name
-        if info['kind']=='migration':
-            if not layout.legacy_paths(selected/source.name)[0]:
-                raise ValueError('구형 백업의 DB 파일이 없습니다.')
-            for _ in _files(selected):
-                pass
-            shutil.copytree(selected,tmp,dirs_exist_ok=True)
-            if staged.exists():
-                raise ValueError('구형 백업 구조가 올바르지 않습니다.')
-            memory_startup.check(tmp/source.name)
-            ExplicitMemoryStore(tmp/source.name)
-        else:
-            data = selected/root.name
-            if data.is_symlink() or not data.is_dir():
-                raise ValueError('백업 데이터 폴더가 없습니다.')
-            for _ in _files(data):
-                pass
-            shutil.copytree(data,staged)
-            if _digest(staged) != (info['checksum'],info['size']):
-                raise ValueError('백업 무결성 검사 실패. 현재 기억을 유지합니다.')
-        _validate(tmp/source.name)
         # Preserve the live migration baseline and history across time travel.
         marker = root/'migration.json'
         if marker.exists():

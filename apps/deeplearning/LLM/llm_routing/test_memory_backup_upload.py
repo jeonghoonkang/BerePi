@@ -69,6 +69,22 @@ class UploadedBackupTests(unittest.TestCase):
         self.assertEqual(self.store.category_limits()['업무']['max_count'],9)
         self.assertEqual(list(Path(self.temp.name).glob('.upload-restore-*')), [])
 
+    def test_preview_counts_all_memories_without_backup_or_live_changes(self):
+        data = self.archive()
+        self.store.remember('b','현재에만 있는 메모')
+        path = Path(self.temp.name)/'preview.zip'
+        path.write_bytes(data)
+        before = len(backups.listing(self.source))
+        preview = backups.restore_uploaded(self.source,path,preview=True)
+        self.assertEqual(preview['memory_count'],1)
+        self.assertEqual(preview['owner_count'],1)
+        self.assertTrue(preview['created'])
+        self.assertEqual(len(preview['archive_digest']),64)
+        self.assertEqual(len(backups.listing(self.source)),before)
+        self.assertEqual(self.store.list_for_user('b')[0]['content'],'현재에만 있는 메모')
+        with self.assertRaises(ValueError):
+            backups.restore_uploaded(self.source,path,expected_digest='0'*64)
+
     def test_corrupted_snapshot_does_not_change_live_or_create_automatic_backup(self):
         original = self.archive()
         stream = io.BytesIO()
@@ -158,11 +174,11 @@ class UploadedBackupTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        def call(headers=None, data=b'zip bytes'):
+        def call(headers=None, data=b'zip bytes', endpoint='upload-restore'):
             with closing(http.client.HTTPConnection(*server.server_address, timeout=5)) as client:
-                client.request('POST', '/api/memory-backups/upload-restore', data,
+                client.request('POST', '/api/memory-backups/'+endpoint, data,
                     {'Content-Type':'application/zip', 'X-Memory-Restore-Password':'secret',
-                     'X-Memory-Restore-Confirmed':'true', **(headers or {})})
+                     'X-Memory-Restore-Confirmed':'true','X-Memory-Archive-Digest':'a'*64, **(headers or {})})
                 response = client.getresponse()
                 return response.status, json.loads(response.read())
         with patch.object(routing,'MEMORY_DB_PATH',self.source), patch.object(
@@ -174,16 +190,23 @@ class UploadedBackupTests(unittest.TestCase):
             self.assertEqual(call({'Origin':'https://other.example'})[0],403)
             self.assertEqual(call({'X-Memory-Restore-Password':'bad'})[0],403)
             self.assertEqual(call({'X-Memory-Restore-Confirmed':'false'})[0],400)
+            self.assertEqual(call({'X-Memory-Archive-Digest':''})[0],400)
             self.assertEqual(call({'Content-Length':str(backups.MAX_UPLOAD_BYTES+1)})[0],413)
             self.assertEqual(call({'Content-Type':'text/plain'})[0],400)
             restore.assert_not_called()
-            def inspect(source, archive):
+            def inspect(source, archive, **options):
                 self.assertEqual(Path(archive).read_bytes(), b'zip bytes')
+                if options['preview']:
+                    return {'memory_count':7,'created':'2026-01-01T00:00:00Z','archive_digest':'a'*64}
+                self.assertEqual(options['expected_digest'],'a'*64)
                 return {'path':'automatic-backup','id':'auto'}
             restore.side_effect=inspect
             status, result = call()
             self.assertEqual(status,200)
             self.assertEqual(result['backup']['path'],'automatic-backup')
+            status, result = call(endpoint='upload-preview')
+            self.assertEqual(status,200)
+            self.assertEqual(result['preview']['memory_count'],7)
             self.assertEqual(list(self.source.parent.glob('.memory-upload-*')),[])
 
 
