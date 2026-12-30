@@ -89,16 +89,33 @@ class IncrementalMergeTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in hashing.call_args_list], [target])
         self.assertEqual(self.library.merge()['fast_skipped_count'], 1)
 
-    def test_category_change_reuses_the_existing_content(self):
+    def test_category_change_reuses_original_without_a_second_copy(self):
         target = self.baseline()
         item = self.library.items()[0]
         self.library.edit([item['media_id']], {'category_id': 'travel'})
         result = self.library.merge()
         self.assertEqual(result['fast_skipped_count'], 0)
-        self.assertEqual(result['operations'][0]['status'], 'reused')
-        self.assertEqual(result['operations'][0]['destination'], str(target))
+        op, = result['operations']
+        self.assertEqual(op['status'], 'reused')
+        self.assertEqual(op['destination'], str(target))
+        self.assertIn('/travel/', op['original_destination'])
+        self.assertFalse(Path(op['original_destination']).exists())
         self.assertEqual(result['disk_space']['copy_bytes'], 0)
         self.assertEqual(self.library.merge()['fast_skipped_count'], 1)
+        self.assertEqual(self.library.items()[0]['classification']['category_id'], 'travel')
+
+    def test_previous_file_version_can_be_reused_after_source_edit(self):
+        target = self.baseline()
+        self.photo('a.jpg', 'blue')
+        self.library.scan('photos', full=True)
+        self.library.merge()
+        (self.source / 'previous.jpg').write_bytes(target.read_bytes())
+        self.library.scan('photos')
+        result = self.library.merge()
+        self.assertEqual(result['disk_space']['copy_files'], 0)
+        self.assertEqual(len(list(target.parent.glob('*.jpg'))), 2)
+        old = next(i for i in self.library.items() if i['name'] == 'previous.jpg')
+        self.assertEqual(self.library.managed_location(old)['path'], str(target))
 
     def test_collision_suffix_can_be_skipped_without_hashing_occupied_names(self):
         self.photo('a.jpg', 'red')

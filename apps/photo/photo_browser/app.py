@@ -72,7 +72,8 @@ def create_app(root=None, start=None, db=None, limit=20000):
 
     @app.get('/guide/<path:document>')
     def read_guide(document):
-        documents = {'README.md', 'backup_restore.md', 'intelligent_photo_gallery_design.md',
+        documents = {'README.md', 'LICENSE', 'TXT_MIGRATIONS.md', 'backup_restore.md',
+                     'intelligent_photo_gallery_design.md',
                      'spec.md', 'client_preprep/README.md', 'nominatim/README.md',
                      'auth.example.json', 'analysis_skill.example.json'}
         if document not in documents:

@@ -58,6 +58,10 @@ def paths(kind, record):
         files.add(Path('merge-progress') / (record['progress_id'] + '.json'))
         files.update(Path('reports/merges') / (record['report_id'] + suffix)
                      for suffix in ('.json', '.summary.json', '.html'))
+        # Older reports did not generate TXT. Never retire a user-created sidecar.
+        log = Path('reports/merges') / (record['report_id'] + '.txt')
+        if 'files' not in record or log.as_posix() in record['files']:
+            files.add(log)
     return files
 
 
@@ -86,6 +90,12 @@ def remember(db, kind, source_id, result, **ids):
         stale = set()
         for row in old:
             files = paths(kind, row) - retained
+            if files and kind == 'merge':
+                from txt_versions import current_txt
+                txt = db / 'reports' / 'merges' / (row['report_id'] + '.txt')
+                if current_txt(txt) != txt:
+                    # The converted archive and original remain browsable as a pair.
+                    files = {rel for rel in files if rel.parent != Path('reports/merges')}
             # An externally edited or restored report is no longer ours to remove.
             if all((db / rel).resolve() == db / rel and (db / rel).is_file()
                    and identity(db / rel) == row['files'].get(rel.as_posix()) for rel in files):

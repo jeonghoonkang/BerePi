@@ -3,12 +3,14 @@ import shutil
 import sqlite3
 import time
 import unittest
+import unicodedata
 from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
 
 from managed_duplicates import checked_copy, digest, scan_managed
+from managed_scan_archive import archive_directory, archive_scan
 from similar_photos import SimilarPhotos, Stopped
 from test_support import create_app
 import test_photo_capacity
@@ -200,6 +202,62 @@ class ManagedDuplicatesTests(unittest.TestCase):
                 self.assertEqual(result.mimetype, 'text/plain')
                 self.assertEqual(result.data, path.read_bytes())
                 self.assertEqual('attachment' in result.headers['Content-Disposition'], bool(download))
+
+    def test_archive_compares_names_and_keeps_original_detail_numbers(self):
+        when = '2026-12-24T22:31:27+09:00'
+        run = dict(started_at=when, job_id='comparison', status='completed', count=7)
+        name = '사진 24-02-15 20-26-15 1275.jpg'
+        photo = dict(checked_at=when, expected_sha='a'*64, sha='a'*64, expected_size=4242133,
+                     ids=['abc', 'def'], method='reused', outcome='matched')
+        rows = [
+            dict(photo, path='/library/photo_box/' + name),
+            dict(photo, path='/library/a/long.jpg', size=123),
+            dict(photo, path='/library/b/unique.jpg'),
+            dict(photo, path='/library/family/' + unicodedata.normalize('NFD', name)),
+            dict(photo, path='/library/b/long.jpg', sha='a'*63 + 'b', outcome='hash_mismatch'),
+            dict(photo, path='/library/c/error.png', method=None, outcome='failed', sha=None,
+                 expected_size=None, ids=[], error='오류\n상세\t설명'),
+            dict(photo, path='/library/' + '경로'*80 + '/error.png'),
+        ]
+        filename = archive_scan(self.library, run, iter(rows))
+        report = (archive_directory(self.library) / filename).read_text(encoding='utf-8')
+        self.assertNotIn('\t', report)
+        comparison, details = report.split('[2] 파일별 상세 기록')
+        self.assertIn('공통 경로  /library', comparison)
+        self.assertIn(name + '  |  2개  |  내용 동일', comparison)
+        self.assertIn('long.jpg  |  2개  |  내용 다름', comparison)
+        self.assertIn('error.png  |  2개  |  내용 확인 불가', comparison)
+        self.assertNotIn('unique.jpg', comparison)
+        self.assertLess(comparison.index('#0000004'), comparison.index('#0000001'))
+        self.assertIn('4,242,133', comparison)
+        columns = [line[2:].split(' | ') for line in comparison.splitlines()
+                   if line.startswith(('  번호', '  #'))]
+        self.assertEqual(len(columns), 9)
+        for number, amount, sha, folder in columns:
+            widths = [sum(2 if ord(ch) > 127 else 1 for ch in text) for text in (number, amount, sha)]
+            self.assertEqual(widths, [8, 16, 15])
+        for i, row in enumerate(rows, 1):
+            self.assertIn(f'#{i:07d}  ', details)
+            self.assertIn(row['path'], details)
+        self.assertIn(rows[4]['sha'], details)
+        self.assertIn(r'오류\n상세\t설명', details)
+        self.assertIn('abc\n  DB 항목 ID', details)
+
+    def test_resave_creates_comparison_beside_old_txt_without_rescanning(self):
+        self.managed_pair()
+        client = self.app.test_client()
+        run = self.run_managed_scan(client)
+        directory = archive_directory(self.library)
+        new, = directory.glob('*.txt')
+        old = new.with_name(new.name.replace('-names-', '-'))
+        old.write_text('과거\t검사 기록', encoding='utf-8')
+        new.unlink()
+        with patch('managed_duplicates.digest', side_effect=AssertionError('unexpected file read')):
+            saved = self.archive(client, run['job_id'])
+        self.assertEqual(saved.json['name'], new.name)
+        self.assertIn('같은 파일명이 없습니다.', new.read_text(encoding='utf-8'))
+        self.assertEqual(old.read_text(encoding='utf-8'), '과거\t검사 기록')
+        self.assertCountEqual(client.get(self.url + '/scan-archives').json['names'], [old.name, new.name])
 
     def test_export_failure_keeps_sqlite_and_allows_manual_retry(self):
         self.managed_pair()

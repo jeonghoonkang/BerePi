@@ -1,12 +1,12 @@
 """Human-readable UTF-8 copies of finished job records."""
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from library import component, now
 from merge_history import atomic_text
+from txt_versions import KST, TITLES, marker, prepare_report, safe_file
 
 ACTIVE_STATES = {'queued', 'running', 'stopping'}
-KST = timezone(timedelta(hours=9))
 
 
 def display_time(value):
@@ -21,13 +21,44 @@ def display_time(value):
         return str(value) + ' (날짜 형식 확인 필요)'
 
 
+def latest_archived_job(jobs, kind, source_id, scope):
+    """Only inspect in-memory job metadata. Do not crawl archives on startup."""
+    def applies(job):
+        if (job.get('kind') != kind or job.get('source_id') != source_id
+                or not isinstance(job.get('archive'), dict) or not job['archive'].get('path')):
+            return False
+        if scope is None:
+            return True
+        result = job.get('result') or job.get('progress') or {}
+        return isinstance(result, dict) and job.get('archive_scope', result.get('scope', 'sources')) == scope
+
+    def order(job):
+        try:
+            stamp = datetime.fromisoformat(job['archive'].get('saved_at') or job['created_at']).timestamp()
+        except (TypeError, KeyError, ValueError, OverflowError, OSError):
+            stamp = 0
+        sequence = job.get('sequence')
+        return stamp, sequence if type(sequence) is int else 0
+
+    return max((j for j in jobs if applies(j)), default=None, key=order)
+
+
+def prepare_job(db, job):
+    path = db / 'job-archives' / (component(job['job_id']) + '.txt')
+    return prepare_report(path, 'job', job['job_id'])
+
+
 def archive_job(db, job):
     if job['status'] in ACTIVE_STATES:
         raise ValueError('작업이 종료된 뒤 보관할 수 있습니다.')
     path = db / 'job-archives' / (component(job['job_id']) + '.txt')
+    if safe_file(path):
+        active = prepare_job(db, job)
+        if active != path:
+            return {'path': str(active), 'saved_at': datetime.fromtimestamp(active.stat().st_mtime, timezone.utc).isoformat()}
     saved_at = now()
     detail = job.get('result') or job.get('progress') or {}
-    lines = ['Photo Browser 작업 보관 기록',
+    lines = [TITLES['job'], marker('job'),
              f"작업 ID: {job['job_id']}", f"종류: {job.get('kind') or '기록 없음'}",
              f"소스 ID: {job.get('source_id') or '전체 / 해당 없음'}",
              f"상태: {job['status']}",
@@ -36,6 +67,8 @@ def archive_job(db, job):
              f"완료 / 종료 시각: {display_time(job.get('finished_at'))}",
              f"최초 병합 시작: {display_time(job.get('merge_started_at') or detail.get('merge_started_at'))}",
              f'보관 시각: {display_time(saved_at)}', f'JSON DB: {db}', f'TXT 보관 경로: {path}', '']
+    if job.get('previous_archive'):
+        lines.append(f"기준 TXT: {job['previous_archive']}")
     labels = {'total': '전체 개수', 'processed': '처리 개수', 'percent': '진행률 (%)',
               'added': '신규', 'updated': '갱신', 'unchanged': '변경 없음', 'ignored': '제외',
               'published': 'DB 반영', 'current_file': '마지막 처리 파일',

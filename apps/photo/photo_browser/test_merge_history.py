@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 import unittest
 from datetime import datetime
@@ -84,6 +85,115 @@ class MergeHistoryTests(unittest.TestCase):
         for text in ['KST', '병합 전 디렉토리 구성', '병합 후 디렉토리 구성', '실제로 추가된 파일', 'family_photos']:
             self.assertIn(text, html)
         self.assertEqual(list_reports(self.library)[0]['report_id'], report['report_id'])
+
+    def test_same_source_scoped_merge_logs_each_reuse_and_shared_path(self):
+        first = self.photo('원본/첫 사진.jpg')
+        second = self.photo('백업/이름 변경.jpg')
+        self.library.scan('family_photos')
+        preview = self.library.merge(source_id='family_photos', preview=True)
+        self.assertEqual(preview['destination_count'], 1)
+        result = self.library.merge(source_id='family_photos')
+        self.assertEqual([op['status'] for op in result['operations']], ['copied', 'reused'])
+        self.assertEqual(result['disk_space']['copy_files'], 1)
+        self.assertEqual(result['disk_space']['copy_bytes'], first.stat().st_size)
+        self.assertEqual(len(list(self.managed.rglob('*.jpg'))), 1)
+        target = Path(result['operations'][0]['destination'])
+        self.assertEqual({op['destination'] for op in preview['operations']}, {str(target)})
+        self.assertEqual({self.library.managed_location(i)['path'] for i in self.library.items()}, {str(target)})
+        self.assertTrue(first.is_file() and second.is_file())
+        op = self.report(result)['operations'][1]
+        log = Path(result['history_report']['files']['txt']).read_text(encoding='utf-8')
+        for field in (op['name'], op['source_locations'][0]['path'], op['original_destination'],
+                      str(target), op['sha256'], 'SHA-256 일치'):
+            self.assertIn(field, log)
+        repeat = self.library.merge(source_id='family_photos')
+        self.assertTrue(repeat['unchanged_merge'])
+        response = self.client.get('/api/merge-reports/' + repeat['history_report']['report_id'] + '/txt')
+        with response:
+            self.assertEqual(response.mimetype, 'text/plain')
+            text = response.get_data(as_text=True)
+        self.assertEqual(text.count('보관 경로 | ' + str(target)), 2)
+        self.assertIn('빠른 건너뛰기', text)
+        self.assertIn(str(first), text)
+        self.assertIn(str(second), text)
+
+    def test_unindexed_library_copy_is_verified_and_reused_across_directories(self):
+        source = self.photo('새 사진.jpg')
+        other = self.managed / 'photo_box' / 'tinyos' / '2024' / '03' / '기존.jpg'
+        other.parent.mkdir(parents=True)
+        other.write_bytes(source.read_bytes())
+        bad = other.with_name('bad.jpg')
+        bad.write_bytes(b'x' * source.stat().st_size)
+        self.library.scan('family_photos')
+        preview = self.library.merge(preview=True)
+        self.assertEqual(preview['operations'][0]['destination'], str(other))
+        result = self.library.merge()
+        self.assertEqual(result['operations'][0]['destination'], str(other))
+        self.assertEqual(result['operations'][0]['status'], 'reused')
+        self.assertEqual(result['disk_space']['copy_bytes'], 0)
+        self.assertEqual(self.report(result)['delta']['added_count'], 0)
+        self.assertEqual(bad.read_bytes(), b'x' * source.stat().st_size)
+
+    def test_trash_links_and_same_size_different_bytes_are_never_substituted(self):
+        source = self.photo()
+        trash = self.managed / '.trash' / 'test.jpg'
+        trash.parent.mkdir(exist_ok=True)
+        trash.write_bytes(source.read_bytes())
+        (self.managed / 'other.jpg').write_bytes(b'x' * source.stat().st_size)
+        (self.managed / 'link.jpg').symlink_to(source)
+        self.library.scan('family_photos')
+        result = self.library.merge()
+        self.assertEqual(result['operations'][0]['status'], 'copied')
+        self.assertEqual(result['disk_space']['copy_files'], 1)
+
+    def test_edit_after_scan_cannot_register_a_new_duplicate_link(self):
+        self.photo()
+        self.library.scan('family_photos')
+        self.library.merge()
+        new = self.photo('other.jpg')
+        self.library.scan('family_photos')
+        new.write_bytes(b'x' * new.stat().st_size)
+        result = self.library.merge()
+        self.assertEqual(self.report(result)['summary']['error_count'], 1)
+        item, = [i for i in self.library.items() if i['name'] == new.name]
+        self.assertIsNone(self.library.managed_location(item))
+        self.assertIn('원본이 변경', next(op['error'] for op in result['operations'] if op['status'] == 'error'))
+
+    def test_videos_share_a_target_without_a_similarity_run(self):
+        for name in ('first.mp4', 'second.mp4'):
+            (self.source / name).write_bytes(b'video bytes')
+        with patch('library.subprocess.run', return_value=SimpleNamespace(stdout='{}')):
+            self.library.scan('family_photos')
+        result = self.library.merge()
+        self.assertEqual([op['status'] for op in result['operations']], ['copied', 'reused'])
+        self.assertEqual(len(list(self.managed.rglob('*.mp4'))), 1)
+
+    def test_family_subset_reuses_all_photo_box_files_and_sorts_log(self):
+        box = self.root / 'box'
+        box.mkdir()
+        config = self.library.config()
+        config['sources'].append(dict(source_id='box', protocol='file', root=str(box),
+                                      category='photo_box', owner_id='alice'))
+        self.library.save_config(config)
+        for n in reversed(range(16)):
+            name = f'사진 {n:02d}.jpg'
+            original = self.photo(name, (n * 12, 20, 40))
+            shutil.copy2(original, box / name)
+        Image.new('RGB', (8, 8), 'green').save(box / '추가.jpg')
+        self.library.scan('box')
+        self.assertEqual(self.library.merge(source_id='box')['disk_space']['copy_files'], 17)
+        self.library.scan('family_photos')
+        result = self.library.merge(source_id='family_photos')
+        self.assertEqual(result['disk_space']['copy_bytes'], 0)
+        self.assertEqual(self.report(result)['summary']['reused_count'], 16)
+        self.assertEqual(len(self.library.items()), 33)
+        self.assertEqual(len(list(self.managed.rglob('*.jpg'))), 17)
+        self.assertFalse((self.managed / 'family').exists())
+        text = Path(result['history_report']['files']['txt']).read_text(encoding='utf-8')
+        names = [line.split(' | ', 1)[1] for line in text.splitlines() if '보관 이름 |' in line]
+        self.assertEqual(names, sorted(p.name for p in self.source.iterdir()))
+        self.assertEqual(text.count('예정 경로 | ' + str(self.managed / 'family')), 16)
+        self.assertEqual(text.count('보관 경로 | ' + str(self.managed / 'photo_box')), 16)
 
     def test_repeated_merge_reports_reuse_and_zero_added_bytes(self):
         self.photo()
@@ -203,7 +313,7 @@ class MergeHistoryTests(unittest.TestCase):
         self.assertEqual(listing['total'], 1)
         self.assertEqual(listing['items'][0]['report_id'], report_id)
         self.assertEqual(self.client.get('/api/merge-reports?offset=1').json['items'], [])
-        for format in ['json', 'html']:
+        for format in ['json', 'html', 'txt']:
             response = self.client.get(f'/api/merge-reports/{report_id}/{format}?download=1')
             self.assertEqual(response.status_code, 200)
             self.assertIn('attachment', response.headers['Content-Disposition'])

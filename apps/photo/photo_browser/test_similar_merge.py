@@ -66,7 +66,7 @@ class SimilarMergeTests(unittest.TestCase):
         self.assertEqual(second['operations'][0]['destination'], first['operations'][0]['destination'])
         self.assertEqual(second['disk_space']['copy_bytes'], 0)
 
-    def test_catalog_exact_matches_share_independently_of_search_membership(self):
+    def test_new_identical_files_share_without_claiming_search_membership(self):
         self.local_pair()
         self.search()
         shutil.copy2(self.image, self.a / 'new.png')
@@ -75,6 +75,7 @@ class SimilarMergeTests(unittest.TestCase):
         self.assertEqual(result['similar_db']['matched_files'], 2)
         self.assertEqual(result['disk_space']['copy_files'], 1)
         self.assertEqual(len(list(self.managed.rglob('*.png'))), 1)
+        self.assertEqual(sum('similar_match' in op for op in result['operations']), 2)
 
     def test_stale_signature_and_changed_catalog_do_not_certify_a_match(self):
         other = self.local_pair()
@@ -83,6 +84,7 @@ class SimilarMergeTests(unittest.TestCase):
         stale = self.library.merge(preview=True)
         self.assertEqual(stale['similar_db']['skipped'], 1)
         self.assertEqual(stale['destination_count'], 1)
+        self.assertEqual(stale['similar_db']['matched_files'], 0)
         self.search()
         with SimilarPhotos(self.library).connect() as db:
             db.execute("UPDATE photos SET sha=?", ('0'*64,))
@@ -103,7 +105,9 @@ class SimilarMergeTests(unittest.TestCase):
         self.local_pair()
         self.search()
         self.search(stopped=True)
-        self.assertEqual(self.library.merge(preview=True)['destination_count'], 1)
+        preview = self.library.merge(preview=True)
+        self.assertEqual(preview['similar_db']['matched_files'], 0)
+        self.assertEqual(preview['destination_count'], 1)
         for name in ('x.png', 'y.png'):
             shutil.copy2(self.image, self.a / name)
         result = self.search(limit=1)

@@ -341,6 +341,68 @@ class SimilarTests(unittest.TestCase):
         self.assertEqual(page['copies'], str(self.root / 'similar_find' / 'photos'))
         self.assertEqual(page['database'], str(self.store.db))
 
+    def test_result_views_filter_before_pagination_and_allow_near_removal(self):
+        for i in range(11):
+            self.image(f'a/exact-{i}-one.png', extra=i)
+            self.image(f'a/exact-{i}-two.png', extra=i)
+        near_original = self.image('a/near-one.png', extra=15)
+        preserved = self.image('a/near-two.png', color=(254, 0, 0), extra=15)
+        self.scan()
+
+        url = '/api/similar?source=a'
+        self.assertEqual(self.client.get(url).json['total'], 12)
+        first = self.client.get(url + '&kind=exact').json
+        second = self.client.get(url + '&kind=exact&offset=10').json
+        self.assertEqual((first['total'], len(first['groups']), len(second['groups'])), (11, 10, 1))
+        self.assertTrue(all(group['exact'] for group in first['groups'] + second['groups']))
+        near = self.client.get(url + '&kind=near').json
+        self.assertEqual(near['total'], 1)
+        group, = near['groups']
+        self.assertFalse(group['exact'])
+        victim, keep = group['items']
+        self.assertEqual(victim['path'], str(near_original))
+        self.assertEqual(keep['path'], str(preserved))
+        suggested = self.client.get('/api/similar/selection?source=a').json['items']
+        self.assertNotIn(victim['id'], {item['id'] for item in suggested})
+
+        response = self.post('remove', dict(source_ids=['a'], id=victim['id'], keep=keep['id'],
+                                            confirm_path=victim['path']))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(Path(response.json['copy']).is_file())
+        self.assertTrue(preserved.is_file())
+        self.assertFalse(near_original.exists())
+        self.assertEqual(self.client.get(url + '&kind=near').json['total'], 0)
+        self.assertEqual(self.client.get(url + '&kind=exact').json['total'], 11)
+        self.assertEqual(self.client.get(url + '&history=1').json['total'], 1)
+
+    def test_duplicate_paths_export_reads_all_saved_exact_matches(self):
+        route = '/api/similar/duplicate-paths.txt'
+        query = '?source=b&source=a'
+        self.assertEqual(self.client.get(route + query).status_code, 404)
+        self.assertFalse(self.store.db.exists())
+
+        expected = []
+        for i in range(12):
+            expected.append(self.image(f'a/사진 {i}.png', extra=i))
+            expected.append(self.image(f'b/복사 {i}.png', extra=i))
+        self.image('b/유사.png', color=(254, 0, 0))
+        removed = self.image('b/삭제.png')
+        self.image('a/단독.png', extra=12)
+        self.scan(ids=['a', 'b'])
+        self.assertGreater(self.page()['total'], self.page()['limit'])
+        with self.store.connect() as db:
+            db.execute("UPDATE photos SET deleted='removed' WHERE path=?", (str(removed),))
+
+        reopened = create_app(self.root, self.root, self.root / 'db').test_client()
+        with reopened.get(route + query) as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.mimetype, 'text/plain')
+            self.assertTrue(response.cache_control.no_store)
+            self.assertIn('attachment; filename=duplicate-paths.txt', response.headers['Content-Disposition'])
+            self.assertEqual(response.data.decode('utf-8'), ''.join(f'{path}\n' for path in sorted(expected)))
+        self.assertEqual(reopened.get(route + '?source=a').status_code, 404)
+        self.assertEqual(reopened.get(route + '?source=unknown').status_code, 400)
+
     def test_web_job_and_previews(self):
         self.image('a/a.png')
         self.image('a/b.png')

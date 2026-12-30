@@ -53,12 +53,17 @@
   <progress id="similar-progress" aria-label="이번 검사 진행률" hidden></progress>
   <small id="similar-current"></small>
   <p id="similar-error" role="alert"></p>
-  <div class="tools">
-    <h3 id="similar-count">저장된 비교 결과</h3>
-    <label><input id="similar-history" type="checkbox"> 원본 삭제 이력만 보기</label>
-    <button id="similar-prev" disabled>이전</button><button id="similar-next" disabled>다음</button>
+  <div id="similar-views" class="tools" role="group" aria-label="비교 결과 유형">
+    <button type="button" data-kind="exact" aria-pressed="true">내용 동일</button>
+    <button type="button" data-kind="near" aria-pressed="false">화면 유사 후보</button>
+    <button type="button" data-kind="history" aria-pressed="false">원본 삭제 이력</button>
   </div>
   <div class="tools">
+    <h3 id="similar-count" aria-live="polite">저장된 비교 결과</h3>
+    <button id="similar-prev" disabled>이전</button><button id="similar-next" disabled>다음</button>
+  </div>
+  <div class="tools" id="similar-bulk">
+    <button id="similar-export" disabled>중복 경로 TXT 다운로드</button>
     <button id="similar-select-all">동일 원본 일괄 선택</button>
     <button id="similar-clear">선택 해제</button>
     <button id="similar-apply" disabled>선택 삭제</button>
@@ -71,7 +76,6 @@
     <ol id="similar-review"></ol>
     <div class="tools"><button id="similar-back" autofocus>취소</button><button id="similar-proceed"></button></div>
   </dialog>
-  <p>사진을 누르면 새 창에서 열립니다. 유사 후보는 서로 다른 사진일 수 있으니 원본을 삭제하기 전에 직접 확인하세요.</p>
   <div id="similar-results"></div>
   <dialog id="similar-confirm">
     <h3>선택한 소스 원본 1장을 삭제할까요?</h3>

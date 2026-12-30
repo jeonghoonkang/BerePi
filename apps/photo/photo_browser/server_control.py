@@ -7,6 +7,8 @@ import threading
 import time
 
 from db_locks import LockBusyError, exclusive_file_lock
+from txt_migrations import TARGETS, migrate
+from txt_versions import prepare_history
 from library import atomic_json, now, uid
 
 
@@ -47,8 +49,9 @@ def history(db):
 
 
 def record_history(db, record):
-    rows = (history(db) + [record])[-HISTORY_LIMIT:]
     path = db / HISTORY
+    rows = prepare_history(path, history(db))
+    rows = (rows + [dict(record, txt_version=TARGETS['server'])])[-HISTORY_LIMIT:]
     temporary = db / (HISTORY + '.' + uid() + '.tmp')
     try:
         with temporary.open('x', encoding='utf-8') as stream:
@@ -83,6 +86,8 @@ def ensure_server_stopped(db, timeout=120, stream=None):
         # A deleted runtime record can be recovered from local launch history.
         rows = history(db)
         record = rows[-1] if rows else None
+        if isinstance(record, dict):
+            record = migrate('server', record.get('txt_version', 1), record, location=HISTORY, validate_only=True)
     if (not isinstance(record, dict) or record.get('db') != str(db)
             or record.get('state') != 'running' or not isinstance(record.get('instance_id'), str)
             or not isinstance(record.get('pid'), int) or record['pid'] <= 0):
@@ -118,9 +123,16 @@ class LocalServerControl:
         self.done = threading.Event()
         self.thread = None
 
+    def _record_history(self, record):
+        try:
+            record_history(self.db, record)
+        except (ValueError, OSError) as exc:
+            # Runtime ownership and shutdown must work even for unreadable archives.
+            print(f'{HISTORY} 기록 보류 · {exc}', file=sys.stderr, flush=True)
+
     def start(self):
         save_record(self.db / RUNTIME, self.record)
-        record_history(self.db, self.record)
+        self._record_history(self.record)
         self.thread = threading.Thread(target=self.watch, name='photo-local-control', daemon=True)
         self.thread.start()
 
@@ -157,4 +169,4 @@ class LocalServerControl:
         self.stop_watching()
         final = {**self.record, 'state': 'stopped', 'stopped_at': now()}
         save_record(self.db / RUNTIME, final)
-        record_history(self.db, final)
+        self._record_history(final)

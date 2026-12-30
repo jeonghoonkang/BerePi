@@ -19,6 +19,33 @@ class BrowserTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_photo_browser_license_in_guide(self):
+        readme = self.client.get('/guide/README.md').get_data(as_text=True)
+        self.assertIn('href="LICENSE"', readme)
+        self.assertIn('href="LICENSE#photo-browser-personal-use-license"', readme)
+        response = self.client.get('/guide/LICENSE')
+        self.assertEqual(response.status_code, 200)
+        text = response.get_data(as_text=True)
+        self.assertIn('무료 개인 사용', text)
+        self.assertIn('사전 서면 허가', text)
+        self.assertIn('재배포', text)
+        self.assertIn('id="photo-browser-personal-use-license"', text)
+        self.assertIn('Free Personal Use', text)
+        self.assertIn('prior written permission', text)
+        self.assertIn('Redistribution', text)
+        korean, english = text.split('id="photo-browser-personal-use-license"', 1)
+        for version in (korean, english):
+            self.assertIn('Adobe Photoshop', version)
+            self.assertIn('Photo Browser API', version)
+            self.assertIn('BSD 2-Clause', version)
+        self.assertIn('이 라이선스에 동의한 이용자', korean)
+        self.assertIn('직접 호출하여', korean)
+        self.assertIn('소급 적용되지 않습니다', korean)
+        self.assertIn('If you accept this license', english)
+        self.assertIn('call it directly', english)
+        self.assertIn('does not retroactively apply', english)
+        self.assertEqual(self.client.get('/guide/app.py').status_code, 404)
+
     def test_navigation_and_recursive_scan(self):
         result = self.client.get('/api/browse', query_string={'path': str(self.root)}).json
         self.assertIsNone(result['parent'])

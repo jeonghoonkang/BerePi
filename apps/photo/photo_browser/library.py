@@ -969,30 +969,27 @@ class Library:
                 stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
     @staticmethod
-    def merge_content_keys(items):
-        """Exact media identity is independent of source, filename and classification."""
-        return {(item['sha256'], item['size_bytes']) for item in items
-                if item['lifecycle']['status'] == 'active'
-                and item.get('media_type') in {'image', 'video'} and item.get('sha256')}
-
-    @staticmethod
-    def managed_by_content(items):
-        """Index existing catalog locations once, then verify disk bytes before sharing."""
-        paths = defaultdict(dict)
+    def index_managed(root, items, files, hashes):
+        """Include all sources, plus supported files left outside the catalog."""
+        managed = hashes['managed'] = defaultdict(dict)
+        unindexed = hashes['unindexed'] = defaultdict(list)
+        known = set()
         for item in items:
-            if item['lifecycle']['status'] != 'active' or item.get('media_type') not in {'image', 'video'}:
-                continue
             for loc in item['locations']:
-                if loc['role'] == 'managed' and loc.get('status') == 'available' and loc.get('path'):
-                    content = (item['sha256'], item['size_bytes'])
-                    paths[content][loc['path']] = True
-        return paths
-
-    @staticmethod
-    def planned_content(item):
-        content = (item['sha256'], item['size_bytes'])
-        # Catalog SHA-256/size is authoritative; similarity search is optional.
-        return content
+                if loc['role'] != 'managed' or not loc.get('path'):
+                    continue
+                # An older version may still exist after a source edit. Its old
+                # digest cannot be inferred from the item's current contents.
+                if loc.get('status') == 'stale' and item['lifecycle']['status'] == 'active':
+                    continue
+                known.add(loc['path'])
+                if (item['lifecycle']['status'] == 'active' and loc.get('status') == 'available'
+                        and item.get('media_type') in {'image', 'video'}):
+                    managed[item['sha256'], item['size_bytes']][loc['path']] = True
+        for relative, info in files.items():
+            path = root / relative
+            if str(path) not in known and path.suffix.lower() in EXTENSIONS and not path.name.startswith('._'):
+                unindexed[info['size_bytes']].append(str(path))
 
     def existing_managed_copy(self, root, item, reserved, hashes, on_compare, planned=None):
         if item.get('media_type') not in {'image', 'video'}:
@@ -1000,7 +997,7 @@ class Library:
         content_key = (item['sha256'], item['size_bytes'])
         # Only a dry run may share a path that has not been published yet.
         if planned is not None:
-            prior = planned.get(self.planned_content(item))
+            prior = planned.get(content_key)
             if prior is not None:
                 return prior
         paths = hashes.get('managed', {}).get(content_key, ())
@@ -1008,7 +1005,16 @@ class Library:
             preferred = hashes['similar_targets'].get(content_key)
             if preferred:
                 paths = chain((preferred,), paths)
-        for value in paths:
+        # Only read uncatalogued media in matching size buckets. Each candidate
+        # is indexed by its actual digest once, even for many equal-size inputs.
+        def candidates():
+            for value in paths:
+                yield value, False
+            bucket = hashes.get('unindexed', {}).get(item['size_bytes'])
+            while bucket:
+                yield bucket.pop(), True
+
+        for value, unindexed in candidates():
             path = Path(value)
             key = os.path.normcase(str(path.absolute()))
             try:
@@ -1024,14 +1030,17 @@ class Library:
                     if on_compare:
                         on_compare(path)
                     hashes[signature] = digest(path)
-                if hashes[signature] == item['sha256']:
+                checksum = hashes[signature]
+                if unindexed:
+                    hashes['managed'][checksum, stat.st_size][value] = True
+                if checksum == item['sha256']:
                     reserved[key] = item['sha256']
                     return path
             except OSError:
                 continue
         return None
 
-    def resolve_merge_target(self, root, item, reserved, hashes, on_compare=None, allow_fast=True, planned=None):
+    def resolve_merge_target(self, root, item, reserved, hashes, on_compare=None, allow_fast=True, planned=None, operation=None):
         """Choose the same non-destructive path for preview, capacity check and copy."""
         fast = self.fast_merge_target(root, item, reserved) if allow_fast else None
         if fast is not None:
@@ -1040,6 +1049,8 @@ class Library:
         original = self.merge_target(root, item)
         shared = self.existing_managed_copy(root, item, reserved, hashes, on_compare, planned)
         if shared is not None:
+            if operation is not None and shared != original:
+                operation['rename_reason'] = 'existing_managed'
             return shared
         number = 0
         while True:
@@ -1067,9 +1078,7 @@ class Library:
                 continue
             reserved[key] = item['sha256']
             if planned is not None and item.get('media_type') in {'image', 'video'}:
-                content = self.planned_content(item)
-                if planned.get(content) is None:
-                    planned[content] = candidate
+                planned[item['sha256'], item['size_bytes']] = candidate
             return candidate
 
     @staticmethod
@@ -1095,13 +1104,13 @@ class Library:
                     raise
             shutil.copystat(temporary, target)
 
-    def merge_space(self, root, items, pending, progress, hashes=None, source_id=None, shared=None):
+    def merge_space(self, root, items, pending, progress, hashes=None, source_id=None):
         targets = {}
         reserved, hashes = {}, {} if hashes is None else hashes
-        if shared is None:
-            shared = self.merge_content_keys(pending)
-        hashes['managed'] = self.managed_by_content(items)
-        planned = dict.fromkeys(shared)
+        if 'managed' not in hashes:
+            from merge_history import directory_snapshot
+            self.index_managed(root, items, directory_snapshot(root)['files'], hashes)
+        planned = {}
         fast_count = 0
         dirty_estimates = []
         from place_lookup import current_policy
@@ -1307,16 +1316,14 @@ class Library:
         state['similar_db'] = similar.summary
         reserved = {}
         hashes = {'similar_matches': similar.matches, 'similar_targets': similar.preferred}
-        # Include completed items when resuming so a newly published copy can serve
-        # the other sources even if only one source remains in the pending list.
-        content_keys = self.merge_content_keys(i for i in items if i['media_id'] in wanted)
-        planned = dict.fromkeys(content_keys) if preview else None
-        if preview:
-            hashes['managed'] = self.managed_by_content(items)
+        from merge_history import directory_snapshot
+        inventory = history.data['before'] if history else directory_snapshot(root, progress)
+        self.index_managed(root, items, inventory['files'], hashes)
+        planned = {} if preview else None
         if not preview:
             pending = [item for item in items if item['media_id'] in wanted
                        and item['media_id'] not in completed and item['lifecycle']['status'] == 'active']
-            space = self.merge_space(root, items, pending, progress, hashes=hashes, source_id=source_id, shared=content_keys)
+            space = self.merge_space(root, items, pending, progress, hashes=hashes, source_id=source_id)
             state['disk_space'] = space
             if not space['ok']:
                 details = ' / '.join(f"{v['path']}: 여유 {v['free_bytes'] / 1048576:.1f} MiB, 필요 {v['required_bytes'] / 1048576:.1f} MiB"
@@ -1403,51 +1410,53 @@ class Library:
                 if match:
                     similar.check_original(item['media_id'])
                     op['similar_match'] = match
-                previous_plan = planned.get(self.planned_content(item)) if preview else None
                 fast = self.fast_merge_target(root, item, reserved)
                 if fast is not None:
                     target = fast
+                    if target != original and any(loc['role'] == 'managed' and loc.get('path') == str(target)
+                                                  and (loc.get('merge_verification') or {}).get('shared_managed')
+                                                  for loc in item['locations']):
+                        op['rename_reason'] = 'existing_managed'
                     reserved[os.path.normcase(str(target.absolute()))] = item['sha256']
                 else:
                     target = self.resolve_merge_target(root, item, reserved, hashes, on_compare=comparing,
-                                                       allow_fast=False, planned=planned)
+                                                       allow_fast=False, planned=planned, operation=op)
                 def record_target():
-                    op.update(destination=str(target), original_destination=str(original), renamed=target != original)
-                    if target != original:
-                        shared = (target == previous_plan or str(target) in hashes['managed'].get(content, {})
-                                  or (match is not None and str(target) == similar.preferred.get(content)))
-                        op['rename_reason'] = 'existing_managed' if shared else 'name_collision'
-                        op['renamed'] = not shared
+                    renamed = target != original and op.get('rename_reason') != 'existing_managed'
+                    op.update(destination=str(target), original_destination=str(original), renamed=renamed)
+                    if renamed:
+                        op['rename_reason'] = 'name_collision'
                 record_target()
                 if preview:
                     file_progress(target, 'merge_destination', 'preview_target', emit=False)
                     if len(operations) % 100 == 0:
                         checkpoint()
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
                 verified_copy_stat = None
+
+                def download_space(total, downloaded):
+                    remaining = max(0, (total if total is not None else item['size_bytes']) - downloaded)
+                    self.check_merge_space(root, space['db_estimated_bytes'], temporary_bytes=min(1048576, remaining))
+
                 if target.exists():
-                    # A fresh shared reference must not conceal a changed source.
-                    if fast is None and not any(
-                            loc['role'] == 'managed' and loc.get('status') == 'available'
-                            and loc.get('path') == str(target) for loc in item['locations']):
-                        with self.materialize(source_location) as source:
-                            source_stat = source.stat()
-                            if (source_stat.st_size != item['size_bytes'] or
-                                    source_stat.st_mtime_ns != item.get('mtime_ns')):
-                                if digest(source) != item['sha256']:
-                                    raise ValueError('원본이 변경되었습니다. 다시 스캔하세요.')
+                    # A new link must not silently discard a source edit since scanning.
+                    if fast is None and not any(loc['role'] == 'managed' and loc.get('status') == 'available'
+                                                and loc.get('path') == str(target) for loc in item['locations']):
+                        file_progress(state['source_file'], 'source', 'verifying_source')
+                        with self.materialize(source_location, transfer=download_space) as source:
+                            if source.stat().st_size != item['size_bytes'] or digest(source) != item['sha256']:
+                                raise ValueError('스캔 후 원본이 변경되었습니다. 다시 스캔하세요.')
                     op['status'] = 'reused'
                     if fast is not None:
                         op['fast_skipped'] = True
                         state['fast_skipped_count'] += 1
                 else:
+                    if fast is not None or op.get('rename_reason') == 'existing_managed':
+                        raise ValueError('검증 후 관리 파일이 사라졌습니다. 병합을 다시 실행하세요.')
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     temporary = target.with_name('.' + uid() + '.part')
                     try:
                         file_progress(state['source_file'], 'source', 'reading_source')
-                        def download_space(total, downloaded):
-                            remaining = max(0, (total if total is not None else item['size_bytes']) - downloaded)
-                            self.check_merge_space(root, space['db_estimated_bytes'], temporary_bytes=min(1048576, remaining))
                         with self.materialize(source_location, transfer=download_space) as source:
                             file_progress(target, 'merge_destination', 'copying')
                             with source.open('rb') as incoming, temporary.open('xb') as output:
@@ -1468,7 +1477,8 @@ class Library:
                             except FileExistsError:
                                 # A file appeared after planning; compare it and choose again.
                                 hashes = {k: v for k, v in hashes.items() if isinstance(k, str)}
-                                target = self.resolve_merge_target(root, item, reserved, hashes, on_compare=comparing)
+                                op.pop('rename_reason', None)
+                                target = self.resolve_merge_target(root, item, reserved, hashes, on_compare=comparing, operation=op)
                                 record_target()
                                 if target.exists():
                                     op['status'] = 'reused'
@@ -1490,8 +1500,8 @@ class Library:
                     merge_updates[item['media_id']] = item
                     if match:
                         similar.preferred[content] = str(target)
+                    # Only verified, published paths may serve the next item.
                     if item.get('media_type') in {'image', 'video'}:
-                        # The next duplicate must pass the normal managed-file verification.
                         hashes['managed'][content][str(target)] = True
             except (MergeLowSpaceError, OSError) as exc:
                 if isinstance(exc, MergeLowSpaceError) or exc.errno == errno.ENOSPC or getattr(exc, 'winerror', None) == 112:
@@ -1551,7 +1561,7 @@ class Library:
         report['destination_conflicts'] = sorted(conflicts)
         report['renamed_count'] = sum(bool(op.get('renamed')) for op in operations)
         report['warning'] = ('같은 출력 경로에 서로 다른 내용의 파일이 예정되어 있습니다. 분류나 파일명을 조정하세요.'
-                             if conflicts else '사진·동영상은 소스·이름·분류와 관계없이 크기·SHA-256이 같으면 관리 파일 하나를 공유합니다. 같은 이름에 내용이 다르면 _중복, _중복_2 등으로 보존합니다. 미리보기 이후 파일이 바뀌면 실행 경로도 달라질 수 있습니다.')
+                             if conflicts else '소스·분류·파일명이 달라도 크기와 SHA-256이 같으면 기존 관리 파일을 재사용합니다. 같은 이름에 내용이 다르면 _중복, _중복_2 등으로 보존합니다. 미리보기 이후 파일이 바뀌면 실행 경로도 달라질 수 있습니다.')
         if places and places.warning:
             report['warning'] += '\n' + places.warning
         if state.get('warning'):

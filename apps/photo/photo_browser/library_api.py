@@ -134,7 +134,7 @@ def register_library(app, boundary, db):
                     'similar_scan', 'similar_remove', 'similar_restore', 'similar_cleanup', 'managed_duplicate_scan', 'merge_review'}
     progress_jobs = tracked_jobs | {'download', 'duplicate_trash', 'duplicate_restore'}
 
-    def launch(function, kind='verify', source_id=None, job_id=None, *, similar_resume=None):
+    def launch(function, kind='verify', source_id=None, job_id=None, *, similar_resume=None, archive_scope=None):
         job_id = job_id or uid()
         stop = threading.Event()
         with guard:
@@ -153,6 +153,8 @@ def register_library(app, boundary, db):
             jobs[job_id] = {'job_id': job_id, 'sequence': next(sequence), 'status': 'queued', 'kind': kind, 'source_id': source_id, 'created_at': now()}
             jobs[job_id]['tab'] = ('folder' if has_request_context() and request.path == '/api/folder-downloads'
                                    else panel_for(JOBS[kind][0]))
+            if archive_scope is not None:
+                jobs[job_id]['archive_scope'] = archive_scope
             if similar_resume is not None:
                 jobs[job_id]['similar_resume'] = similar_resume
             controls[job_id] = stop
@@ -175,6 +177,23 @@ def register_library(app, boundary, db):
                     scan_starts[job_id] = time.monotonic_ns()
                 record_tab_job(jobs[job_id])
                 atomic_json(library.db / 'jobs' / (job_id + '.json'), jobs[job_id])
+                from job_archive import latest_archived_job
+                prior = latest_archived_job(jobs.values(), kind, source_id, archive_scope)
+            if prior:
+                # Streaming a large archive must not block status requests.
+                from job_archive import prepare_job
+                try:
+                    active = prepare_job(library.db, prior)
+                    if active:
+                        with guard:
+                            jobs[job_id]['previous_archive'] = str(active)
+                            if str(active) != prior['archive']['path'] and jobs.get(prior['job_id']) is prior:
+                                updated = {**prior, 'archive': {**prior['archive'], 'path': str(active)}}
+                                atomic_json(library.db / 'jobs' / (component(prior['job_id']) + '.json'), updated)
+                                jobs[prior['job_id']] = updated
+                except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+                    with guard:
+                        jobs[job_id]['archive_warning'] = f'이전 작업 TXT 변환 보류 · {exc}'
             from runtime_log import Activity
             activity = Activity(library.db, 'job', kind, job_id)
             try:
@@ -737,14 +756,18 @@ def register_library(app, boundary, db):
 
     @app.get('/api/merge-reports/<report_id>/<format>')
     def merge_report_file(report_id, format):
-        if format not in {'json', 'html'}:
+        types = {'json': 'application/json', 'html': 'text/html', 'txt': 'text/plain'}
+        if format not in types:
             abort(404, description='지원하지 않는 보고서 형식입니다.')
         directory = library.db / 'reports' / 'merges'
         path = directory / (component(report_id) + '.' + format)
         if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()) or not path.is_file():
             abort(404, description='보고서가 없습니다.')
+        if format == 'txt':
+            from txt_versions import current_txt
+            path = current_txt(path)
         response = send_file(path, as_attachment=request.args.get('download') == '1', download_name=path.name,
-                             mimetype='application/json' if format == 'json' else 'text/html')
+                             mimetype=types[format])
         response.headers['Cache-Control'] = 'no-store'
         return response
 

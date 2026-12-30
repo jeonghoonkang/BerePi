@@ -476,7 +476,7 @@ class LibraryTests(unittest.TestCase):
         updates = []
         result = self.library.merge(preview=True, progress=updates.append)
         self.assertEqual(updates[0]['phase'], 'loading')
-        self.assertEqual([p['processed'] for p in updates[1:]], [0, 100, 200, 205])
+        self.assertEqual([p['processed'] for p in updates[1:] if p.get('phase') != 'report_inventory'], [0, 100, 200, 205])
         self.assertEqual(updates[-1]['percent'], 100)
         self.assertTrue(updates[-1]['current_file'].endswith('.jpg'))
         self.assertEqual(len(result['operations']), 205)
@@ -931,6 +931,7 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(result['processed'], 4)
         self.assertEqual([op['status'] for op in result['operations']], ['copied'] + ['reused'] * 3)
+        self.assertEqual(result['disk_space']['copy_bytes'], 0)
         self.assertEqual(len(list((self.root / 'organized').rglob('*.jpg'))), 1)
 
     def test_changed_original_no_overwrite_and_integrity(self):

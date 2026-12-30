@@ -353,7 +353,7 @@
         ...(result.similar_db?.message ? [result.similar_db.message] : []),
         ...(summary ? [`이번에 복사한 파일 용량 ${count(summary.copied_bytes)} 바이트 · 기존 관리 파일 재사용 ${count(summary.reused_count)}개`] : []),
         `파일명 충돌로 이름을 구분한 항목: ${count(result.renamed_count)}개 (_중복, _중복_2 등)`,
-        result.preview ? '병합 실행 시 관리 디렉토리에 복사본을 생성합니다.' : '성공한 복사본의 위치를 사진 JSON에 반영했습니다. 원본 파일은 유지합니다.',
+        result.preview ? '병합 실행 시 동일한 관리 파일은 재사용하고 없는 내용만 복사합니다.' : '성공한 복사본의 위치를 사진 JSON에 반영했습니다. 원본 파일은 유지합니다.',
       ];
     }
     if (status.kind?.startsWith('duplicate_db_')) {
@@ -398,6 +398,7 @@
       managed_directory: '보고서 집계 대상 · 관리 디렉토리', archive_entry: 'ZIP에 담는 미디어 이름'};
     const actions = {comparing_existing: '기존 파일의 SHA-256과 스캔 정보를 비교합니다. 캐시된 해시를 사용할 수 있습니다.',
       checking_space: '복사 예정 경로의 신규 용량을 계산합니다. 아직 복사 중인 파일이라는 뜻은 아닙니다.',
+      verifying_source: '기존 관리 파일에 연결하기 전에 원본의 크기와 SHA-256을 검증합니다.',
       reading_source: '복사할 원본을 읽거나 원격 원본을 임시 수신합니다.',
       copying: '원본을 임시 파일로 복사 중입니다. 표시한 관리 경로는 최종 저장 위치입니다.',
       looking_up_place: '저장된 GPS 좌표로 행정구역 이름을 조회합니다.',
@@ -469,12 +470,17 @@
     card.archive.update(status);
     card.scanDuplicates.update(status);
     card.reports.replaceChildren();
-    if (status.result?.history_report) reportLinks(card.reports, status.result.history_report.report_id);
+    if (status.result?.history_report) reportLinks(card.reports, status.result.history_report);
     if (status.kind === 'download' && status.result?.download_id) {
       if (status.result.expires_at <= Date.now() / 1000) card.reports.textContent = '다운로드 링크가 만료되었습니다. 파일을 다시 선택하세요.';
       else { const link = make('a', '선택 파일 ZIP 다운로드'); link.href = `api/downloads/${encodeURIComponent(status.result.download_id)}`; link.download = ''; link.target = '_blank'; link.rel = 'noopener'; card.reports.append(link); }
     }
     const summary = jobSummary(status);
+    if (status.previous_archive) summary.push('이전 작업 기준 TXT · ' + status.previous_archive);
+    if (status.archive_warning) summary.push(status.archive_warning);
+    const history = status.result?.history_report;
+    if (history?.previous_archive) summary.push('병합 기준 TXT · ' + history.previous_archive);
+    if (history?.archive_warning) summary.push(history.archive_warning);
     const post = status.result?.post_merge;
     if (post) {
       if (post.stage === 'awaiting_choice') summary.push('병합 직후 중복 ' + post.group_count + '그룹 발견 · 병합 후 검사에서 처리 방법 선택');
@@ -552,8 +558,11 @@
     return watching;
   }
   let reportOffset = 0;
-  function reportLinks(container, id) {
-    for (const [format, label] of [['html', 'HTML 보고서 보기'], ['json', 'JSON 다운로드']]) {
+  function reportLinks(container, report) {
+    const id = report.report_id;
+    const formats = [['html', 'HTML 보고서 보기'], ['json', 'JSON 다운로드']];
+    if (report.files?.txt) formats.unshift(['txt', '재사용 기록 TXT']);
+    for (const [format, label] of formats) {
       const link = make('a', label);
       link.href = `api/merge-reports/${encodeURIComponent(id)}/${format}${format === 'json' ? '?download=1' : ''}`;
       link.target = '_blank'; link.rel = 'noopener'; link.style.marginRight = '16px'; container.append(link);
@@ -568,7 +577,7 @@
       row.append(make('p', `병합 ID: ${report.merge_id}${report.resumed ? ' · 이어하기' : ''}`));
       row.append(make('p', `대상 ${counts.target_count} · 새 복사 ${counts.copied_count} · 동일 내용 재사용 ${counts.reused_count} · 이름 변경 복사 ${counts.renamed_copied_count} · 오류 ${counts.error_count}`));
       if (report.after) row.append(make('p', `관리 파일 ${report.before.file_count} → ${report.after.file_count}개 · ${(report.before.total_bytes / 1048576).toFixed(2)} → ${(report.after.total_bytes / 1048576).toFixed(2)} MiB`));
-      reportLinks(row, report.report_id); el('merge-report-list').append(row);
+      reportLinks(row, report); el('merge-report-list').append(row);
     }
     reportOffset += result.items.length;
     el('more-merge-reports').hidden = reportOffset >= result.total;

@@ -7,6 +7,8 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from txt_migrations import TARGETS, migrate
+from txt_versions import prepare_history
 from library import uid
 
 
@@ -17,7 +19,7 @@ class DirectoryHistory:
         self.path = Path(db) / 'history.txt'
         self.lock = threading.Lock()
 
-    def _read(self):
+    def _read(self, *, writing=False):
         entries, invalid = deque(maxlen=self.limit), 0
         if self.path.exists():
             with self.path.open(encoding='utf-8') as stream:
@@ -26,14 +28,21 @@ class DirectoryHistory:
                         continue
                     try:
                         entry = json.loads(line)
-                        if (not isinstance(entry, dict) or not isinstance(entry.get('id'), str)
-                                or not isinstance(entry.get('path'), str) or not Path(entry['path']).is_absolute()
-                                or not isinstance(entry.get('recursive'), bool)
-                                or datetime.fromisoformat(entry['recorded_at']).tzinfo is None):
+                        if not isinstance(entry, dict):
                             raise ValueError('Invalid history record')
-                        entries.append(entry)
-                    except (ValueError, KeyError, TypeError):
+                    except ValueError:
                         invalid += 1
+                        continue
+                    if writing:
+                        # Keep raw rows until the complete migration is validated.
+                        # Never drop a future row just because a field was renamed.
+                        entries.append(entry)
+                    else:
+                        try:
+                            migrate('directory', entry.get('txt_version', 1), entry, validate_only=True)
+                            entries.append(entry)
+                        except ValueError:
+                            invalid += 1
         return list(entries), invalid
 
     def entries(self):
@@ -43,10 +52,12 @@ class DirectoryHistory:
 
     def add(self, path, recursive=False):
         with self.lock:
-            entries, invalid = self._read()
+            entries, invalid = self._read(writing=True)
+            entries = prepare_history(self.path, entries)
             if invalid:
                 shutil.copy2(self.path, self.path.with_name('history.corrupt.' + uid() + '.txt'))
-            entry = {'id': uid(), 'recorded_at': datetime.now(timezone(timedelta(hours=9))).isoformat(timespec='microseconds'),
+            entry = {'txt_version': TARGETS['directory'], 'id': uid(),
+                     'recorded_at': datetime.now(timezone(timedelta(hours=9))).isoformat(timespec='microseconds'),
                      'path': str(path), 'recursive': recursive}
             entries.append(entry)
             entries = entries[-self.limit:]

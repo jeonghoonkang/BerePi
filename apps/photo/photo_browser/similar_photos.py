@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import stat
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from flask import abort, jsonify, request, send_file
@@ -349,17 +349,21 @@ class SimilarPhotos:
             return state
 
     @staticmethod
-    def active_groups(scope, source_count):
+    def active_groups(scope, source_count, kind='all'):
+        eligible = 'count(DISTINCT source)>1' if source_count > 1 else 'count(*)>1'
+        exact = "count(sha)=count(*) AND min(sha)=max(sha) AND min(sha)<>''"
+        group_filter = {'all': '', 'exact': f' AND ({exact})', 'near': f' AND NOT ({exact})'}[kind]
         return ("""SELECT scope,group_id FROM members JOIN photos USING(id)
-                   WHERE scope=? AND deleted IS NULL GROUP BY group_id HAVING """ +
-                ('count(DISTINCT source)>1' if source_count > 1 else 'count(*)>1')), (scope,)
+                   WHERE scope=? AND deleted IS NULL GROUP BY group_id HAVING """
+                + eligible + group_filter, (scope,))
 
-    def page(self, ids, offset, history):
+    def page(self, ids, offset, history, kind='all'):
         sources = self.sources()
         result = dict(sources=[dict(source_id=key, root=s['root']) for key, s in sources.items()],
                       managed_root=self.library.config()['managed_root'], root=str(self.root),
                       copies=str(self.copies), trash=str(self.trash), database=str(self.db), groups=[], total=0, offset=offset, limit=10)
         with self.connect() as db:
+            db.execute('BEGIN')
             if not ids:
                 last = db.execute("SELECT value FROM settings WHERE key='selection'").fetchone()
                 ids = [key for key in json.loads(last[0]) if key in sources] if last else []
@@ -378,7 +382,7 @@ class SimilarPhotos:
                         (SELECT 1 FROM members n WHERE n.scope=? AND n.id=m.id)))"""
                 params = (scope, scope.removeprefix(SOURCE_SCOPE), scope)
             else:
-                groups, params = self.active_groups(scope, len(selected))
+                groups, params = self.active_groups(scope, len(selected), kind)
             result['total'] = db.execute('SELECT count(*) FROM (' + groups + ')', params).fetchone()[0]
             for row in db.execute(groups + ' ORDER BY scope,group_id LIMIT ? OFFSET ?', (*params, result['limit'], offset)):
                 members = db.execute("""SELECT id,source,path,sha,p.size,deleted,copied FROM members m JOIN photos p USING(id)
@@ -386,11 +390,34 @@ class SimilarPhotos:
                     ORDER BY deleted IS NOT NULL, source, path""",
                     (row['scope'], row['group_id'], history)).fetchall()
                 result['groups'].append(dict(size=members[0]['size'],
-                    exact=len({m['sha'] for m in members}) == 1,
+                    exact=bool(members[0]['sha']) and all(m['sha'] == members[0]['sha'] for m in members),
                     items=[dict(id=m['id'], path=m['path'], source=m['source'], deleted=m['deleted'],
                                 managed=False, copy=str(self.stored_path(m))
                                 if m['deleted'] and m['copied'] else None) for m in members]))
         return result
+
+    def duplicate_paths(self, ids):
+        sources, scope = self.selection(ids)
+        if self.db.resolve() != self.db:
+            raise ValueError('잘못된 유사 사진 DB 경로입니다.')
+        if not self.db.is_file():
+            return []
+
+        # Match stored content hashes within the selected scan scope, including
+        # exact matches in groups that also contain visually similar photos.
+        with closing(sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True)) as db:
+            rows = db.execute("""WITH active AS (
+                    SELECT m.source, p.path, p.size, p.sha
+                    FROM members m JOIN photos p USING(id)
+                    WHERE m.scope=? AND m.source<>'@managed' AND p.deleted IS NULL
+                      AND p.error IS NULL AND p.sha<>''
+                ), exact AS (
+                    SELECT size, sha FROM active GROUP BY size, sha
+                    HAVING count(*)>1 AND count(DISTINCT source)>=?
+                )
+                SELECT path FROM active JOIN exact USING(size, sha) ORDER BY path""",
+                (scope, min(len(sources), 2)))
+            return [path for (path,) in rows]
 
     def source_path(self, row, *, sources=None, managed=None):
         source = (self.sources() if sources is None else sources).get(row['source'])
@@ -692,7 +719,7 @@ def register_similar(app, library, launch, body):
         scanner = SimilarPhotos(library, app.config.get('PHOTO_BROWSER_VERSION'), job_id)
         return launch(lambda progress, stopped: scanner.scan(ids, limit, progress, stopped, auto_continue,
                                                               **scan_options),
-                      'similar_scan', job_id=job_id, similar_resume=options)
+                      'similar_scan', job_id=job_id, similar_resume=options, archive_scope=scope)
 
     def recover_scan(job, legacy_running):
         options = job.get('similar_resume')
@@ -731,7 +758,26 @@ def register_similar(app, library, launch, body):
     @app.get('/api/similar')
     def similar_page():
         offset = max(0, int(request.args.get('offset', 0)))
-        return jsonify(store.page(request.args.getlist('source'), offset, request.args.get('history') == '1'))
+        kind = request.args.get('kind', 'all')
+        if kind not in {'all', 'exact', 'near'}:
+            raise ValueError('비교 결과 유형이 올바르지 않습니다.')
+        return jsonify(store.page(request.args.getlist('source'), offset, request.args.get('history') == '1', kind))
+
+    @app.get('/api/similar/duplicate-paths.txt')
+    def similar_duplicate_paths():
+        try:
+            paths = store.duplicate_paths(request.args.getlist('source'))
+        except sqlite3.Error as exc:
+            app.logger.warning('중복 경로 내보내기 실패 · %s', exc)
+            abort(503, description='유사 사진 DB를 읽을 수 없습니다.')
+        if not paths:
+            abort(404, description='선택한 소스 조합에 저장된 동일 사진 경로가 없습니다.')
+        if any('\n' in path or '\r' in path for path in paths):
+            raise ValueError('줄바꿈 문자가 포함된 경로는 한 줄에 한 경로 형식으로 내보낼 수 없습니다.')
+        response = send_file(io.BytesIO(('\n'.join(paths) + '\n').encode('utf-8')),
+                             mimetype='text/plain', as_attachment=True, download_name='duplicate-paths.txt')
+        response.cache_control.no_store = True
+        return response
 
     @app.post('/api/similar/scan')
     def similar_scan():

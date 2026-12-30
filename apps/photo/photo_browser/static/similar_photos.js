@@ -8,6 +8,9 @@
     return item;
   };
   const selected = () => Array.from(el('sources').querySelectorAll('input:checked'), input => input.value);
+  const viewButtons = el('views').querySelectorAll('button[data-kind]');
+  const viewLabels = {exact:'내용 동일', near:'화면 유사 후보', history:'원본 삭제 이력'};
+  let view = 'exact';
   let page, timer, jobId, pending, cleanupPlan, generation = 0;
   async function api(path, data) {
     const res = await fetch('api/' + path, {
@@ -36,18 +39,25 @@
     el('results').querySelectorAll('button').forEach(button => { button.disabled = !!id; });
   }
   const marked = new Map();
-  let batch;
+  let batch, exporting = false;
   function selectionTools() {
-    const restore = el('history').checked;
+    const restore = view === 'history';
     el('selected').textContent = number(marked.size) + '장 선택 · 최대 3,000장';
     el('select-all').textContent = restore ? '삭제 원본 일괄 선택' : '동일 원본 일괄 선택';
     el('apply').textContent = restore ? '선택 복원…' : '선택 삭제…';
-    el('rule').textContent = restore ?
+    el('bulk').hidden = view === 'near';
+    el('export').hidden = view !== 'exact';
+    el('rule').textContent = view === 'near' ?
+      '사진을 눌러 원본을 비교하고, 남길 사진을 지정한 뒤 한 장씩 삭제할 수 있습니다. 삭제한 사진은 원본 삭제 이력에서 복원할 수 있습니다.' : restore ?
       '원래 경로로 복원합니다. 이미 파일이 있으면 건너뜁니다. 일괄 선택은 최근 삭제한 원본부터 적용합니다.' :
       '전체 결과에서 내용이 동일한 그룹만 일괄 선택합니다. 소스 ID와 경로 순으로 첫 원본을 남기고, 여러 소스에서는 그 소스 전체를 남깁니다. 삭제 후 원본 삭제 이력에서 복원할 수 있습니다.';
     el('apply').disabled = el('clear').disabled = !!jobId || !marked.size;
     el('select-all').disabled = !!jobId || !selected().length;
-    el('history').disabled = !!jobId;
+    el('export').disabled = !!jobId || restore || exporting || !selected().length;
+    viewButtons.forEach(button => {
+      button.disabled = !!jobId;
+      button.setAttribute('aria-pressed', String(button.dataset.kind === view));
+    });
     el('results').querySelectorAll('input[type=checkbox]').forEach(box => {
       box.checked = marked.has(box.value);
       box.disabled = !!jobId;
@@ -76,8 +86,32 @@
     return label;
   }
   el('clear').onclick = () => { marked.clear(); selectionTools(); };
+  el('export').onclick = safe(async () => {
+    const query = new URLSearchParams();
+    selected().forEach(id => query.append('source', id));
+    exporting = true;
+    selectionTools();
+    try {
+      const res = await fetch('api/similar/duplicate-paths.txt?' + query, {
+        cache: 'no-store', headers: {'X-Photo-Browser': '1'}
+      });
+      if (!res.ok) {
+        const result = await res.json().catch(() => ({}));
+        throw new Error(result.error || '다운로드 실패 ' + res.status);
+      }
+      const url = URL.createObjectURL(await res.blob());
+      const link = make('a');
+      link.href = url;
+      link.download = 'duplicate-paths.txt';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } finally {
+      exporting = false;
+      selectionTools();
+    }
+  });
   el('select-all').onclick = safe(async () => {
-    const token = generation, query = new URLSearchParams({history:el('history').checked ? '1' : '0'});
+    const token = generation, query = new URLSearchParams({history:(view === 'history') ? '1' : '0'});
     selected().forEach(id => query.append('source', id));
     const result = await api('similar/selection?' + query);
     if (token !== generation || jobId) return;
@@ -87,7 +121,7 @@
     selectionTools();
   });
   el('apply').onclick = safe(async () => {
-    const restore = el('history').checked;
+    const restore = view === 'history';
     const review = el('review');
     review.replaceChildren();
     const items = [];
@@ -149,10 +183,10 @@
     if (item.copy) details.append(make('summary', '복원용 파일 경로'), make('small', item.copy));
     else details.hidden = true;
     box.append(link, make('strong', item.source), make('p', item.path), details);
-    if ((item.deleted && item.copy) || (exact && !el('history').checked)) box.append(markControl(item, items));
+    if ((item.deleted && item.copy) || (exact && view !== 'history')) box.append(markControl(item, items));
     if (item.deleted) {
       box.append(make('small', '원본 삭제 · ' + new Date(item.deleted).toLocaleString('ko-KR')));
-    } else if (!el('history').checked) {
+    } else if (view !== 'history') {
       const remove = make('button', '이 원본 삭제…');
       remove.disabled = !!jobId;
       remove.onclick = () => confirmRemoval(item, items);
@@ -162,7 +196,7 @@
   }
   function render() {
     const {total, offset, groups, limit} = page;
-    el('count').textContent = number(total) + '개 그룹' + (total ? ' · ' + number(offset + 1) + '–' + number(offset + groups.length) : '');
+    el('count').textContent = viewLabels[view] + ' · ' + number(total) + '개 그룹' + (total ? ' · ' + number(offset + 1) + '–' + number(offset + groups.length) : '');
     el('prev').disabled = !offset;
     el('next').disabled = offset + limit >= total;
     const list = el('results');
@@ -171,7 +205,7 @@
     groups.forEach(({items, size, exact}, index) => {
       const row = make('div');
       row.className = 'similar-grid';
-      const title = (exact ? '내용 동일' : '화면 유사 후보') + ' · 원본 ' +
+      const title = viewLabels[view] + ' · 원본 ' +
         number(items.filter(item => !item.deleted).length) + '장 · 각 ' + number(size) + ' 바이트';
       list.append(make('h4', '#' + (offset + index + 1) + '  ' + title), row);
       let shown = 0;
@@ -191,7 +225,9 @@
   }
   async function load(offset = 0, initial = false) {
     const token = ++generation;
-    const query = new URLSearchParams({offset, history: el('history').checked ? '1' : '0'});
+    const query = new URLSearchParams({offset});
+    if (view === 'history') query.set('history', '1');
+    else query.set('kind', view);
     if (!initial) {
       selected().forEach(id => query.append('source', id));
       if (!selected().length) {
@@ -452,7 +488,7 @@
       });
       page.remaining = null;
       marked.clear();
-      el('history').checked = false;
+      if (view === 'history') view = 'exact';
       display({...job, status: 'queued', progress: {source_ids}});
     } finally { busy(jobId); }
   });
@@ -472,7 +508,18 @@
   });
   el('stop').onclick = safe(async () => display(await api('jobs/' + jobId + '/stop', {})));
   el('reload').onclick = open;
-  el('history').onchange = safe(() => { marked.clear(); selectionTools(); return load(); });
+  viewButtons.forEach(button => {
+    button.onclick = safe(async () => {
+      if (view === button.dataset.kind) return;
+      view = button.dataset.kind;
+      marked.clear();
+      el('results').replaceChildren();
+      el('count').textContent = viewLabels[view];
+      el('prev').disabled = el('next').disabled = true;
+      selectionTools();
+      await load();
+    });
+  });
   el('prev').onclick = safe(() => load(Math.max(0, page.offset - page.limit)));
   el('next').onclick = safe(() => load(page.offset + page.limit));
   el('cancel').onclick = () => el('confirm').close();

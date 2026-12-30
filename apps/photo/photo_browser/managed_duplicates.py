@@ -14,7 +14,7 @@ import zlib
 from flask import abort, jsonify, request, send_file
 from db_locks import LockBusyError, exclusive_file_lock
 from library import IMAGE_EXTENSIONS, digest, now, uid
-from managed_scan_archive import archive_path, archive_scan, list_archives
+from managed_scan_archive import archive_path, archive_scan, list_archives, previous_scan
 from similar_photos import SimilarPhotos, SOURCE_SCOPE, Stopped, signature
 
 
@@ -299,7 +299,7 @@ def scan_files(library, job_id, page):
     raise ValueError('해당 검사의 처리 파일 목록을 찾을 수 없습니다.')
 
 
-def save_file_list(library, run):
+def save_file_list(library, run, *, manual=False):
     def rows(db):
         # Finished pages are immutable. Release each read before formatting it
         # so exporting an older run never holds a lock for the whole report.
@@ -313,8 +313,8 @@ def save_file_list(library, run):
 
     try:
         with closing(sqlite3.connect(scan_path(library).as_uri() + '?mode=ro', uri=True)) as db:
-            return archive_scan(library, run, rows(db))
-    except (sqlite3.Error, zlib.error) as exc:
+            return archive_scan(library, run, rows(db), manual=manual)
+    except (sqlite3.Error, zlib.error, KeyError, OverflowError) as exc:
         raise ValueError('저장된 검사 목록을 읽을 수 없습니다.') from exc
 
 
@@ -370,6 +370,14 @@ def scan_managed(library, job_id, force, progress, stopped, scope='sources'):
 
         checkpoint()
         try:
+            baseline = None
+            try:
+                baseline = previous_scan(library, db, scope, check_stop)
+                if baseline:
+                    state['previous_archive'] = baseline['name']
+                    state['archive_upgraded'] = bool(baseline.get('converted_from'))
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, sqlite3.Error) as exc:
+                state['archive_warning'] = f'기존 TXT 변환 보류 · {exc}'
             previous = load_state(db, 'complete')
             if previous and previous.get('scope', 'sources') != scope:
                 previous = load_state(db, 'complete_' + scope)
@@ -471,14 +479,22 @@ def scan_managed(library, job_id, force, progress, stopped, scope='sources'):
         # Publish the TXT only after every page is committed. Export errors must
         # leave the scan and its SQLite history available for a later retry.
         try:
-            save_file_list(library, dict(state, count=inspected))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            report = dict(state, count=inspected)
+            state['archive_name'] = save_file_list(library, report)
+            if (state['status'] == 'completed' and baseline and baseline['status'] == 'completed'
+                    and baseline.get('list_digest') and report.get('list_digest')):
+                # TXT has no reliable file signatures. Compare its recorded contents
+                # separately, never use it for hash reuse or trash authorization.
+                state['archive_change'] = ('unchanged' if baseline['list_digest'] == report['list_digest'] else 'changed')
+                if previous is None:
+                    state['change'] = state['archive_change']
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
             state['archive_error'] = str(exc)
-            save_state(db, 'latest', state)
-            if state['status'] == 'completed':
-                save_state(db, 'complete', state)
-                save_state(db, 'complete_' + scope, state)
-            db.commit()
+        save_state(db, 'latest', state)
+        if state['status'] == 'completed':
+            save_state(db, 'complete', state)
+            save_state(db, 'complete_' + scope, state)
+        db.commit()
         return state
 
 
@@ -567,7 +583,7 @@ def register_managed_duplicates(app, library, body, launch):
             if state and state['job_id'] == job_id:
                 run.update(state)
                 break
-        return jsonify(name=save_file_list(library, run))
+        return jsonify(name=save_file_list(library, run, manual=True))
 
     @app.get('/api/managed-duplicates/scan-archives/<name>')
     def managed_archive_read(name):
@@ -588,7 +604,7 @@ def register_managed_duplicates(app, library, body, launch):
         if type(force) is not bool:
             raise ValueError('전체 재검사 설정을 확인하세요.')
         return launch(lambda progress, stopped: scan_managed(library, job_id, force, progress, stopped, scope),
-                      'managed_duplicate_scan', job_id=job_id)
+                      'managed_duplicate_scan', job_id=job_id, archive_scope=scope)
 
     def requested_pair(data):
         pair = data.get('remove_folder'), data.get('keep_folder')

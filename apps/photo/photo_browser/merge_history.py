@@ -3,11 +3,14 @@ import html
 import os
 import shutil
 import time
+import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from library import LOCATION_FILE, PAIR_HISTORY, atomic_json, component, now, read_json, uid
+from library import LOCATION_FILE, PAIR_HISTORY, atomic_json, component, now, read_json, uid, unchanged_slot
+from txt_migrations import TARGETS
+from txt_versions import TITLES, marker, prepare_report, safe_file
 
 
 def directory_snapshot(root, progress=None):
@@ -82,7 +85,10 @@ def atomic_text(path, text):
     temporary = path.with_name(path.name + '.' + uid() + '.tmp')
     try:
         with temporary.open('w', encoding='utf-8') as stream:
-            stream.write(text)
+            if isinstance(text, str):
+                stream.write(text)
+            else:
+                stream.writelines(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -93,6 +99,41 @@ def atomic_text(path, text):
 def table(headers, rows):
     escape = lambda value: html.escape(str(value), quote=True)
     return '<table><thead><tr>' + ''.join('<th>' + escape(h) + '</th>' for h in headers) + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join('<td>' + escape(v) + '</td>' for v in row) + '</tr>' for row in rows) + '</tbody></table>'
+
+
+def comparison_order(op):
+    target = Path(op.get('destination', ''))
+    return (unicodedata.normalize('NFC', target.name).casefold(), str(target),
+            unicodedata.normalize('NFC', op['name']).casefold(), op['media_id'])
+
+
+def reuse_log(report):
+    """Keep the variable-length path last so it never shifts another column."""
+    def field(value):
+        return str(value).replace('\t', r'\t').replace('\r', r'\r').replace('\n', r'\n')
+
+    summary = report['summary']
+    yield TITLES['merge'] + '\n' + marker('merge') + '\n'
+    if report.get('previous_archive'):
+        yield f"기준 TXT  {report['previous_archive']}\n"
+    if report.get('archive_warning'):
+        yield f"기록 경고 {field(report['archive_warning'])}\n"
+    yield f"병합 ID   {report['merge_id']}\n시작 시각 {report['started_at']}\n"
+    yield f"실행 상태 {report['status']}\n새 복사 {summary['copied_count']:,}개 · 재사용 {summary['reused_count']:,}개 · 오류 {summary['error_count']:,}개\n"
+    yield '관리 파일명과 경로 순으로 정렬했습니다. 빠른 건너뛰기는 이전 검증 결과를 사용합니다.\n'
+    reused = (op for op in report['operations'] if op['status'] == 'reused')
+    for number, op in enumerate(sorted(reused, key=comparison_order), 1):
+        method = '빠른 건너뛰기' if op.get('fast_skipped') else 'SHA-256 일치'
+        yield f"\n[{number:06d}] {field(op['name'])}  ·  {method}  ·  {op['size_bytes']:,} 바이트\n"
+        for loc in op['source_locations']:
+            if report.get('scope_source_id') and loc.get('source_id') != report['scope_source_id']:
+                continue
+            yield f"  소스 ID   | {field(loc.get('source_id', ''))}\n"
+            yield f"  원본 경로 | {field(loc.get('path') or loc.get('uri', ''))}\n"
+        yield f"  예정 경로 | {field(op.get('original_destination', ''))}\n"
+        yield f"  보관 경로 | {field(op['destination'])}\n"
+        yield f"  보관 이름 | {field(Path(op['destination']).name)}\n"
+        yield f"  SHA-256   | {field(op['sha256'])}\n"
 
 
 def render_html(report):
@@ -135,9 +176,15 @@ def render_html(report):
     parts.append('<h2>이름만 중복되어 새 이름으로 복사한 파일</h2>')
     parts.append(table(['미디어 ID', '원본 위치', '변경 전 예정 경로', '새 저장 경로', '용량(bytes)'], [(o['media_id'], ' / '.join(l.get('path') or l.get('uri', '') for l in o['source_locations']), o.get('original_destination', ''), o.get('destination', ''), o['size_bytes']) for o in report['renamed_files']]))
     if report.get('compact'):
-        parts.append('<p>전체 파일이 이전 검증 결과와 동일해 파일별 상세 목록을 생략했습니다.</p>')
+        parts.append('<p>전체 파일을 빠르게 건너뛰었습니다. 파일별 경로는 재사용 기록 TXT에서 확인하세요.</p>')
     parts.append('<h2>이번 실행 처리 내역 (오류·재사용 포함)</h2>')
-    parts.append(table(['원본 이름', '소스 ID', '원본 위치', '저장 위치', '상태', '오류'], [(o['name'], ', '.join(l.get('source_id', '') for l in o['source_locations']), ' / '.join(l.get('path') or l.get('uri', '') for l in o['source_locations']), o.get('destination', ''), o['status'], o.get('error', '')) for o in report['operations']]))
+    parts.append(table(['보관 파일명', '원본 파일명', '소스 ID', '원본 경로', '보관 경로', '처리 결과', '오류'], (
+        (Path(o.get('destination', '')).name, o['name'],
+         ', '.join(l.get('source_id', '') for l in o['source_locations']),
+         ' / '.join(l.get('path') or l.get('uri', '') for l in o['source_locations']),
+         o.get('destination', ''), '빠른 건너뛰기' if o.get('fast_skipped') else
+         {'reused': '동일 파일 재사용', 'copied': '새 복사', 'error': '오류'}.get(o['status'], o['status']),
+         o.get('error', '')) for o in sorted(report['operations'], key=comparison_order))))
     parts.append('<h2>실제로 추가된 파일</h2>')
     parts.append(table(['관리 디렉토리 상대 경로', '용량(bytes)'], [(f['path'], f['size_bytes']) for f in report.get('delta', {}).get('added_files', [])]))
     if report.get('warning'):
@@ -168,13 +215,39 @@ class MergeHistory:
         self.data['merge_started_at'] = state.get('merge_started_at', self.data['started_at'])
         self.data['scope'] = state.get('scope', 'all')
         self.data['scope_source_id'] = state.get('scope_source_id')
+        try:
+            prior = self.previous_report()
+            if prior:
+                path = self.directory / (component(prior['report_id']) + '.txt')
+                active = prepare_report(path, 'merge', component(prior['merge_id']))
+                if active:
+                    self.data.update(previous_archive=active.name, archive_upgraded=active != path)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            self.data['archive_warning'] = f'이전 병합 TXT 변환 보류 · {exc}'
         self.save()
+
+    def latest_pointer(self):
+        return self.directory / ('.last-txt-' + unchanged_slot(self.data.get('scope_source_id')))
+
+    def previous_report(self):
+        # After the first legacy lookup only the current scope's pointer is read.
+        pointer = self.latest_pointer()
+        source = self.data['scope_source_id']
+        if safe_file(pointer):
+            info = read_json(pointer)
+            if (isinstance(info, dict) and info.get('scope_source_id') == source and
+                    safe_file(self.directory / (component(info['report_id']) + '.txt'))):
+                return info
+        return next((r for r in list_reports(self.library)
+                     if r.get('scope_source_id') == source and r.get('status') != 'running'
+                     and isinstance(r.get('files'), dict) and r['files'].get('txt')
+                     and safe_file(self.directory / (component(r['report_id']) + '.txt'))), None)
 
     def summarize(self):
         operations = []
         for op in self.operations[self.previous_count:]:
             item = self.items.get(op['media_id'], {})
-            operations.append({**op, 'name': item.get('name', ''), 'size_bytes': item.get('size_bytes', 0),
+            operations.append({**op, 'sha256': item.get('sha256', ''), 'name': item.get('name', ''), 'size_bytes': item.get('size_bytes', 0),
                                'source_locations': op.get('source_locations', [dict(l) for l in item.get('locations', []) if l['role'] == 'source'])})
         counts = Counter(op['status'] for op in operations)
         selected = [i for mid, i in self.items.items() if mid in self.wanted]
@@ -213,6 +286,8 @@ class MergeHistory:
 
     def save(self):
         self.summarize()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        atomic_text(self.directory / (self.report_id + '.txt'), reuse_log(self.data))
         if self.data.get('compact'):
             self.data.update(operations=[], renamed_files=[])
             for key in ('before', 'after'):
@@ -223,11 +298,17 @@ class MergeHistory:
         metadata.update(scope=self.data.get('scope', 'all'), scope_source_id=self.data.get('scope_source_id'))
         if 'similar_db' in self.data:
             metadata['similar_db'] = self.data['similar_db']
-        metadata['files'] = {format: str(self.directory / (self.report_id + '.' + format)) for format in ('json', 'html')}
+        metadata.update({k: self.data[k] for k in ('previous_archive', 'archive_upgraded', 'archive_warning')
+                         if k in self.data})
+        metadata['files'] = {format: str(self.directory / (self.report_id + '.' + format)) for format in ('json', 'html', 'txt')}
         metadata['before'] = {k: self.data['before'][k] for k in ('file_count', 'directory_count', 'total_bytes', 'complete')}
         if self.data.get('after'):
             metadata['after'] = {k: self.data['after'][k] for k in ('file_count', 'directory_count', 'total_bytes', 'complete')}
         atomic_json(self.directory / (self.report_id + '.summary.json'), metadata)
+        if self.data['status'] != 'running':
+            pointer = self.latest_pointer()
+            safe_file(pointer)
+            atomic_json(pointer, {k: metadata[k] for k in ('report_id', 'merge_id', 'scope_source_id')})
         return metadata
 
     def finish(self, result):
@@ -259,8 +340,13 @@ class MergeHistory:
             return self.save()
         # Replace only our temporary running report. Full and interrupted histories
         # keep their original IDs and never share this rolling summary slot.
-        from library import unchanged_slot
         slot = unchanged_slot([result.get('scope_source_id'), result['content_version']])
+        # Rolling summaries must never replace the pre-upgrade TXT.
+        if safe_file(self.directory / (slot + '.txt')):
+            with (self.directory / (slot + '.txt')).open(encoding='utf-8-sig', errors='replace') as old:
+                old.readline(65536)
+                if old.readline(65536).strip() != marker('merge'):
+                    slot += f'_v{TARGETS["merge"]}'
         old_report = self.report_id
         session_path = self.library.db / 'merges' / (self.merge_id + '.json')
         session = read_json(session_path)
@@ -271,7 +357,7 @@ class MergeHistory:
         atomic_json(session_path.with_name(slot + '.json'), session)
         result.update(summary_slot=unchanged_slot(result.get('scope_source_id')), merge_id=slot, plan_id=slot)
         session_path.unlink(missing_ok=True)
-        for suffix in ('.json', '.summary.json', '.html'):
+        for suffix in ('.json', '.summary.json', '.html', '.txt'):
             (self.directory / (old_report + suffix)).unlink(missing_ok=True)
         return metadata
 

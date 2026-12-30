@@ -45,3 +45,5 @@
 #similar-run-list details {border-top:1px solid #394555; padding:12px 0}
 #similar-run-list p {margin:6px 0}
 #similar-runs-error,#similar-run-list .run-warning {color:#ffd38a}
+
+#similar-views [aria-pressed="true"] {background:#a4efc5;color:#10261b;}

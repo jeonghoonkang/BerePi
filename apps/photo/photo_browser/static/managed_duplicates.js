@@ -98,6 +98,9 @@
       `재사용 ${scan.reused.toLocaleString()}개`, scan.excluded ? `제외 ${scan.excluded.toLocaleString()}개` : '',
       scan.failed ? `오류 ${scan.failed.toLocaleString()}개` : '',
       change[scan.change], `${(scan.elapsed_ms / 1000).toLocaleString(undefined, {maximumFractionDigits: 2})}초`,
+      scan.previous_archive && (scan.archive_upgraded ? '구형 TXT 변환 · 기준 ' : '기준 TXT ') + scan.previous_archive,
+      scan.archive_change && ('이전 TXT 목록 대비 ' + (scan.archive_change === 'unchanged' ? '동일' : '변경')),
+      scan.archive_warning,
       scan.archive_error && '자동 TXT 저장 실패 · ' + scan.archive_error + ' · 선택 검사 TXT 저장으로 다시 시도하세요.']
       .filter(Boolean).join(' · ');
   }
@@ -240,8 +243,8 @@
 
   function showHistory({latest, last_complete}) {
     if (files.open) loadFiles(1, true);
-    if (archives.open) loadArchives();
     const record = latest || last_complete;
+    if (archives.open) loadArchives(record?.archive_name || archiveChoice.value);
     history.textContent = record ? '지난 검사 ' + new Date(record.started_at).toLocaleString() + ' · ' + inspectLine(record) :
       '저장된 검사 기록이 없습니다.';
     if (last_complete && last_complete.job_id !== record?.job_id) {
