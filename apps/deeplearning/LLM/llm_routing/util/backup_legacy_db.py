@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Back up flat legacy SQLite shards/assets without changing their schema."""
 import argparse
+from contextlib import redirect_stdout
 import json
 import sys
 from pathlib import Path
@@ -16,7 +17,9 @@ def main():
     parser.add_argument('--server-stopped',action='store_true',required=True,help='Confirm old/new routers using these files are stopped')
     args = parser.parse_args()
     try:
-        print(json.dumps(backup_legacy(args.source,args.output),ensure_ascii=False,indent=2))
+        with redirect_stdout(sys.stderr):
+            result = backup_legacy(args.source,args.output)
+        print(json.dumps(result,ensure_ascii=False,indent=2))
         return 0
     except Exception as exc:
         print(f'구형 DB 백업 실패: {exc}',file=sys.stderr)

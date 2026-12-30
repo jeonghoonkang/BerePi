@@ -186,19 +186,34 @@ def _file_digest(path):
     return digest.digest()
 
 
+def progress(message):
+    print('[기억 DB] '+message, flush=True)
+
+
 def backup_before_migration(root, old, photos, limits):
+    try:
+        return _backup_before_migration(root, old, photos, limits)
+    except Exception as exc:
+        progress(f'구형 백업 실패 · 이전 시작 안 함 · {exc}')
+        raise
+
+
+def _backup_before_migration(root, old, photos, limits):
     originals = old + [path for path in (photos, limits) if path.exists()]
     originals += [path.with_name(path.name+ext) for path in old for ext in ('-wal','-shm','-journal')
                   if path.with_name(path.name+ext).exists()]
     if not originals:
+        progress('구형 백업 대상 없음 · 신규 저장소 생성')
         return None, None
     backup = root.with_name(root.name+'.backup-'+uuid.uuid4().hex)
+    progress(f'구형 백업 시작 · 경로={backup} · 대상 {len(originals)}개')
     entry = memory_versions.entry_data('migration', backup.name)
     # Publish only a complete, checked backup. No migration stage exists yet.
     with tempfile.TemporaryDirectory(dir=root.parent, prefix='.pre-migration-backup-') as temporary:
         staged = Path(temporary)/'backup'
         staged.mkdir(mode=0o700)
-        for path in originals:
+        for index, path in enumerate(originals, 1):
+            progress(f'백업 복사·대조 [{index}/{len(originals)}] · {path}')
             files = [path] if not path.is_dir() else [path, *path.rglob('*')]
             if any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in files):
                 raise ValueError('구형 백업에 링크 또는 특수 파일을 포함할 수 없습니다.')
@@ -212,6 +227,7 @@ def backup_before_migration(root, old, photos, limits):
                     if _file_digest(original) != _file_digest(staged/relative):
                         raise ValueError('구형 DB 백업 사본 검증에 실패했습니다. 이전을 시작하지 않습니다.')
         memory_versions.write_backup_info(staged, entry)
+        progress(f'백업 파일 대조 완료 · 디스크 반영 중 · {backup}')
         for path in staged.rglob('*'):
             if os.name == 'posix' and path.is_file():
                 with path.open('rb') as stream:
@@ -233,6 +249,7 @@ def backup_before_migration(root, old, photos, limits):
                     os.fsync(descriptor)
                 finally:
                     os.close(descriptor)
+    progress(f'구형 백업 완료 · 경로={backup}')
     return backup, entry
 
 
@@ -279,6 +296,7 @@ def prepare(store, source):
         if snapshot != source_snapshot(source):
             raise ValueError('백업 도중 구형 데이터가 변경되어 이전을 시작하지 않습니다.')
         stage = Path(tempfile.mkdtemp(dir=root.parent, prefix='.'+root.name+'-'))
+        progress(f'임시 DB 이전 시작 · 경로={stage} · 원본 DB {len(old)}개')
         try:
             store.root = stage
             store.path = register(stage, [])/'memory.sqlite3'
@@ -288,7 +306,8 @@ def prepare(store, source):
             # Preserve shard numbers and business_cards tables for already
             # categorized files. Resolve their old hash from the stored payload.
             groups = {}
-            for path in old:
+            for index, path in enumerate(old, 1):
+                progress(f'구형 DB 사본 이전 [{index}/{len(old)}] · {path.name}')
                 suffix = path.stem[len(source.stem):] + '.sqlite3'
                 group = re.match(r'\.category-[a-f0-9]{64}',suffix)
                 if group:
@@ -300,10 +319,10 @@ def prepare(store, source):
                     dest = store.path.with_name('memory'+suffix)
                 if path.stat().st_size:
                     with closing(sqlite3.connect(path)) as src, closing(sqlite3.connect(dest)) as db:
-                        def progress(status, remaining, total):
+                        def sqlite_progress(status, remaining, total):
                             if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                                 raise ValueError(f'기존 DB를 사용 중입니다: {path}')
-                        src.backup(db, progress=progress)
+                        src.backup(db, progress=sqlite_progress)
                         if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
                             raise ValueError(f'기억 DB 무결성 검사 실패: {path}')
                         db.execute('PRAGMA user_version=0')
@@ -327,10 +346,14 @@ def prepare(store, source):
                         raise ValueError('기존 분류 DB의 파일 이름이 중복됩니다.')
                     path.rename(folder/path.name)
                 (stage/group).rmdir()
+            progress('기억 문서·분류 구조 변환 중')
             yield
+            progress('이전 문서 무결성 검사 중')
             store._documents('memory', strict=True)
             store._documents('request', strict=True)
+            progress('사진·OCR·메타데이터 이전 중')
             copy_photos(store, photos)
+            progress('이전 DB SQLite 무결성 검사 중')
             for path in store.files():
                 if path.stat().st_size:
                     with closing(sqlite3.connect(path)) as db:
@@ -343,9 +366,14 @@ def prepare(store, source):
             (stage/'migration.json').write_text(json.dumps({
                 'version': memory_versions.LAYOUT_VERSION, 'legacy': snapshot, 'backup': backup.name if backup else None,
             }, ensure_ascii=False))
+            progress(f'이전 검증 완료 · 새 저장소 확정 중 · {root}')
             stage.rename(root)
             store.root = root
             store.path = root/'default/memory.sqlite3'
+            progress(f'DB 이전 완료 · 저장소={root} · 원본 백업={backup or "대상 없음"}')
+        except Exception as exc:
+            progress(f'DB 이전 실패 · 원본 유지 · 완료된 백업={backup or "대상 없음"} · {exc}')
+            raise
         finally:
             if stage.exists():
                 shutil.rmtree(stage)

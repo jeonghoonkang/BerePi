@@ -1,8 +1,11 @@
 """Keep a recovery history in the shared memory index, never in rotated shards."""
 import json
+import hashlib
+import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -11,6 +14,33 @@ from urllib.parse import urlsplit, urlunsplit
 
 APP_DIR = Path(__file__).resolve().parents[1]
 LAYOUT_VERSION = 1
+
+
+def schema_code_info():
+    """Fingerprint the schema/metadata code even outside a Git checkout."""
+    names = ('reliable_layer/memory.py', 'reliable_layer/memory_layout.py',
+             'reliable_layer/memory_startup.py', 'reliable_layer/memory_versions.py',
+             'memory_commands.py', 'photo_memory.py')
+    digest = hashlib.sha256()
+    for name in names:
+        path = APP_DIR/name
+        digest.update(name.encode()+b'\0')
+        digest.update(path.read_bytes() if path.is_file() else b'<not-installed>')
+        digest.update(b'\0')
+    return {'layout_version':LAYOUT_VERSION,'schema_code_hash':digest.hexdigest(),'files':list(names)}
+
+
+def write_schema_checkpoint(root, info):
+    descriptor, temporary = tempfile.mkstemp(dir=root,prefix='.schema-check-',suffix='.tmp')
+    try:
+        with os.fdopen(descriptor,'w',encoding='utf-8') as stream:
+            json.dump(dict(info, checked_at=datetime.now(timezone.utc).isoformat()),stream,ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary,root/'schema-check.json')
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def public_remote(remote):

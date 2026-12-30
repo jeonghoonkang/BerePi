@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Restore a legacy ZIP to the original flat schema in a dedicated data directory."""
 import argparse
+from contextlib import redirect_stdout
 import json
 import sys
 from pathlib import Path
@@ -17,7 +18,9 @@ def main():
     parser.add_argument('--yes',action='store_true',required=True,help='Confirm replacing the target legacy store after automatic backup')
     args = parser.parse_args()
     try:
-        print(json.dumps(restore_legacy(args.backup,args.source),ensure_ascii=False,indent=2))
+        with redirect_stdout(sys.stderr):
+            result = restore_legacy(args.backup,args.source)
+        print(json.dumps(result,ensure_ascii=False,indent=2))
         return 0
     except Exception as exc:
         print(f'구형 규격 복원 실패: {exc}',file=sys.stderr)

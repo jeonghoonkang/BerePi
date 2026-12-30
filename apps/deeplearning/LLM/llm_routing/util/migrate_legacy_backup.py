@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Restore a legacy backup ZIP into the current category-directory memory layout."""
 import argparse
+from contextlib import redirect_stdout
 import json
 import sys
 from pathlib import Path
@@ -17,7 +18,9 @@ def main():
     parser.add_argument('--yes',action='store_true',required=True,help='Confirm replacing the current store after automatic backup')
     args = parser.parse_args()
     try:
-        print(json.dumps(migrate_backup(args.backup,args.source),ensure_ascii=False,indent=2))
+        with redirect_stdout(sys.stderr):
+            result = migrate_backup(args.backup,args.source)
+        print(json.dumps(result,ensure_ascii=False,indent=2))
         return 0
     except Exception as exc:
         print(f'구형 백업의 새 규격 복원 실패: {exc}',file=sys.stderr)

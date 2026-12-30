@@ -6981,11 +6981,13 @@ def main() -> int:
             memory_startup.startup(MEMORY_DB_PATH, check_only=True)
             return 0
         with memory_startup.router_lock(MEMORY_DB_PATH, APP_DIR/'server.pid'):
+            memory_layout.progress('라우터 잠금 확보 · 포트 예약 후 필수 DB 검사를 수행합니다.')
             # Claim the port before migration, but do not listen or start workers yet.
             with ThreadingHTTPServer((args.host, args.port), RoutingHandler, bind_and_activate=False) as httpd:
                 httpd.server_bind()
                 memory_startup.startup(MEMORY_DB_PATH)
                 if args.migrate_memory:
+                    memory_layout.progress('이전·검증 전용 모드 완료 · HTTP 및 Telegram은 시작하지 않습니다.')
                     return 0
                 return serve_router(httpd, args)
     except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError) as exc:

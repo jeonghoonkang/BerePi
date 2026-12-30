@@ -105,7 +105,7 @@ def check(source):
     if marker.exists():
         info = json.loads(marker.read_text())
         if info['version'] != memory_versions.LAYOUT_VERSION:
-            raise ValueError('지원하지 않는 기억 저장소 버전입니다.')
+            raise ValueError(f'지원하지 않는 기억 저장소 버전입니다. DB={info["version"]}, 코드 기대 규격={memory_versions.LAYOUT_VERSION}. 호환 이전 코드가 필요하며 자동 전환하지 않습니다.')
         previous = info['legacy']
         current = layout.source_snapshot(source)
         if any(previous.get(key) != value for key, value in current.items()):
@@ -118,16 +118,49 @@ def print_history(source):
 
 
 def startup(source, *, check_only=False):
-    print('[기억 DB] '+check(source), flush=True)
-    if check_only:
-        return
-    memory_versions.code_version()
-    store = ExplicitMemoryStore(source, startup_check=True)
-    with store._guard():
-        count = len(store._documents('memory', strict=True))
-        store._documents('request', strict=True)
-        marker = store.root/'migration.json'
-        backup = json.loads(marker.read_text()).get('backup') if marker.exists() else None
-        version = memory_versions.record(store.root, 'validated', backup)
-    print('[기억 DB] 코드 커밋 ' + (version['commit_hash'] or '확인 불가'), flush=True)
-    print(f'[기억 DB] 준비 완료 · 기억 {count}건 · {store.root}', flush=True)
+    source = Path(source).resolve()
+    root = layout.root_for(source)
+    phase = '실행 전 구조 검사'
+    layout.progress(f'시작 필수 검사 · 원본 기준={source} · 저장소={root}')
+    layout.progress('실행 흐름: 구조 검사 → 필요 시 구형 선백업 → 임시 이전 → 전체 검증 → 요청 수신 허용')
+    try:
+        current = memory_versions.schema_code_info()
+        previous = {}
+        checkpoint = root/'schema-check.json'
+        if checkpoint.is_symlink():
+            raise ValueError('DB 구조 검사 기록에 심볼릭 링크를 사용할 수 없습니다.')
+        if checkpoint.is_file():
+            try:
+                previous = json.loads(checkpoint.read_text(encoding='utf-8'))
+                if not isinstance(previous, dict):
+                    previous = {}
+            except (ValueError, OSError):
+                layout.progress('이전 구조 검사 기록 읽기 실패 · 전체 검사 수행')
+        changed = (previous.get('schema_code_hash') != current['schema_code_hash']
+                   or previous.get('layout_version') != current['layout_version'])
+        layout.progress(f"DB 구조 코드={'변경 감지/최초 검사' if changed else '동일 (검사 생략 안 함)'} · 기대 규격={current['layout_version']} · 코드 지문={current['schema_code_hash'][:12]}")
+        layout.progress('구조 검사 시작 · SQLite·분할 파일·폴더·버전·구형 변경 여부 확인')
+        layout.progress('구조 검사 통과 · '+check(source))
+        if check_only:
+            layout.progress('검사 전용 완료 · DB 이전·백업·검사 기록 저장 없음')
+            return
+        phase = '백업 및 이전/초기화'
+        if root.exists():
+            layout.progress('현재 규격 저장소 사용 · 구형 재이전 및 중복 백업 생략')
+        memory_versions.code_version()
+        store = ExplicitMemoryStore(source, startup_check=True)
+        phase = '최종 전체 검증'
+        layout.progress('최종 전체 검증 시작 · 기억·삭제 확인 요청의 분할 문서 확인')
+        with store._guard():
+            count = len(store._documents('memory', strict=True))
+            store._documents('request', strict=True)
+            marker = store.root/'migration.json'
+            backup = json.loads(marker.read_text()).get('backup') if marker.exists() else None
+            version = memory_versions.record(store.root, 'validated', backup)
+            memory_versions.write_schema_checkpoint(store.root, current)
+        layout.progress('코드 커밋 ' + (version['commit_hash'] or '확인 불가'))
+        layout.progress(f'준비 완료 · 기억 {count}건 · {store.root}')
+        layout.progress('DB 검사 완료 · 서버 요청 수신 및 Telegram 시작 허용')
+    except Exception as exc:
+        layout.progress(f'시작 차단 · 단계={phase} · {exc} · 요청 수신/Telegram 시작 안 함')
+        raise
