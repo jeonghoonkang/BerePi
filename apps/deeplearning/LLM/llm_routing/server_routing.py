@@ -118,6 +118,7 @@ WEBDAV_REPORT_STATE: dict[str, Any] = {
 }
 MAX_RECENT_ACCESS = 300
 OPENAI_COMPATIBLE_API_TYPES = {"openai", "vllm"}
+RELAY_HEADER = "X-LLM-Routing-Relay"
 HOP_BY_HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -786,6 +787,10 @@ def store_metric(target_id: str, metric: TargetMetrics) -> None:
 
 
 def target_auth_headers(target: LLMTarget) -> dict[str, str]:
+    if target.api_type == "llm_routing":
+        if not target.password:
+            raise ValueError("원격 LLM Routing의 접속 메인 암호를 PASS에 입력하세요.")
+        return {"Authorization": f"Bearer {target.password}", RELAY_HEADER: "1"}
     if target.api_type in OPENAI_COMPATIBLE_API_TYPES:
         token = target.password or target.access_id
         return {"Authorization": f"Bearer {token}"} if token else {}
@@ -1075,8 +1080,46 @@ def probe_openai_compatible_target(target: LLMTarget) -> dict[str, Any]:
     }
 
 
+def relay_status() -> dict[str, Any]:
+    """Only advertise direct backends. Never probe another router from a relay probe."""
+    targets = [t for t in load_targets() if t.enabled and t.api_type != "llm_routing"]
+
+    def ready(t):
+        metric = metric_for(t.id)
+        if metric.available_targets is None or time.time() - metric.last_health_at >= HEALTH_CHECK_INTERVAL_SECONDS:
+            refresh_target_availability(t)
+        return bool(metric_for(t.id).available_targets) and not target_failover_open(t)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        available = [t for t, ok in zip(targets, pool.map(ready, targets)) if ok]
+    return {"service": "llm-routing", "instance_id": SERVER_INSTANCE_ID,
+            "available_targets": len(available), "models": sorted({t.model for t in available if t.model})}
+
+
+def remote_router_status(target: LLMTarget) -> dict[str, Any]:
+    data = request_json(f"{target.base_url}/api/status", timeout=12, headers=target_auth_headers(target))
+    if data.get("instance_id") == SERVER_INSTANCE_ID:
+        raise ValueError("현재 라우터 자신을 연결 대상으로 사용할 수 없습니다.")
+    if (data.get("service") == "llm-routing" and data.get("instance_id")
+            and type(data.get("available_targets")) is int and isinstance(data.get("models"), list)):
+        return data
+    # Older routers return detailed status only with a valid API password.
+    # Never accept the public HTTP 200 response as authenticated discovery.
+    if not isinstance(data.get("metrics"), dict) or not isinstance(data.get("targets"), list):
+        raise ValueError("원격 LLM Routing 주소와 접속 메인 암호를 확인하세요.")
+    available = [t for t in data["targets"] if t.get("enabled", True)
+                 and t.get("api_type") != "llm_routing"
+                 and data["metrics"].get(t.get("id"), {}).get("dispatch_eligible")]
+    return {"available_targets": len(available), "models": sorted({t["model"] for t in available if t.get("model")})}
+
+
 def target_health(target: LLMTarget) -> dict[str, Any]:
     try:
+        if target.api_type == "llm_routing":
+            data = remote_router_status(target)
+            if data["available_targets"] > 0:
+                return {"ok": True, "data": data}
+            return {"ok": False, "data": data, "error": "원격 라우터에 사용 가능한 모델 서버가 없습니다."}
         if target.api_type == "bedrock":
             client = BedrockClient()
             return {"ok": True, "data": {"available_targets": 1, "models": [{"name": client.model_id}]}}
@@ -1129,8 +1172,10 @@ def refresh_target_availability(target: LLMTarget) -> int | None:
 
 def target_has_known_availability(target: LLMTarget) -> bool:
     with STATE_LOCK:
-        available = metric_for(target.id).available_targets
-    if available is None:
+        metric = metric_for(target.id)
+        available = metric.available_targets
+    if available is None or (target.api_type == "llm_routing" and
+                             time.time() - metric.last_health_at >= HEALTH_CHECK_INTERVAL_SECONDS):
         available = refresh_target_availability(target)
     return available is not None and available > 0
 
@@ -1185,6 +1230,11 @@ def selected_gpu_label_from_health(target: LLMTarget, data: dict[str, Any]) -> s
 
 
 def fetch_target_models(target: LLMTarget) -> list[str]:
+    if target.api_type == "llm_routing":
+        data = remote_router_status(target)
+        if not data["available_targets"]:
+            raise ValueError("원격 라우터에 사용 가능한 모델 서버가 없습니다.")
+        return list(dict.fromkeys(["auto", *data["models"]]))
     if target.api_type in OPENAI_COMPATIBLE_API_TYPES:
         data = request_json(f"{target.base_url}/v1/models", timeout=8, headers=target_auth_headers(target))
     else:
@@ -1240,6 +1290,8 @@ def choose_supported_model(
 
 def fetch_target_options(target: LLMTarget) -> dict[str, Any]:
     models = fetch_target_models(target)
+    if target.api_type == "llm_routing":
+        return {"models": models, "gpus": []}
     gpus: list[dict[str, str]] = []
     try:
         health = request_json(f"{target.base_url}/health", timeout=8, headers=target_auth_headers(target))
@@ -1310,6 +1362,16 @@ def build_backend_payload(target: LLMTarget, request_payload: dict[str, Any], *,
         request_payload = prepare_attachments(request_payload)
     prompt = prompt_text(request_payload)
     model = str(request_payload.get("model") or target.model or "")
+    if target.api_type == "llm_routing":
+        # Local target IDs, credentials, memory owners and routing numbers are
+        # meaningful only on this machine. Attachments have already been prepared.
+        fields = ("prompt", "messages", "system", "images", "options", "format",
+                  "temperature", "top_p", "max_tokens", "think", "timeout", "ocr_reply")
+        payload = {key: request_payload[key] for key in fields if key in request_payload}
+        if model and model != "auto":
+            payload["model"] = model
+        payload.update(stream=False, use_memory=False)
+        return f"{target.base_url}/api/generate", payload
     if target.api_type in OPENAI_COMPATIBLE_API_TYPES:
         messages = request_payload.get("messages")
         images = request_payload.get("images")
@@ -1553,11 +1615,12 @@ def google_ai_studio_target() -> LLMTarget:
     )
 
 
-def choose_target(payload: dict[str, Any]) -> LLMTarget:
+def choose_target(payload: dict[str, Any], *, direct_only: bool = False) -> LLMTarget:
     requested_id = str(payload.get("target_id") or "").strip()
-    if requested_id == GCP_TARGET_ID:
+    if not direct_only and requested_id == GCP_TARGET_ID:
         return google_ai_studio_target()
-    targets = [target for target in load_targets() if target.enabled]
+    targets = [target for target in load_targets() if target.enabled
+               and not (direct_only and target.api_type == "llm_routing")]
     if not targets:
         raise ValueError("No enabled LLM targets are configured.")
     ensure_target_queues(targets)
@@ -1633,7 +1696,10 @@ def choose_target(payload: dict[str, Any]) -> LLMTarget:
             for target in candidates
             if not target_failover_open(target) and target.model not in failed_models
         ]
-        return least_loaded_target(healthy or candidates)
+        pool = healthy or candidates
+        if direct_only and payload.get("model"):
+            pool = [t for t in pool if t.model == payload["model"]] or pool
+        return least_loaded_target(pool)
 
 
 def record_access(event: dict[str, Any]) -> None:
@@ -1704,13 +1770,15 @@ def target_worker(target_id: str, q: queue.Queue[PromptJob]) -> None:
 
 
 def model_dispatch_key(target: LLMTarget) -> str:
+    if target.api_type == "llm_routing":
+        return target.id
     return target.model.strip() or target.id
 
 
 def repeated_model_timeout(target: LLMTarget, requested_timeout: int) -> int:
     with STATE_LOCK:
         already_dispatched = MODEL_DISPATCH_COUNTS.get(model_dispatch_key(target), 0) > 0
-    if already_dispatched:
+    if already_dispatched and target.api_type != "llm_routing":
         return min(requested_timeout, REPEATED_MODEL_TIMEOUT_SECONDS)
     return requested_timeout
 
@@ -1725,7 +1793,7 @@ def reserve_model_dispatch(target: LLMTarget, requested_timeout: int) -> tuple[i
         store_metric(target.id, metric)
     effective_timeout = (
         min(requested_timeout, REPEATED_MODEL_TIMEOUT_SECONDS)
-        if attempt > 1
+        if attempt > 1 and target.api_type != "llm_routing"
         else requested_timeout
     )
     return effective_timeout, attempt
@@ -1781,7 +1849,9 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             normalized["base_url"] = gcp_client.base_url
             normalized["endpoint_url"] = gcp_client.endpoint_url
         else:
-            supported_models = cached_target_models(target)
+            # The upstream scheduler owns model selection and may change targets.
+            if target.api_type != "llm_routing":
+                supported_models = cached_target_models(target)
             dispatched_model = choose_supported_model(
                 requested_model, target.model, supported_models
             )
@@ -1799,6 +1869,10 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             if data.get("error") or data.get("ok") is False:
                 raise RuntimeError(str(data.get("error") or "모델 실행 실패"))
             normalized = normalize_backend_response(target, data)
+            if target.api_type == "llm_routing":
+                dispatched_model = str(data.get("model") or dispatched_model)
+                normalized["upstream_target"] = data.get("llm_dispatch_target")
+                normalized.update(dispatch_count_fields(int(data.get("llm_dispatch_count") or 1)))
         if normalized.get("error") or normalized.get("ok") is False or not str(normalized.get("response") or "").strip():
             raise RuntimeError(str(normalized.get("error") or "모델이 빈 응답을 반환했습니다."))
         elapsed = time.time() - started
@@ -1844,6 +1918,7 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             "configured_model": target.model,
             "model_fallback_applied": bool(
                 dispatched_model and requested_model and dispatched_model != requested_model
+                and not (target.api_type == "llm_routing" and requested_model == "auto")
             ),
             "supported_models": supported_models,
             "gpu_type": target.gpu_type,
@@ -1856,7 +1931,7 @@ def execute_prompt(target: LLMTarget, payload: dict[str, Any], client: str) -> d
             "response_seconds": elapsed,
             "backend_timeout_seconds": effective_timeout,
             "model_dispatch_attempt": model_dispatch_attempt,
-            "repeated_model_timeout_applied": model_dispatch_attempt > 1,
+            "repeated_model_timeout_applied": model_dispatch_attempt > 1 and target.api_type != "llm_routing",
             **normalized,
         }
     except Exception as exc:  # noqa: BLE001
@@ -2165,22 +2240,23 @@ def route_prompt(
     handler: BaseHTTPRequestHandler,
     payload: dict[str, Any],
     selected_target: LLMTarget | None = None,
+    *, direct_only: bool = False,
 ) -> dict[str, Any]:
     if not prompt_text(payload).strip():
         raise ValueError("prompt or messages is required.")
 
-    local = handle_memory_command(payload, MEMORY_DB_PATH)
+    local = None if direct_only else handle_memory_command(payload, MEMORY_DB_PATH)
     if local is not None:
         if local["memory"].get("requires_summary"):
             return summarize_memory_response(handler, payload, local, selected_target)
         return local
-    if type(payload) is dict and not payload.get('files') and not payload.get('images') and callable(getattr(handler, 'is_authenticated', None)) and handler.is_authenticated():
+    if not direct_only and type(payload) is dict and not payload.get('files') and not payload.get('images') and callable(getattr(handler, 'is_authenticated', None)) and handler.is_authenticated():
         library = get_document_library()
         if library.resolve(latest_user_text(payload))['groups'] or payload.get('stored_file_ids'):
             files, _ = library.reuse(latest_user_text(payload), payload.get('stored_file_ids'))
             payload = copy.copy(payload)
             payload['files'] = files
-    pdf_plan = plan_pdf_summary(payload)
+    pdf_plan = None if direct_only else plan_pdf_summary(payload)
     if pdf_plan:
         def generate_pdf_chunk(chunk):
             target = selected_target
@@ -2194,13 +2270,18 @@ def route_prompt(
         result = summarize_pdf(payload, pdf_plan, generate_pdf_chunk, progress=getattr(payload, "progress", None))
         result.update(dispatch_count_fields(result['llm_dispatch_count']))
         return result
-    payload = with_memory_context(payload, MEMORY_DB_PATH)
-    initial_target = selected_target or choose_target(payload)
+    if direct_only:
+        initial_target = choose_target(payload, direct_only=True)
+    else:
+        payload = with_memory_context(payload, MEMORY_DB_PATH)
+        initial_target = selected_target or choose_target(payload)
     candidates = (
         [initial_target]
         if requested_api_number(payload) is not None
         else prompt_failover_targets(initial_target)
     )
+    if direct_only:
+        candidates = [t for t in candidates if t.api_type != "llm_routing"]
     failures: list[dict[str, Any]] = []
     routing_messages: list[str] = []
     total_dispatch_count = 0
@@ -2438,7 +2519,7 @@ def compare_prompt(handler: BaseHTTPRequestHandler, payload: dict[str, Any]) -> 
                 "target_port": target.port,
                 "target_url": target.base_url,
                 "api_type": target.api_type,
-                "model": target.model,
+                "model": data.get("model") or target.model,
                 "gpu_type": target.gpu_type,
                 "gpu_info": target.gpu_info,
                 "selected_gpu": target.selected_gpu,
@@ -3144,6 +3225,13 @@ def connection_status_payload(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("선택한 활성 서버가 없습니다.")
         def check(target):
             model = str(payload.get("model") or "") if requested_id else target.model
+            if target.api_type == "llm_routing":
+                health = target_health(target)
+                count = health.get("data", {}).get("available_targets", 0)
+                return {"target_id": target.id, "model": model or "auto", "available_targets": count,
+                        "ok": health["ok"], "model_ok": health["ok"], "gpu_ok": None,
+                        "message": f"{target.name} · 사용 가능한 서버 {count}개" if count else health["error"],
+                        "gpu_message": "원격 라우터가 GPU를 선택합니다."}
             return probe_target(target, model, request_json, target_auth_headers(target))
         with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
             items = list(pool.map(check, targets))
@@ -3524,7 +3612,7 @@ INDEX_HTML = """<!doctype html>
         <input id="host" placeholder="IP 주소">
         <input id="port" placeholder="PORT" type="number">
         <input id="proxy_port" placeholder="PROXY PORT" type="number">
-        <select id="api_type"><option value="ollama">ollama</option><option value="openai">openai</option><option value="vllm">vllm</option></select>
+        <select id="api_type"><option value="ollama">ollama</option><option value="openai">openai</option><option value="vllm">vllm</option><option value="llm_routing">LLM Routing (Multi-connect)</option></select>
         <label class="check-row"><input id="enabled" type="checkbox" checked> 사용</label>
         <button class="primary" onclick="saveTarget()">저장</button>
         <input id="gpu_type" placeholder="GPU 종류">
@@ -3548,6 +3636,7 @@ INDEX_HTML = """<!doctype html>
         <button onclick="loadModels()">모델 조회</button>
       </div>
       <div id="model_status" class="model-status"></div>
+      <p id="relay_help" hidden>원격 라우터의 IP와 포트(기본 4004), PASS에 원격 접속 메인 암호를 입력하세요. 모델을 비우거나 auto를 선택하면 원격 라우터가 모델과 GPU를 선택합니다.</p>
       <input id="target_id" type="hidden">
     </div>
     <div id="duplicateNotice" class="notice"></div>
@@ -5699,6 +5788,14 @@ function setGpuOptions(gpus, selectedGpu = '') {
     select.value = currentGpu;
   }
 }
+function updateRelayForm() {
+  const relay = document.getElementById('api_type').value === 'llm_routing';
+  document.getElementById('relay_help').hidden = !relay;
+  document.getElementById('password').placeholder = relay ? '원격 라우터 접속 메인 암호' : 'PASS';
+  for (const key of ['access_id','proxy_port','selected_gpu','gpu_type','gpu_info']) {
+    document.getElementById(key).disabled = relay;
+  }
+}
 async function editTarget(t) {
   for (const key of ['target_id','name','host','port','proxy_port','model','api_type','gpu_type','gpu_info','selected_gpu','selected_gpu_label','access_id','password','notes']) {
     const id = key === 'target_id' ? 'target_id' : key;
@@ -5706,6 +5803,7 @@ async function editTarget(t) {
     document.getElementById(id).value = value || '';
   }
   document.getElementById('enabled').checked = Boolean(t.enabled);
+  updateRelayForm();
   setModelOptions([], t.model || '');
   setGpuOptions([], t.selected_gpu || '');
   document.getElementById('model_status').textContent = '편집할 서버의 모델/GPU 목록을 조회합니다...';
@@ -5721,6 +5819,7 @@ function applyTargetHistory() {
   }
   document.getElementById('target_id').value = keepTargetId;
   document.getElementById('enabled').checked = item.enabled !== false;
+  updateRelayForm();
   setModelOptions([], item.model || '');
   setGpuOptions([], item.selected_gpu || '');
   document.getElementById('model_status').textContent = '히스토리 입력값을 적용했습니다.';
@@ -5728,6 +5827,7 @@ function applyTargetHistory() {
 function clearForm() {
   for (const id of ['target_id','name','host','port','proxy_port','model','gpu_type','gpu_info','selected_gpu_label','access_id','password','notes']) document.getElementById(id).value = '';
   document.getElementById('api_type').value = 'ollama';
+  updateRelayForm();
   document.getElementById('enabled').checked = true;
   setModelOptions([]);
   setGpuOptions([]);
@@ -5737,13 +5837,23 @@ async function loadModels(preserveSelectionOnError = false) {
   const status = document.getElementById('model_status');
   const payload = {};
   for (const id of ['host','port','api_type','access_id','password']) payload[id] = document.getElementById(id).value;
+  if (payload.api_type === 'llm_routing' && payload.password === '********') {
+    const saved = state.targets.find(t => t.id === document.getElementById('target_id').value);
+    if (!saved || saved.api_type !== payload.api_type || saved.host !== payload.host || saved.port !== Number(payload.port)) {
+      status.textContent = '새 주소에 사용할 원격 라우터 접속 메인 암호를 다시 입력하세요.';
+      return;
+    }
+    payload.target_id = saved.id;
+  }
   status.textContent = '모델 목록을 조회 중입니다...';
   try {
     const data = await api('/api/models', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
     setModelOptions(data.models || []);
     setGpuOptions(data.gpus || []);
     const gpuText = (data.gpus || []).length ? `, GPU ${(data.gpus || []).length}개` : '';
-    status.textContent = `${(data.models || []).length}개 모델${gpuText}를 찾았습니다.`;
+    status.textContent = payload.api_type === 'llm_routing'
+      ? '원격 라우터에 연결했습니다. auto로 두면 원격 라우터가 모델을 선택합니다.'
+      : `${(data.models || []).length}개 모델${gpuText}를 찾았습니다.`;
   } catch (err) {
     if (!preserveSelectionOnError) {
       setModelOptions([]);
@@ -5762,7 +5872,12 @@ async function saveTarget() {
     payload.selected_gpu_label = '';
   }
   payload.enabled = document.getElementById('enabled').checked;
-  await api('/api/targets', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  try {
+    await api('/api/targets', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  } catch (err) {
+    document.getElementById('model_status').textContent = err.message;
+    return;
+  }
   clearForm(); await refresh();
   syncConnectionMonitors(true);
 }
@@ -5962,6 +6077,7 @@ function promptResponseDetails(data) {
     `- Target: ${data.target_host || ''}:${data.target_port || ''}`,
     `- API: ${data.api_type || ''}`,
     `- Model: ${data.model || ''}`,
+    ...(data.upstream_target ? [`- 원격 실행 대상: ${data.upstream_target.target_name} / ${data.upstream_target.selected_gpu_device || 'auto'}`] : []),
     `- GPU: ${`${data.gpu_type || ''} ${data.gpu_info || ''}`.trim()}`,
     `- Selected GPU: ${selectedGpu}`,
     `- Elapsed: ${Number(data.response_seconds || 0).toFixed(2)}s`,
@@ -6121,6 +6237,17 @@ document.getElementById('model_select').addEventListener('change', (event) => {
 });
 for (const id of ['host','port','api_type','access_id','password']) {
   document.getElementById(id).addEventListener('change', () => {
+    if (id === 'api_type') {
+      updateRelayForm();
+      if (document.getElementById(id).value === 'llm_routing') {
+        const port = document.getElementById('port');
+        if (!port.value) port.value = '4004';
+        document.getElementById('model').value = 'auto';
+        for (const key of ['access_id','proxy_port','selected_gpu','selected_gpu_label','gpu_type','gpu_info']) document.getElementById(key).value = '';
+      } else if (document.getElementById('model').value === 'auto') {
+        document.getElementById('model').value = '';
+      }
+    }
     setModelOptions([]);
     setGpuOptions([]);
     document.getElementById('model_status').textContent = '';
@@ -6303,6 +6430,12 @@ class RoutingHandler(BaseHTTPRequestHandler):
             return
         if request_path == "/api/status":
             authenticated = self.is_authenticated() or prompt_api_authenticated(self, {})
+            if getattr(self, "headers", {}).get(RELAY_HEADER):
+                if not authenticated:
+                    self.write_json({"ok": False, "error": "invalid api password"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                self.write_json(relay_status())
+                return
             if authenticated:
                 skip_probe = urllib.parse.parse_qs(parsed_path.query).get("probe") == ["0"]
                 self.write_json(status_payload(probe_health=False) if skip_probe else status_payload())
@@ -6685,6 +6818,9 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 if not prompt_api_authenticated(self, payload):
                     self.write_json({"ok": False, "error": "invalid api password"}, HTTPStatus.UNAUTHORIZED)
                     return
+                if self.headers.get(RELAY_HEADER):
+                    self.write_json(route_prompt(self, payload, direct_only=True))
+                    return
                 if request_path.endswith("/stream") or payload.get("stream") is True:
                     self.write_prompt_sse(payload)
                     return
@@ -6913,7 +7049,18 @@ class RoutingHandler(BaseHTTPRequestHandler):
             raise ValueError(f"api_number is already assigned: {api_number}")
         submitted_password = str(payload.get("password") or "")
         if submitted_password == MASKED_SECRET:
+            if existing_target and "llm_routing" in (existing_target.api_type, payload.get("api_type")) and (
+                existing_target.host != host or existing_target.port != port or existing_target.api_type != payload.get("api_type")
+            ):
+                raise ValueError("서버 주소나 종류를 변경하면 접속 암호를 다시 입력하세요.")
             submitted_password = existing_target.password if existing_target else ""
+        if payload.get("api_type") == "llm_routing":
+            if not submitted_password:
+                raise ValueError("원격 라우터의 접속 메인 암호를 입력하세요.")
+            if any(c in host for c in "/?#@") or not 1 <= port <= 65535:
+                raise ValueError("원격 라우터 IP 또는 호스트와 포트를 나누어 입력하세요.")
+            payload = dict(payload, model=str(payload.get("model") or "").strip() or "auto",
+                           selected_gpu="", selected_gpu_label="", proxy_port=0, access_id="")
         new_target = LLMTarget(
             id=target_id,
             name=name,
@@ -6944,6 +7091,8 @@ class RoutingHandler(BaseHTTPRequestHandler):
         save_targets(targets)
         with STATE_LOCK:
             TARGET_MODEL_LIST_CACHE.pop(target_id, None)
+            if new_target.api_type == "llm_routing" or (existing_target and existing_target.api_type == "llm_routing"):
+                TARGET_RUNTIME.pop(target_id, None)
         remember_target_history(new_target)
         sync_ollama_proxy_servers()
         return mask_secrets_for_api(new_target.__dict__)

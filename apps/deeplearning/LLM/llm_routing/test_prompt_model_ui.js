@@ -47,6 +47,7 @@ function setup() {
     ['let telegramBusy = false;', 'let memoryPage = 1;'],
     ['let memoryPage = 1;', 'function loadPromptHistoryEnabled('],
     ['async function loadPromptTestModels(', 'function renderAutoTargetRows('],
+    ['function setModelOptions(', 'async function setTargetEnabled('],
     ['async function promptTestPayload(', 'async function rememberPromptExchange('],
     ['async function sendPrompt(', 'function selectedTargetLabel('],
     ['async function generateImage(', 'function renderGcpStatus('],
@@ -55,6 +56,29 @@ function setup() {
 }
 
 test('all embedded browser JavaScript parses', () => new vm.Script(script));
+
+test('saved router lookup uses stored credentials and keeps remote auto selection', async () => {
+  const h=setup();
+  const peer={id:'peer',host:'192.168.1.10',port:4004,api_type:'llm_routing',model:'auto',enabled:true,password:'********'};
+  h.context.state.targets.push(peer);
+  h.context.api=async (url, options) => {
+    h.calls.push({url,payload:JSON.parse(options.body)});
+    return {models:['auto','vision']};
+  };
+  await h.context.editTarget(peer);
+  assert.equal(h.calls[0].payload.target_id, 'peer');
+  assert.equal(h.get('selected_gpu').disabled,true);
+  assert.equal(h.get('relay_help').hidden,false);
+  h.get('test_target').value='peer';
+  await h.context.loadPromptTestModels();
+  assert.equal(h.get('test_model').value,'auto');
+  h.get('host').value='192.168.1.20';
+  await h.context.loadModels();
+  assert.equal(h.calls.length,2);
+  assert.match(h.get('model_status').textContent,/암호를 다시/);
+  h.context.clearForm();
+  assert.equal(h.get('selected_gpu').disabled,false);
+});
 
 test('saved target lookup, default model, manual choice and refresh preservation', async () => {
   const h=setup();
