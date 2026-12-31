@@ -26,6 +26,11 @@ class UploadedBackupTests(unittest.TestCase):
         self.source = Path(self.temp.name) / 'explicit_memory.sqlite3'
         self.store = ExplicitMemoryStore(self.source)
         self.store.remember('a', '백업 원문')
+        self.config = Path(self.temp.name)/'custom_targets.json'
+        self.config.write_text(json.dumps({'targets':[{'name':'test','password':'private'}],'target_history':[]}))
+        config_patch = patch.object(routing,'CONFIG_PATH',self.config)
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
         # Windows test hosts cannot exercise Linux renameat2. Only simulate
         # cutover inside this temporary fixture; production never uses this.
         if sys.platform == 'win32':
@@ -44,6 +49,44 @@ class UploadedBackupTests(unittest.TestCase):
         with backups.download(self.source, info['id']) as send:
             send(stream)
         return stream.getvalue()
+
+    def test_routing_files_backup_preview_integrity_and_current_config_preserved(self):
+        priorities = self.config.with_suffix('.priorities.json')
+        priorities.write_text('{"models": []}')
+        saved = self.config.read_bytes()
+        row = backups.create(self.source,config_path=self.config)
+        folder = Path(row['path'])
+        self.assertEqual((folder/'routing/llm_targets.json').read_bytes(),saved)
+        self.assertEqual((folder/'routing/llm_targets.priorities.json').read_bytes(),priorities.read_bytes())
+        self.assertTrue(row['server_list_included'])
+        self.assertEqual(row['server_count'],1)
+        with backups.download(self.source,row['id']) as send:
+            stream = io.BytesIO()
+            send(stream)
+        uploaded = Path(self.temp.name)/'routing.zip'
+        uploaded.write_bytes(stream.getvalue())
+        preview = backups.restore_uploaded(self.source,uploaded,preview=True)
+        self.assertEqual(preview['server_count'],1)
+        self.assertNotIn('private',json.dumps(preview))
+        current = '{"targets": []}'
+        self.config.write_text(current)
+        automatic = backups.restore_uploaded(self.source,uploaded,config_path=self.config)
+        self.assertEqual(self.config.read_text(),current)
+        self.assertEqual((Path(automatic['path'])/'routing/llm_targets.json').read_text(),current)
+        (folder/'routing/llm_targets.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError,'무결성'):
+            backups.preview_selected(self.source,folder)
+
+    def test_invalid_routing_config_does_not_publish_backup(self):
+        for content in ('invalid','{"targets": {}}'):
+            self.config.write_text(content)
+            with self.assertRaises(ValueError):
+                backups.create(self.source,config_path=self.config)
+            self.assertEqual(backups.listing(self.source),[])
+        self.config.unlink()
+        with self.assertRaises(ValueError):
+            backups.create(self.source,config_path=self.config)
+        self.assertEqual(backups.listing(self.source),[])
 
     def upload(self, data):
         path = Path(self.temp.name) / 'upload.zip'

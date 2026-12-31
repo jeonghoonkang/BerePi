@@ -202,7 +202,8 @@ async function refreshBackupChoices(selected='') {
   for (const item of memoryBackups) {
     const date = new Date(item.created).toLocaleString('sv-SE',{timeZone:'Asia/Seoul'});
     const size = item.size == null ? '' : ' · '+(item.size/1048576).toFixed(2)+' MiB';
-    select.add(new Option(`${date} KST · ${labels[item.kind]}${size} · ${item.commit?.slice(0,12)||'버전 미확인'} · ${item.id.slice(-8)}`,item.id));
+    const servers = item.server_list_included ? ` · 서버 ${item.server_count}개 포함` : ' · 서버 목록 없음';
+    select.add(new Option(`${date} KST · ${labels[item.kind]}${size}${servers} · ${item.commit?.slice(0,12)||'버전 미확인'} · ${item.id.slice(-8)}`,item.id));
   }
   select.value = selected;
 }
@@ -242,7 +243,7 @@ async function changeMemoryBackup(action) {
   try {
     const result = await api('/api/memory-backups'+(deleting?'/delete':restore?'/restore':''),{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    status.textContent = deleting ? '선택한 백업을 삭제했습니다.' : (restore ? '복원 완료. 복원 전 자동 백업 경로 ' : '백업 완료. 저장 경로 ')+result.backup.path;
+    status.textContent = deleting ? '선택한 백업을 삭제했습니다.' : (restore ? '복원 완료 (현재 서버 설정 유지). 복원 전 자동 백업 경로 ' : 'DB 및 LLM 서버 목록 백업 완료. 저장 경로 ')+result.backup.path;
     if (restore) {
       loadDbHistory(1);
       loadStorageLimits('memory');
@@ -278,7 +279,7 @@ async function previewMemoryBackup() {
       headers:{'Content-Type':'application/zip','X-Memory-Restore-Password':encodeURIComponent(password)}, body:file});
     backupUploadPreview = {file, ...result.preview};
     const created = result.preview.created ? new Date(result.preview.created).toLocaleString('sv-SE',{timeZone:'Asia/Seoul'})+' KST' : '생성 시각 정보 없음 (구형 백업)';
-    backupField('upload_info').textContent = `백업 생성 시각: ${created}\n저장된 메모: ${result.preview.memory_count}건 (사진 OCR ${result.preview.photo_count}건 포함)\n기억 ID: ${result.preview.owner_count}개`;
+    backupField('upload_info').textContent = `백업 생성 시각: ${created}\n저장된 메모: ${result.preview.memory_count}건 (사진 OCR ${result.preview.photo_count}건 포함)\n기억 ID: ${result.preview.owner_count}개\nLLM 서버 목록: ${result.preview.server_list_included ? result.preview.server_count+'개 포함 (DB 복원 시 현재 서버 설정 유지)' : '포함되지 않음 (이전 백업)'}`;
     backupField('status').textContent = '미리보기 완료. 내용을 확인하고 메인 암호를 다시 입력한 후 복원하세요.';
   } catch(error) { backupField('status').textContent = '미리보기 실패 · '+error.message; }
   finally { setBackupBusy(false); }

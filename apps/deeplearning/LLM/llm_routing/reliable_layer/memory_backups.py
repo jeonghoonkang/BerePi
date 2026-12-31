@@ -72,7 +72,10 @@ def _info(path, root):
         if info['kind'] not in ('manual','automatic') or info['version'] != 1:
             raise ValueError('지원하지 않는 백업 형식입니다.')
         return dict(id=path.name, path=str(path), kind=info['kind'], created=info['created'],
-                    size=info['size'], commit=info['commit'], checksum=info['checksum'])
+                    size=info['size'], commit=info['commit'], checksum=info['checksum'],
+                    routing_files=info.get('routing_files',{}),
+                    server_list_included=bool(info.get('routing_files')),
+                    server_count=info.get('server_count',0))
     return dict(id=path.name, path=str(path), kind='migration', size=None, commit=None,
                 created=datetime.fromtimestamp(path.stat().st_mtime,timezone.utc).isoformat())
 
@@ -107,7 +110,64 @@ def _validate(source):
                 raise ValueError('백업에 분류별 저장 폴더가 없습니다.')
 
 
-def _snapshot(source, kind):
+def _save_routing_files(folder, config_path):
+    if config_path is None:
+        return {}, 0
+    config = Path(config_path)
+    if not config.exists():
+        raise ValueError('LLM 서버 목록 설정 파일이 없어 함께 백업할 수 없습니다.')
+    records = {}
+    count = 0
+    for path, name in ((config,'llm_targets.json'),(config.with_suffix('.priorities.json'),'llm_targets.priorities.json')):
+        if not path.exists():
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('LLM 서버 설정 파일 경로를 확인하세요.')
+        content = path.read_bytes()
+        value = json.loads(content)
+        if not isinstance(value,dict) or (name=='llm_targets.json' and
+                (not isinstance(value.get('targets'),list) or not all(isinstance(row,dict) for row in value['targets']))):
+            raise ValueError('LLM 서버 목록 설정 형식이 올바르지 않습니다.')
+        directory = folder/'routing'
+        directory.mkdir(exist_ok=True,mode=0o700)
+        target = directory/name
+        target.write_bytes(content)
+        os.chmod(target,0o600)
+        records[name] = {'size':len(content),'checksum':hashlib.sha256(content).hexdigest()}
+        if name=='llm_targets.json':
+            count = len(value['targets'])
+    return records, count
+
+
+def _routing_summary(folder, info):
+    records = info.get('routing_files') or {}
+    if not records:
+        return {'server_list_included':False,'server_count':0}
+    if not isinstance(records,dict) or 'llm_targets.json' not in records or set(records)-{'llm_targets.json','llm_targets.priorities.json'}:
+        raise ValueError('백업 서버 목록 정보가 올바르지 않습니다.')
+    if (folder/'routing').is_symlink():
+        raise ValueError('백업 서버 설정 폴더 경로를 확인하세요.')
+    count = 0
+    for name, metadata in records.items():
+        if not isinstance(metadata,dict) or not {'size','checksum'} <= metadata.keys():
+            raise ValueError('백업 서버 설정 무결성 정보가 올바르지 않습니다.')
+        path = folder/'routing'/name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('백업에 LLM 서버 설정 파일이 없습니다.')
+        content = path.read_bytes()
+        if len(content)!=metadata['size'] or hashlib.sha256(content).hexdigest()!=metadata['checksum']:
+            raise ValueError('백업의 LLM 서버 설정 파일 무결성 검사에 실패했습니다.')
+        value = json.loads(content)
+        if not isinstance(value,dict):
+            raise ValueError('백업의 LLM 서버 설정 형식이 올바르지 않습니다.')
+        if name=='llm_targets.json':
+            if not isinstance(value.get('targets'),list) or not all(isinstance(row,dict) for row in value['targets']):
+                raise ValueError('백업의 LLM 서버 목록 형식이 올바르지 않습니다.')
+            count = len(value['targets'])
+    return {'server_list_included':True,'server_count':count}
+
+
+def _snapshot(source, kind, config_path=None):
     root = layout.root_for(source)
     target = root.with_name(root.name+'.backup-'+uuid.uuid4().hex)
     with tempfile.TemporaryDirectory(dir=root.parent,prefix='.snapshot-') as tmp:
@@ -122,18 +182,20 @@ def _snapshot(source, kind):
         shutil.copytree(root, data, ignore=shutil.ignore_patterns('*.lock','*.tmp','*.active','*-shm'))
         _validate(dest/source.name)
         checksum,size = _digest(data)
+        routing_files, server_count = _save_routing_files(dest,config_path)
         info = dict(version=1,kind=kind,created=datetime.now(timezone.utc).isoformat(),
-                    commit=memory_versions.code_version()['commit_hash'],size=size,checksum=checksum)
+                    commit=memory_versions.code_version()['commit_hash'],size=size,checksum=checksum,
+                    routing_files=routing_files,server_count=server_count)
         (dest/'snapshot.json').write_text(json.dumps(info))
         dest.rename(target)
     return _info(target,root)
 
 
-def create(source):
+def create(source, *, config_path=None):
     source = Path(source).resolve()
     ExplicitMemoryStore(source)
     with layout.storage_lock(source, exclusive=True):
-        return _snapshot(source,'manual')
+        return _snapshot(source,'manual',config_path)
 
 
 def _selected_path(source, identifier):
@@ -233,15 +295,15 @@ def uploaded_archive(source, archive_path, *, expected_digest=None):
             raise ValueError('ZIP 파일이 손상되었거나 지원하지 않는 형식입니다.') from exc
 
 
-def restore_uploaded(source, archive_path, *, preview=False, expected_digest=None):
+def restore_uploaded(source, archive_path, *, preview=False, expected_digest=None, config_path=None):
     with uploaded_archive(source, archive_path, expected_digest=expected_digest) as (selected, digest):
         if preview:
             return preview_selected(source, selected) | {'archive_digest': digest}
-        return _restore_from(source, selected, 'uploaded:'+selected.name)
+        return _restore_from(source, selected, 'uploaded:'+selected.name,config_path=config_path)
 
 
-def restore(source, identifier):
-    return _restore_from(source, _selected_path(source, identifier), identifier)
+def restore(source, identifier, *, config_path=None):
+    return _restore_from(source, _selected_path(source, identifier), identifier,config_path=config_path)
 
 
 def verify_legacy(selected, source):
@@ -257,6 +319,7 @@ def _stage_backup(source, selected, tmp):
     root = layout.root_for(source)
     staged = tmp/root.name
     info = _info(selected,root)
+    _routing_summary(selected,info)
     if info['kind']=='migration':
         verify_legacy(selected, source)
         if not layout.legacy_paths(selected/source.name)[0]:
@@ -296,11 +359,12 @@ def preview_selected(source, selected):
                 if created:
                     break
         return {'created': created, 'kind': info['kind'], 'memory_count': len(rows),
+                **_routing_summary(selected,info),
                 'owner_count': len({row['user_id'] for row in rows}),
                 'photo_count': sum(row['metadata'].get('kind') == 'photo_ocr' for row in rows)}
 
 
-def _restore_from(source, selected, identifier):
+def _restore_from(source, selected, identifier, *, config_path=None):
     source = Path(source).resolve()
     root = layout.root_for(source)
     with layout.storage_lock(source,exclusive=True), tempfile.TemporaryDirectory(
@@ -314,7 +378,7 @@ def _restore_from(source, selected, identifier):
             shutil.copy2(marker,staged/'migration.json')
         else:
             (staged/'migration.json').unlink(missing_ok=True)
-        automatic = _snapshot(source,'automatic')
+        automatic = _snapshot(source,'automatic',config_path)
         history = memory_versions.history(root)
         memory_versions.record(staged,'restore',identifier)
         if history:

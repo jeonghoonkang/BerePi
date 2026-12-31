@@ -25,6 +25,11 @@ class BackupTests(unittest.TestCase):
         self.store = ExplicitMemoryStore(self.source)
         self.root = self.store.root
         self.store.remember('a','처음')
+        config = self.source.parent/'targets.json'
+        config.write_text('{"targets": []}')
+        config_patch = patch.object(routing,'CONFIG_PATH',config)
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
 
     def test_roundtrip_all_owners_assets_settings_and_rollback(self):
         photos = PhotoMemory(self.source)
@@ -127,6 +132,7 @@ class BackupTests(unittest.TestCase):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 self.assertIsNone(archive.testzip())
                 self.assertIn(row['id']+'/snapshot.json',archive.namelist())
+                self.assertIn(row['id']+'/routing/llm_targets.json',archive.namelist())
                 self.assertIn(row['id']+'/'+memory_layout.root_for(self.source).name+'/index.sqlite3',archive.namelist())
             self.assertEqual(call(dict(payload,password='bad'),'/delete')[0],403)
             self.assertEqual(call(dict(payload,confirmed=False),'/delete')[0],400)

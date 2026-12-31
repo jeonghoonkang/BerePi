@@ -3719,7 +3719,7 @@ INDEX_HTML = """<!doctype html>
         <button type="button" id="backup_create" onclick="changeMemoryBackup(false)">지금 백업</button>
         <button type="button" id="backup_refresh" onclick="loadMemoryBackups()">목록 새로고침</button>
       </div>
-      <p>모든 기억 ID의 DB, 원본 사진, OCR TXT, 메타데이터와 보관 한도를 함께 백업합니다. 복원하면 현재 기억 전체가 선택한 시점으로 돌아갑니다. 복원 직전의 상태도 자동 백업합니다.</p>
+      <p>모든 기억 ID의 DB, 원본 사진, OCR TXT, 메타데이터·보관 한도와 LLM 서버 목록·모델 우선순위를 함께 백업합니다. 서버 목록은 ZIP의 routing/에 포함되며 DB 복원 시 현재 서버 설정은 유지합니다. 복원 직전의 DB와 서버 목록도 자동 백업합니다. ZIP에는 서버 접속 암호가 포함될 수 있습니다.</p>
       <form onsubmit="event.preventDefault();changeMemoryBackup(true)">
         <label>백업 선택<select id="backup_choice" required onchange="showBackupPath()"></select></label>
         <p id="backup_path" style="overflow-wrap:anywhere"></p>
@@ -6584,7 +6584,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
                         remaining -= len(block)
                 try:
                     backup = memory_backups.restore_uploaded(MEMORY_DB_PATH, archive_path,
-                        preview=preview, expected_digest=None if preview else expected_digest)
+                        preview=preview, expected_digest=None if preview else expected_digest,config_path=CONFIG_PATH)
                 except (sqlite3.Error, KeyError, TypeError) as exc:
                     raise ValueError('백업 ZIP 형식 또는 DB 무결성을 확인하세요.') from exc
             self.write_json({'ok':True, 'preview' if preview else 'backup':backup})
@@ -6716,10 +6716,12 @@ class RoutingHandler(BaseHTTPRequestHandler):
                             return
                         if payload.get('confirmed') is not True:
                             raise ValueError('작업 확인이 필요합니다.')
-                        action = memory_backups.delete if request_path.endswith('/delete') else memory_backups.restore
-                        backup = action(MEMORY_DB_PATH,payload.get('id'))
+                        if request_path.endswith('/delete'):
+                            backup = memory_backups.delete(MEMORY_DB_PATH,payload.get('id'))
+                        else:
+                            backup = memory_backups.restore(MEMORY_DB_PATH,payload.get('id'),config_path=CONFIG_PATH)
                     else:
-                        backup = memory_backups.create(MEMORY_DB_PATH)
+                        backup = memory_backups.create(MEMORY_DB_PATH,config_path=CONFIG_PATH)
                 except (sqlite3.Error, KeyError, TypeError) as exc:
                     raise ValueError('백업 형식 또는 DB 무결성을 확인하세요.') from exc
                 self.write_json({'ok':True,'backup':backup})
