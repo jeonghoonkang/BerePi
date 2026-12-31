@@ -164,7 +164,58 @@ def _routing_summary(folder, info):
             if not isinstance(value.get('targets'),list) or not all(isinstance(row,dict) for row in value['targets']):
                 raise ValueError('백업의 LLM 서버 목록 형식이 올바르지 않습니다.')
             count = len(value['targets'])
-    return {'server_list_included':True,'server_count':count}
+    return {'server_list_included':True,'server_count':count,
+            'priorities_included':'llm_targets.priorities.json' in records}
+
+
+def restore_uploaded_settings(source, archive_path, *, config_path, expected_digest, servers=False, priorities=False):
+    """Restore selected routing files only, retaining a whole-store rollback snapshot."""
+    if type(servers) is not bool or type(priorities) is not bool or not (servers or priorities):
+        raise ValueError('복원할 서버 목록 또는 모델 우선순위를 선택하세요.')
+    config = Path(config_path)
+    with uploaded_archive(source,archive_path,expected_digest=expected_digest) as (selected, _):
+        summary = _routing_summary(selected,_info(selected,layout.root_for(source)))
+        if not summary['server_list_included'] or (priorities and not summary.get('priorities_included')):
+            raise ValueError('선택한 설정이 백업 ZIP에 없습니다.')
+        chosen = []
+        if servers:
+            chosen.append((config,selected/'routing/llm_targets.json'))
+        if priorities:
+            chosen.append((config.with_suffix('.priorities.json'),selected/'routing/llm_targets.priorities.json'))
+        with layout.storage_lock(source,exclusive=True):
+            for target, _ in chosen:
+                if target.is_symlink() or (target.exists() and not target.is_file()):
+                    raise ValueError('현재 서버 설정 파일 경로를 확인하세요.')
+            automatic = _snapshot(Path(source),'automatic',config)
+            original = {target:target.read_bytes() if target.exists() else None for target,_ in chosen}
+            def replace(target, content):
+                with tempfile.NamedTemporaryFile(dir=target.parent,prefix='.routing-restore-',delete=False) as staged:
+                    path = Path(staged.name)
+                    try:
+                        os.chmod(path,0o600)
+                        staged.write(content)
+                        staged.flush()
+                        os.fsync(staged.fileno())
+                    except BaseException:
+                        path.unlink(missing_ok=True)
+                        raise
+                try:
+                    os.replace(path,target)
+                finally:
+                    path.unlink(missing_ok=True)
+            changed = []
+            try:
+                for target, saved in chosen:
+                    replace(target,saved.read_bytes())
+                    changed.append(target)
+            except Exception:
+                for target in reversed(changed):
+                    if original[target] is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        replace(target,original[target])
+                raise
+            return automatic | {'restored_servers':servers,'restored_priorities':priorities}
 
 
 def _snapshot(source, kind, config_path=None):

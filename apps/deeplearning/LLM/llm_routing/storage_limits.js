@@ -186,11 +186,12 @@ function showBackupPath() {
   backupField('path').textContent = item ? item.path : '';
   for (const key of ['restore','download','delete']) backupField(key).disabled = backupBusy || !item;
   backupField('upload_restore').disabled = backupBusy || !backupUploadPreview;
+  backupField('upload_settings').disabled = backupBusy || !backupUploadPreview?.server_list_included;
   backupField('password').value = '';
 }
 function setBackupBusy(busy) {
   backupBusy = busy;
-  for (const key of ['create','refresh','choice','password','upload_file','upload_password','upload_restore','upload_preview']) backupField(key).disabled = busy;
+  for (const key of ['create','refresh','choice','password','upload_file','upload_password','upload_restore','upload_preview','upload_settings','restore_servers','restore_priorities']) backupField(key).disabled = busy;
   showBackupPath();
 }
 async function refreshBackupChoices(selected='') {
@@ -260,6 +261,9 @@ async function changeMemoryBackup(action) {
 function clearBackupUploadPreview() {
   backupUploadPreview = null;
   backupField('upload_restore').disabled = true;
+  backupField('upload_settings').disabled = true;
+  backupField('restore_servers').checked = false;
+  backupField('restore_priorities').checked = false;
   backupField('upload_info').textContent = '미리보기에서 생성 시각과 저장된 메모 수를 확인하세요.';
 }
 async function previewMemoryBackup() {
@@ -279,12 +283,12 @@ async function previewMemoryBackup() {
       headers:{'Content-Type':'application/zip','X-Memory-Restore-Password':encodeURIComponent(password)}, body:file});
     backupUploadPreview = {file, ...result.preview};
     const created = result.preview.created ? new Date(result.preview.created).toLocaleString('sv-SE',{timeZone:'Asia/Seoul'})+' KST' : '생성 시각 정보 없음 (구형 백업)';
-    backupField('upload_info').textContent = `백업 생성 시각: ${created}\n저장된 메모: ${result.preview.memory_count}건 (사진 OCR ${result.preview.photo_count}건 포함)\n기억 ID: ${result.preview.owner_count}개\nLLM 서버 목록: ${result.preview.server_list_included ? result.preview.server_count+'개 포함 (DB 복원 시 현재 서버 설정 유지)' : '포함되지 않음 (이전 백업)'}`;
+    backupField('upload_info').textContent = `백업 생성 시각: ${created}\n저장된 메모: ${result.preview.memory_count}건 (사진 OCR ${result.preview.photo_count}건 포함)\n기억 ID: ${result.preview.owner_count}개\nLLM 서버 목록: ${result.preview.server_list_included ? result.preview.server_count+'개 포함 (DB 복원 시 현재 서버 설정 유지)' : '포함되지 않음 (이전 백업)'}\n모델 우선순위: ${result.preview.priorities_included ? '포함' : '없음'}`;
     backupField('status').textContent = '미리보기 완료. 내용을 확인하고 메인 암호를 다시 입력한 후 복원하세요.';
   } catch(error) { backupField('status').textContent = '미리보기 실패 · '+error.message; }
   finally { setBackupBusy(false); }
 }
-async function uploadMemoryBackup() {
+async function uploadMemoryBackup(settingsOnly=false) {
   if (backupBusy) return;
   const file = backupField('upload_file').files[0];
   const password = backupField('upload_password').value;
@@ -293,20 +297,27 @@ async function uploadMemoryBackup() {
   backupField('upload_password').value = '';
   const status = backupField('status');
   if (!backupUploadPreview || backupUploadPreview.file !== file) { status.textContent = '선택한 ZIP의 미리보기를 먼저 실행하세요.'; return; }
+  const servers = settingsOnly && backupField('restore_servers').checked;
+  const priorities = settingsOnly && backupField('restore_priorities').checked;
+  if (settingsOnly && (!servers && !priorities)) { status.textContent = '복원할 LLM 설정을 선택하세요.'; return; }
+  if (settingsOnly && (!backupUploadPreview.server_list_included || (priorities && !backupUploadPreview.priorities_included))) {
+    status.textContent = '선택한 설정이 백업 ZIP에 없습니다.'; return;
+  }
   if (!file.name.toLowerCase().endsWith('.zip') || !file.size || file.size > 2 * 1024**3) {
     status.textContent = '비어 있지 않은 2 GiB 이하의 백업 ZIP을 선택하세요.';
     return;
   }
-  if (!window.confirm(`다운로드한 백업 ZIP으로 모든 사용자의 기억을 교체할까요?\n${file.name}\n저장된 메모 ${backupUploadPreview.memory_count}건 · 기억 ID ${backupUploadPreview.owner_count}개\n현재 DB는 검증 후 교체 직전에 자동 백업됩니다.`)) return;
+  if (!window.confirm(settingsOnly ? `선택한 LLM 설정을 복원할까요?\n${servers ? '서버 목록 · ' : ''}${priorities ? '모델 우선순위' : ''}\n현재 설정과 DB는 먼저 자동 백업됩니다. 기억 DB는 유지됩니다.\n우선순위만 복원할 경우 현재 서버 ID와 일치해야 적용됩니다.` : `다운로드한 백업 ZIP으로 모든 사용자의 기억을 교체할까요?\n${file.name}\n저장된 메모 ${backupUploadPreview.memory_count}건 · 기억 ID ${backupUploadPreview.owner_count}개\n현재 DB는 검증 후 교체 직전에 자동 백업됩니다.`)) return;
   setBackupBusy(true);
   status.textContent = 'ZIP 업로드·검증·자동 백업·복원 중… 창을 닫지 마세요.';
   try {
-    const result = await api('/api/memory-backups/upload-restore', {
+    const result = await api('/api/memory-backups/'+(settingsOnly?'upload-settings':'upload-restore'), {
       method:'POST', headers:{'Content-Type':'application/zip',
         'X-Memory-Restore-Password':encodeURIComponent(password), 'X-Memory-Restore-Confirmed':'true',
-        'X-Memory-Archive-Digest':backupUploadPreview.archive_digest},
+        'X-Memory-Archive-Digest':backupUploadPreview.archive_digest,
+        'X-Restore-Servers':servers?'true':'false','X-Restore-Priorities':priorities?'true':'false'},
       body:file});
-    status.textContent = 'ZIP 복원 완료. 복원 전 자동 백업 경로 '+result.backup.path;
+    status.textContent = (settingsOnly?'선택한 LLM 설정 복원 완료.':'ZIP 복원 완료.')+' 복원 전 자동 백업 경로 '+result.backup.path;
     backupField('upload_file').value = '';
     clearBackupUploadPreview();
     loadDbHistory(1);

@@ -88,6 +88,67 @@ class UploadedBackupTests(unittest.TestCase):
             backups.create(self.source,config_path=self.config)
         self.assertEqual(backups.listing(self.source),[])
 
+    def settings_archive(self):
+        self.config.with_suffix('.priorities.json').write_text('{"old": 1}')
+        row = backups.create(self.source,config_path=self.config)
+        path = Path(self.temp.name)/'settings.zip'
+        with backups.download(self.source,row['id']) as send, path.open('wb') as output:
+            send(output)
+        digest = backups.restore_uploaded(self.source,path,preview=True)['archive_digest']
+        return path,digest
+
+    def test_selected_settings_restore_preserves_db_and_backs_up_current_config(self):
+        path,digest = self.settings_archive()
+        current = '{"targets": []}'
+        self.config.write_text(current)
+        priorities = self.config.with_suffix('.priorities.json')
+        priorities.write_text('{"new": 2}')
+        self.store.remember('a','현재 메모')
+        result = backups.restore_uploaded_settings(self.source,path,config_path=self.config,
+            expected_digest=digest,servers=True)
+        self.assertEqual(json.loads(self.config.read_text())['targets'][0]['name'],'test')
+        self.assertEqual(priorities.read_text(),'{"new": 2}')
+        self.assertEqual((Path(result['path'])/'routing/llm_targets.json').read_text(),current)
+        self.assertEqual(self.store.list_for_user('a')[0]['content'],'현재 메모')
+        backups.restore_uploaded_settings(self.source,path,config_path=self.config,
+            expected_digest=digest,priorities=True)
+        self.assertEqual(json.loads(priorities.read_text()),{'old':1})
+
+    def test_settings_restore_rejects_missing_selection_wrong_digest_and_backup_failure(self):
+        path,digest = self.settings_archive()
+        original = self.config.read_bytes()
+        for options in ({},{'servers':True,'expected_digest':'0'*64}):
+            args = dict(config_path=self.config,expected_digest=digest) | options
+            with self.assertRaises(ValueError):
+                backups.restore_uploaded_settings(self.source,path,**args)
+        with patch.object(backups,'_snapshot',side_effect=OSError('full')), self.assertRaises(OSError):
+            backups.restore_uploaded_settings(self.source,path,config_path=self.config,
+                expected_digest=digest,servers=True,priorities=True)
+        self.assertEqual(self.config.read_bytes(),original)
+
+    def test_settings_second_file_failure_rolls_back_first(self):
+        path,digest = self.settings_archive()
+        self.config.write_text('{"targets": []}')
+        before = self.config.read_bytes()
+        real_replace = backups.os.replace
+        def fail_priorities(source,target):
+            if Path(target)==self.config.with_suffix('.priorities.json'):
+                raise OSError('write failed')
+            return real_replace(source,target)
+        with patch.object(backups.os,'replace',side_effect=fail_priorities),self.assertRaises(OSError):
+            backups.restore_uploaded_settings(self.source,path,config_path=self.config,
+                expected_digest=digest,servers=True,priorities=True)
+        self.assertEqual(self.config.read_bytes(),before)
+
+    def test_settings_restore_rejects_old_zip_without_settings(self):
+        path = Path(self.temp.name)/'old.zip'
+        path.write_bytes(self.archive())
+        digest = backups.restore_uploaded(self.source,path,preview=True)['archive_digest']
+        with self.assertRaisesRegex(ValueError,'없습니다'):
+            backups.restore_uploaded_settings(self.source,path,config_path=self.config,
+                expected_digest=digest,servers=True)
+        self.assertFalse(any(row['kind']=='automatic' for row in backups.listing(self.source)))
+
     def upload(self, data):
         path = Path(self.temp.name) / 'upload.zip'
         path.write_bytes(data)
@@ -217,11 +278,18 @@ class UploadedBackupTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        def call(headers=None, data=b'zip bytes', endpoint='upload-restore'):
+        def call(headers=None, data=b'zip bytes', endpoint='upload-restore', send_body=False):
             with closing(http.client.HTTPConnection(*server.server_address, timeout=5)) as client:
-                client.request('POST', '/api/memory-backups/'+endpoint, data,
-                    {'Content-Type':'application/zip', 'X-Memory-Restore-Password':'secret',
-                     'X-Memory-Restore-Confirmed':'true','X-Memory-Archive-Digest':'a'*64, **(headers or {})})
+                # Rejected headers need no body. Sending it after the server closes
+                # an unauthorized connection can cause a Windows TCP reset.
+                client.putrequest('POST','/api/memory-backups/'+endpoint)
+                for key,value in {'Content-Type':'application/zip','Content-Length':str(len(data)),
+                    'X-Memory-Restore-Password':'secret','X-Memory-Restore-Confirmed':'true',
+                    'X-Memory-Archive-Digest':'a'*64,**(headers or {})}.items():
+                    client.putheader(key,value)
+                client.endheaders()
+                if send_body:
+                    client.send(data)
                 response = client.getresponse()
                 return response.status, json.loads(response.read())
         with patch.object(routing,'MEMORY_DB_PATH',self.source), patch.object(
@@ -244,12 +312,21 @@ class UploadedBackupTests(unittest.TestCase):
                 self.assertEqual(options['expected_digest'],'a'*64)
                 return {'path':'automatic-backup','id':'auto'}
             restore.side_effect=inspect
-            status, result = call()
+            status, result = call(send_body=True)
             self.assertEqual(status,200)
             self.assertEqual(result['backup']['path'],'automatic-backup')
-            status, result = call(endpoint='upload-preview')
+            status, result = call(endpoint='upload-preview',send_body=True)
             self.assertEqual(status,200)
             self.assertEqual(result['preview']['memory_count'],7)
+            with patch.object(backups,'restore_uploaded_settings',return_value={'path':'settings-auto','id':'auto'}) as settings:
+                self.assertEqual(call({'X-Memory-Restore-Password':'bad'},endpoint='upload-settings')[0],403)
+                self.assertEqual(call({'Origin':'https://other.example'},endpoint='upload-settings')[0],403)
+                self.assertEqual(call({'X-Memory-Restore-Confirmed':'false'},endpoint='upload-settings')[0],400)
+                self.assertEqual(call({'X-Memory-Archive-Digest':''},endpoint='upload-settings')[0],400)
+                settings.assert_not_called()
+                self.assertEqual(call({'X-Restore-Servers':'true'},endpoint='upload-settings',send_body=True)[0],200)
+                self.assertTrue(settings.call_args.kwargs['servers'])
+                self.assertFalse(settings.call_args.kwargs['priorities'])
             self.assertEqual(list(self.source.parent.glob('.memory-upload-*')),[])
 
 

@@ -172,3 +172,31 @@ test('uploaded ZIP restore reports rejection and unlocks inputs',async()=>{
  assert.equal(h.element('backup_upload_file').disabled,false);
  assert.equal(h.element('backup_upload_password').value,'');
 });
+
+test('settings-only restore requires preview selection password and confirmation',async()=>{
+ const h=setup(),file={name:'backup.zip',size:100};
+ h.context.window={confirm:()=>true};
+ h.element('backup_upload_file').files=[file];
+ h.element('backup_upload_password').value='secret';
+ let sent;
+ h.context.api=async(url,options)=>{
+   if(url.endsWith('/upload-preview')) return {preview:{server_list_included:true,priorities_included:true,server_count:2,archive_digest:'c'.repeat(64)}};
+   sent={url,options};return {backup:{id:'auto',path:'/automatic'}};
+ };
+ for(const name of ['loadDbHistory','loadStorageLimits','loadCategoryLimits','loadPhotoLimits','browseMemories','refreshBackupChoices']) h.context[name]=async()=>{};
+ await h.context.previewMemoryBackup();
+ assert.equal(h.element('backup_upload_settings').disabled,false);
+ h.element('backup_upload_password').value='secret';
+ await h.context.uploadMemoryBackup(true);
+ assert.equal(sent,undefined);
+ assert.match(h.element('backup_status').textContent,/설정을 선택/);
+ h.element('backup_restore_priorities').checked=true;
+ h.element('backup_upload_password').value='secret';
+ await h.context.uploadMemoryBackup(true);
+ assert.equal(sent.url,'/api/memory-backups/upload-settings');
+ assert.equal(sent.options.headers['X-Restore-Servers'],'false');
+ assert.equal(sent.options.headers['X-Restore-Priorities'],'true');
+ assert.equal(sent.options.headers['X-Memory-Archive-Digest'],'c'.repeat(64));
+ assert.equal(h.element('backup_upload_password').value,'');
+ assert.match(h.element('backup_status').textContent,/LLM 설정 복원 완료/);
+});

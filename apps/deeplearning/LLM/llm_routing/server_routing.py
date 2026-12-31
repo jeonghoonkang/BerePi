@@ -3737,6 +3737,12 @@ INDEX_HTML = """<!doctype html>
         <button id="backup_upload_preview" type="button" onclick="previewMemoryBackup()">ZIP 미리보기</button>
         <pre id="backup_upload_info" style="white-space:pre-wrap" aria-live="polite">미리보기에서 생성 시각과 저장된 메모 수를 확인하세요.</pre>
         <button id="backup_upload_restore" type="submit" disabled>확인한 ZIP으로 복원</button>
+        <fieldset><legend>LLM 설정만 선택 복원 (기억 DB 유지)</legend>
+          <label><input id="backup_restore_servers" type="checkbox">LLM 서버 목록</label>
+          <label><input id="backup_restore_priorities" type="checkbox">모델 우선순위</label>
+          <button id="backup_upload_settings" type="button" onclick="uploadMemoryBackup(true)" disabled>선택한 LLM 설정 복원</button>
+          <p>위 ZIP 미리보기 후 메인 암호를 다시 입력하세요. 현재 DB와 서버 설정을 자동 백업한 뒤 선택한 설정만 적용합니다. 처리 중인 요청은 기존 설정을 사용할 수 있습니다.</p>
+        </fieldset>
         <small>최대 ZIP 2 GiB / 압축 해제 20 GiB. 검증 후 현재 DB를 자동 백업하고 모든 기억을 교체합니다.</small>
       </form>
     </div>
@@ -6583,8 +6589,15 @@ class RoutingHandler(BaseHTTPRequestHandler):
                         upload.write(block)
                         remaining -= len(block)
                 try:
-                    backup = memory_backups.restore_uploaded(MEMORY_DB_PATH, archive_path,
-                        preview=preview, expected_digest=None if preview else expected_digest,config_path=CONFIG_PATH)
+                    if urllib.parse.urlparse(self.path).path.endswith('/upload-settings'):
+                        with STATE_LOCK:
+                            backup = memory_backups.restore_uploaded_settings(MEMORY_DB_PATH,archive_path,
+                                config_path=CONFIG_PATH,expected_digest=expected_digest,
+                                servers=self.headers.get('X-Restore-Servers')=='true',
+                                priorities=self.headers.get('X-Restore-Priorities')=='true')
+                    else:
+                        backup = memory_backups.restore_uploaded(MEMORY_DB_PATH, archive_path,
+                            preview=preview, expected_digest=None if preview else expected_digest,config_path=CONFIG_PATH)
                 except (sqlite3.Error, KeyError, TypeError) as exc:
                     raise ValueError('백업 ZIP 형식 또는 DB 무결성을 확인하세요.') from exc
             self.write_json({'ok':True, 'preview' if preview else 'backup':backup})
@@ -6593,7 +6606,7 @@ class RoutingHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            if urllib.parse.urlparse(self.path).path in ('/api/memory-backups/upload-restore', '/api/memory-backups/upload-preview'):
+            if urllib.parse.urlparse(self.path).path in ('/api/memory-backups/upload-restore', '/api/memory-backups/upload-preview', '/api/memory-backups/upload-settings'):
                 self.restore_uploaded_memory_backup()
                 return
             if urllib.parse.urlparse(self.path).path == "/api/documents/resolve":
