@@ -1113,6 +1113,53 @@ def remote_router_status(target: LLMTarget) -> dict[str, Any]:
     return {"available_targets": len(available), "models": sorted({t["model"] for t in available if t.get("model")})}
 
 
+def remote_gpu_inventory(target_id: str) -> dict[str, Any]:
+    peer = target_by_id(target_id)
+    if not peer or not peer.enabled or peer.api_type != "llm_routing":
+        raise ValueError("사용 중인 Multi-connect 라우터를 선택하세요.")
+    # Use the authenticated detailed status API, also supported before Multi-connect.
+    # RELAY_HEADER would request only the model summary on newer versions.
+    headers = target_auth_headers(peer)
+    headers.pop(RELAY_HEADER)
+    try:
+        data = request_json(f"{peer.base_url}/api/status", timeout=30, headers=headers)
+    except BackendAuthenticationError:
+        raise ValueError("원격 라우터의 접속 메인 암호를 확인하세요.") from None
+    except (OSError, RuntimeError, ValueError):
+        raise RuntimeError("원격 라우터 상태를 조회하지 못했습니다. 주소와 연결을 확인하세요.") from None
+    if not isinstance(data, dict) or not isinstance(data.get("metrics"), dict) or not isinstance(data.get("targets"), list):
+        raise ValueError("상세 상태를 받을 수 없습니다. 원격 라우터 주소와 접속 메인 암호를 확인하세요.")
+    if data.get("instance_id") == SERVER_INSTANCE_ID:
+        raise ValueError("현재 라우터 자신을 조회할 수 없습니다.")
+
+    # Whitelist display fields. Never proxy credentials, logs or raw errors.
+    rows = []
+    for target in data["targets"]:
+        if not isinstance(target, dict) or target.get("api_type") == "llm_routing":
+            continue
+        if not isinstance(target.get("id"), str):
+            continue
+        metric = data["metrics"].get(target["id"])
+        if not isinstance(metric, dict):
+            metric = {}
+        status = metric.get("status")
+        if not target.get("enabled", True):
+            status = "disabled"
+        elif status == "ok" and metric.get("available_targets") == 0:
+            status = "empty"
+        elif status not in ("ok", "error"):
+            status = "unknown"
+        row = {key: target.get(key) for key in ("id", "api_number", "name", "host", "port", "model", "api_type")
+               if isinstance(target.get(key), (str, int))}
+        gpu = metric.get("selected_gpu_device") or target.get("selected_gpu_label") or target.get("selected_gpu")
+        if not gpu or gpu == "auto":
+            gpu = metric.get("gpu_info") or target.get("gpu_info") or "자동"
+        checked = metric.get("last_health_probe_at")
+        rows.append({**row, "status": status, "gpu": gpu if isinstance(gpu, (str, int)) else "자동",
+                     "checked_at": checked if isinstance(checked, (float, int)) and checked > 0 else None})
+    return {"ok": True, "targets": rows}
+
+
 def target_health(target: LLMTarget) -> dict[str, Any]:
     try:
         if target.api_type == "llm_routing":
@@ -3359,6 +3406,7 @@ def status_payload(probe_health: bool = True) -> dict[str, Any]:
             "error": str(exc),
         }
     payload = {
+        "instance_id": SERVER_INSTANCE_ID,
         "started_at": dt.datetime.fromtimestamp(STARTED_AT).astimezone().isoformat(),
         "uptime": seconds_to_uptime(time.time() - STARTED_AT),
         "status_refresh_seconds": STATUS_REFRESH_SECONDS,
@@ -3466,6 +3514,15 @@ INDEX_HTML = """<!doctype html>
     .runtime-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-top:14px; }
     .runtime-card { border:1px solid var(--line); border-radius:8px; background:#fff; padding:14px; }
     .runtime-card.router-card { border-width:3px; }
+    #remote_gpu_panel { margin-top:14px; }
+    #remote_gpu_panel h3 { margin:0 0 10px; font-size:16px; }
+    #remote_gpu_panel .filters { display:flex; flex-wrap:wrap; align-items:end; gap:10px; }
+    #remote_gpu_panel label { flex:1 1 220px; min-width:0; font-size:13px; color:var(--muted); }
+    #remote_gpu_panel select { margin-top:4px; color:var(--ink); }
+    #remote_gpu_panel table { min-width:740px; background:#fff; }
+    #remote_gpu_panel td { overflow-wrap:anywhere; max-width:240px; }
+    #remote_gpu_panel td:first-child { white-space:nowrap; }
+    #remote_gpu_summary { margin-top:10px; font-size:13px; }
     .runtime-card h3 { margin:0 0 10px; font-size:15px; line-height:1.25; overflow-wrap:anywhere; }
     .runtime-card .api-number { display:inline-block; margin-right:6px; padding:2px 7px; border-radius:999px; background:var(--accent); color:#fff; font-size:12px; }
     .runtime-card dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:6px 10px; margin:0; font-size:13px; }
@@ -3606,6 +3663,23 @@ INDEX_HTML = """<!doctype html>
   <section id="llms" class="active">
     <div class="grid" id="targetMetrics"></div>
     <div class="runtime-cards" id="runtimeCards"></div>
+    <div class="panel" id="remote_gpu_panel" hidden>
+      <h3>원격 GPU 서버 연결 상태</h3>
+      <div class="filters">
+        <label>Multi-connect 라우터
+          <select id="remote_gpu_router" onchange="loadRemoteGpus(true)"></select>
+        </label>
+        <label>GPU 서버
+          <select id="remote_gpu_filter" onchange="renderRemoteGpus()" disabled><option value="">전체 서버</option></select>
+        </label>
+        <button id="remote_gpu_refresh" type="button" onclick="loadRemoteGpus()" disabled>상태 새로고침</button>
+      </div>
+      <p id="remote_gpu_summary" role="status"></p>
+      <div style="overflow:auto"><table id="remote_gpu_table" hidden>
+        <thead><tr><th>연결 상태</th><th>API 번호 · 서버</th><th>주소</th><th>모델</th><th>GPU</th><th>마지막 확인 (KST)</th></tr></thead>
+        <tbody id="remote_gpu_rows"></tbody>
+      </table></div>
+    </div>
     <div class="panel" style="margin-top:14px">
       <div class="form-grid">
         <input id="name" placeholder="이름">
@@ -5521,8 +5595,84 @@ function renderGcpStatus() {
     ? `API Key가 설정되어 있습니다 (${config.key_source || 'configured'}). ${config.model_id || ''} 모델을 테스트할 수 있습니다.`
     : `API Key가 없습니다. cloud_gcp/gcp_settings.json의 api_key 또는 GEMINI_API_KEY 환경변수를 설정하세요.${config.error ? ' ' + config.error : ''}`;
 }
+let remoteGpuRows = [];
+let remoteGpuRequest = 0;
+let remoteRouterKey = '';
+const remoteField = key => document.getElementById('remote_gpu_' + key);
+
+function syncRemoteRouters(targets) {
+  const peers = targets.filter(t => t.enabled && t.api_type === 'llm_routing');
+  const key = JSON.stringify(peers.map(t => [t.id, t.name, t.host, t.port]));
+  if (key === remoteRouterKey) return;
+  remoteRouterKey = key;
+  const select = remoteField('router');
+  const current = select.value;
+  remoteField('panel').hidden = !peers.length;
+  select.innerHTML = '<option value="">조회할 라우터 선택</option>' + peers.map(t =>
+    `<option value="${esc(t.id)}">${esc(t.name)} · ${esc(t.host)}:${esc(t.port)}</option>`).join('');
+  select.value = peers.some(t => t.id === current) ? current : '';
+  loadRemoteGpus(true);
+}
+
+async function loadRemoteGpus(reset = false) {
+  const id = remoteField('router').value;
+  const request = ++remoteGpuRequest;
+  const filter = remoteField('filter');
+  const previous = reset ? '' : filter.value;
+  const summary = remoteField('summary');
+  remoteGpuRows = [];
+  remoteField('table').hidden = true;
+  remoteField('rows').innerHTML = '';
+  filter.innerHTML = '<option value="">전체 서버</option>';
+  filter.value = '';
+  filter.disabled = true;
+  remoteField('refresh').disabled = true;
+  summary.className = '';
+  if (!id) {
+    summary.textContent = '라우터를 선택하면 해당 라우터에 등록된 GPU 서버의 상태를 조회합니다.';
+    return;
+  }
+  summary.textContent = '원격 라우터에서 서버 상태를 조회하는 중입니다…';
+  try {
+    const data = await api('/api/remote-gpu-status', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({target_id:id})});
+    if (request !== remoteGpuRequest) return;
+    remoteGpuRows = data.targets;
+    filter.innerHTML += remoteGpuRows.map(t =>
+      `<option value="${esc(t.id)}">#${esc(t.api_number)} · ${esc(t.name)} · ${esc(t.model)}</option>`).join('');
+    filter.value = remoteGpuRows.some(t => t.id === previous) ? previous : '';
+    filter.disabled = !remoteGpuRows.length;
+    renderRemoteGpus();
+  } catch (err) {
+    if (request !== remoteGpuRequest) return;
+    summary.className = 'error';
+    summary.textContent = '조회 실패 · ' + err.message;
+  } finally {
+    if (request === remoteGpuRequest) remoteField('refresh').disabled = false;
+  }
+}
+
+function renderRemoteGpus() {
+  const selected = remoteField('filter').value;
+  const rows = remoteGpuRows.filter(t => !selected || t.id === selected);
+  const states = {ok:['ok','연결 정상'], error:['error','연결 오류'], empty:['warn','가용 모델 없음'],
+    disabled:['','사용 안 함'], unknown:['warn','미확인']};
+  remoteField('summary').textContent = remoteGpuRows.length
+    ? `등록 ${remoteGpuRows.length}대 · 연결 정상 ${remoteGpuRows.filter(t => t.status === 'ok').length}대 · 표시 ${rows.length}대`
+    : '원격 라우터에 등록된 GPU 서버가 없습니다.';
+  remoteField('table').hidden = !rows.length;
+  remoteField('rows').innerHTML = rows.map(t => {
+    const [cls, label] = states[t.status] || states.unknown;
+    const checked = t.checked_at ? new Date(t.checked_at * 1000).toLocaleString('sv-SE',{timeZone:'Asia/Seoul'}) : '—';
+    return `<tr><td class="${cls}">${label}</td><td>#${esc(t.api_number)} · ${esc(t.name)}</td>
+      <td>${esc(t.host)}:${esc(t.port)}<br><small>${esc(t.api_type)}</small></td>
+      <td>${esc(t.model || '—')}</td><td>${esc(t.gpu)}</td><td>${esc(checked)}</td></tr>`;
+  }).join('');
+}
+
 function renderTargets() {
   const targets = state.targets || [];
+  syncRemoteRouters(targets);
   const metrics = state.metrics || {};
   const local = state.local || {};
   const duplicateIds = new Set(state.duplicate_target_ids || []);
@@ -6947,6 +7097,9 @@ class RoutingHandler(BaseHTTPRequestHandler):
                     self.write_json(route_prompt(self, {"user_id": owner, "client_id": "memory-ui", "prompt": "기억내용"}))
                 else:
                     self.write_json(memory_action(MEMORY_DB_PATH, payload))
+                return
+            if self.path == "/api/remote-gpu-status":
+                self.write_json(remote_gpu_inventory(str(payload.get("target_id") or "")))
                 return
             if self.path == "/api/connection-status":
                 self.write_json(connection_status_payload(payload))
