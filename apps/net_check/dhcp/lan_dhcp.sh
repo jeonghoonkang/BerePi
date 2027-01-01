@@ -4,7 +4,8 @@ set -u
 
 # how to use
 # bash -n lan_dhcp.sh; echo "rc=$?"
-
+# crontab
+# cd BerePi/apps/net_check/dhcp && { date '\''+%F %T [START]'\''; sudo bash ./lan_dhcp.sh; rc=$?; date "+%F %T [END rc=$rc]"; } 2>&1 | sudo tee -a /var/log/lan-cron_13.log'
 
 FALLBACK_DEV="enp3s0"
 FALLBACK_GW="10.0.0.64"
