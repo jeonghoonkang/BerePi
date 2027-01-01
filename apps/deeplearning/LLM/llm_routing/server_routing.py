@@ -3504,6 +3504,9 @@ INDEX_HTML = """<!doctype html>
     :root { --ink:#182026; --muted:#64717c; --line:#d7dee5; --panel:#f7f9fb; --accent:#0f766e; --bad:#b42318; --warn:#996000; }
     * { box-sizing: border-box; }
     body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:var(--ink); background:#fff; }
+    body.multi-connected { background:#d6d8da; --panel:#eceeef; --line:#b9bec3; --muted:#515b64; }
+    body.multi-connected nav button { background:transparent; }
+    body.multi-connected nav button.active, body.multi-connected .runtime-card { background:var(--panel); }
     main { width:min(1220px, calc(100vw - 32px)); margin:0 auto; padding:26px 0 48px; }
     header { display:flex; justify-content:space-between; gap:20px; align-items:flex-start; border-bottom:1px solid var(--line); padding-bottom:18px; }
     .header-actions { display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; max-width:520px; }
@@ -5610,6 +5613,8 @@ const remoteField = key => document.getElementById('remote_gpu_' + key);
 
 function syncRemoteRouters(targets) {
   const peers = targets.filter(t => t.enabled && t.api_type === 'llm_routing');
+  // Connection state can change without any edits to the router list.
+  document.body.classList.toggle('multi-connected', peers.some(t => state.metrics?.[t.id]?.status === 'ok'));
   const key = JSON.stringify(peers.map(t => [t.id, t.name, t.host, t.port]));
   if (key === remoteRouterKey) return;
   remoteRouterKey = key;

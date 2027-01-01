@@ -21,7 +21,7 @@ function setup() {
   ];
   const context = vm.createContext({
     resolveStoredDocumentFiles:async payload=>payload,
-    document: {getElementById(id) {
+    document: {body:{classList:{toggle(name, enabled) { this[name] = enabled; }}}, getElementById(id) {
       return elements[id] ||= {dataset:{}, value:'', textContent:'', innerHTML:'', disabled:false, checked:id === 'image_continue', options:[{textContent:'Mac'}], selectedIndex:0, focus() {}, addEventListener() {}};
     }, querySelectorAll:() => []},
     localStorage: {getItem:key => saved.get(key) || null, setItem:(key,value) => saved.set(key,value), removeItem:key => saved.delete(key)},
@@ -775,4 +775,27 @@ test('card category renders contact fields alongside OCR', () => {
       metadata:{kind:'photo_ocr',source_url:'https://example.org',business_card:{name:'홍길동',company:'가나다'}}}]});
   assert.equal(h.get('memory_category').value,'명함');
   assert.match(h.get('memory_items').innerHTML,/홍길동.*가나다.*example.org.*OCR text/s);
+});
+
+test('Multi-connect background tracks live status even when the router list stays unchanged', () => {
+  const {context:c} = setup();
+  const targets = [
+    {id:'local', enabled:true, api_type:'ollama'},
+    {id:'one', enabled:true, api_type:'llm_routing'},
+    {id:'two', enabled:true, api_type:'llm_routing'},
+  ];
+  function check(expected) {
+    c.syncRemoteRouters(targets);
+    assert.equal(c.document.body.classList['multi-connected'], expected);
+  }
+  c.state.metrics = {local:{status:'ok'}, one:{status:'error'}};
+  check(false);
+  c.state.metrics.two = {status:'ok'};
+  check(true);
+  c.state.metrics.two.status = 'error';
+  check(false);
+  c.state.metrics.one.status = 'ok';
+  check(true);
+  targets[1].enabled = false;
+  check(false);
 });
