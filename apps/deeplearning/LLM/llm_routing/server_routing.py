@@ -407,6 +407,14 @@ def admin_passwords() -> list[str]:
     return passwords or ["change-me-now"]
 
 
+def show_startup_password() -> None:
+    # Never write credentials to redirected output, including start.sh's server.log.
+    if sys.stdout.isatty():
+        passwords = admin_passwords()
+        if passwords:
+            print(f"사이트 접속 암호: {passwords[0]}", flush=True)
+
+
 def valid_admin_password(supplied: str) -> bool:
     if not supplied:
         return False
@@ -7322,6 +7330,7 @@ def serve_router(httpd, args):
     get_telegram_bridge().start_on_server_start()
     sync_ollama_proxy_servers()
     print(f"LLM Routing listening on http://{args.host}:{args.port}", flush=True)
+    show_startup_password()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

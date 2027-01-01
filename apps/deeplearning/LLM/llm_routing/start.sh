@@ -57,3 +57,6 @@ while ! grep -q '^LLM Routing listening on ' "${LOG_DIR}/server.log"; do
 done
 show_startup_log
 echo "LLM Routing started at http://127.0.0.1:${LLM_ROUTING_PORT} with PID $pid"
+if [[ -t 1 ]]; then
+  python3 -c 'from server_routing import show_startup_password; show_startup_password()'
+fi
