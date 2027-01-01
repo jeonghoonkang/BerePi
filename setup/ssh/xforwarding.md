@@ -6,37 +6,36 @@ ssh -D 1080 -N -o ExitOnForwardFailure=yes tinyos@net.addr.org -p PORT
 
 (macOS) 크롬브라우저 실행 
 
-<code>
-open -na "Google Chrome" --args \
+<code> open -na "Google Chrome" --args \
   --proxy-server="socks5://127.0.0.1:1080" \
   --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
   --user-data-dir="/tmp/chrome-socks-1080"
 </code>
 
-<pre>
-네, 가능합니다. **기존 SSH 22200 연결 하나로 22204 포트도 함께 전달할 수 있습니다.** 공유기에 22204 포트를 추가로 개방할 필요도 없습니다.
+
+(예제 주소)
+chrome://net-internals/#proxy
+
+
+**기존 SSH 222 연결 하나로 224 포트도 함께 전달할 수 있습니다.** 공유기에 22204 포트를 추가로 개방할 필요도 없습니다.
 
 ### 1. 현재 사용 중인 명령어
-
 ```bash
-ssh -D 1080 -N -o ExitOnForwardFailure=yes tinyos@keties.iptime.org -p 22200
+ssh -D 1080 -N -o ExitOnForwardFailure=yes tinyos@주소 -p 222
 ```
-
 현재는 SOCKS 프록시만 설정되어 있습니다.
 
 ### 2. 권장 명령어
-
 기존 SSH를 `Ctrl+C`로 종료하고 아래 명령어로 실행하세요.
-
 ```bash
-ssh -p 22200 \
+ssh -p 222 \
     -D 1080 \
-    -L 127.0.0.1:22204:10.0.0.93:22204 \
+    -L 127.0.0.1:222:10.0.0.93:224 \
     -N \
     -o ExitOnForwardFailure=yes \
     -o ServerAliveInterval=30 \
     -o ServerAliveCountMax=3 \
-    tinyos@keties.iptime.org
+    ID@주소
 ```
 
 기존 SOCKS 프록시도 그대로 유지됩니다.
@@ -46,25 +45,25 @@ ssh -p 22200 \
 ```text
 Mac
  ├── 1080  → SOCKS 프록시
- └── 22204 → LLM Routing
+ └── 222 → LLM Routing
        │
        ▼
- SSH keties.iptime.org:22200
+ SSH 주소:222
        │
        ▼
- Ubuntu 10.0.0.93:22204
+ Ubuntu 10.0.0.93:224
 ```
 
 ### 4. 웹페이지 접속
 
 SSH 연결을 유지한 상태에서 Mac 브라우저로 접속하세요.
 
-**[http://127.0.0.1:22204](http://127.0.0.1:22204)**
+**[http://127.0.0.1:224](http://127.0.0.1:224)**
 
 다른 터미널에서 확인할 수도 있습니다.
 
 ```bash
-curl http://127.0.0.1:22204/health
+curl http://127.0.0.1:224/health
 ```
 
 ### 5. 여러 포트도 동시에 연결 가능
@@ -72,25 +71,18 @@ curl http://127.0.0.1:22204/health
 ```bash
 ssh -p 22200 \
     -D 1080 \
-    -L 22204:10.0.0.93:22204 \
+    -L 224:10.0.0.93:224 \
     -L 4004:10.0.0.64:4004 \
-    -L 26000:10.0.0.90:26000 \
+    -L 2600:10.0.0.90:2600 \
     -N -o ExitOnForwardFailure=yes \
-    tinyos@keties.iptime.org
+    ID@주소
 ```
 
 각 내부 서버에 SSH 접속 서버가 접근할 수 있어야 합니다.
-
-참고로 화면의 `Connection refused`는 SSH가 무조건 22200으로 접속해서 발생하는 오류가 아닙니다. SSH 터널을 통해 요청한 목적지에서 연결을 거부했다는 의미입니다.
-
-**현재 구성에서는 SSH 터널을 활용하는 방식을 권장합니다.** 외부에 LLM Routing 관리 페이지를 직접 공개하지 않아도 됩니다.
 </pre>
 
-(예제 주소)
-chrome://net-internals/#proxy
-
 ---
-old
+old 방식
 ---- 
 
 ### X forwarding for RaspberryPi (Xserver) (Xwindow)
