@@ -799,3 +799,34 @@ test('Multi-connect background tracks live status even when the router list stay
   targets[1].enabled = false;
   check(false);
 });
+
+test('Multi-connect Client isolates failed peers and refreshes only on its tab', async () => {
+  const {context:c,get}=setup();
+  vm.runInContext(section('function metric(', 'function latestTargetActivity('),c);
+  assert.match(html,/data-tab="multiClient">Multi-connect Client/);
+  let active=false;
+  get('multiClient').classList={contains:()=>active};
+  const nodes=[];
+  get('clientGroups').appendChild=node=>nodes.push(node);
+  c.document.createElement=()=>({firstElementChild:{},lastElementChild:{},remove(){this.removed=true;}});
+  c.state.targets.push(...['a','b'].map(id=>({id,enabled:true,api_type:'llm_routing',host:id,port:4004})));
+  let calls=0;
+  c.api=async (url,options)=>{
+    calls++;
+    if(JSON.parse(options.body).target_id==='b') throw new Error('offline');
+    return {router:{uptime:'2D'},targets:[{id:'gpu',gpu:'RTX <1>',model:'gemma',status:'ok',
+      total_response_seconds:62,active_requests:1,pending_queue:3}]};
+  };
+  await c.refreshClients();
+  assert.equal(calls,0);
+  active=true;
+  await c.refreshClients();
+  assert.equal(calls,2);
+  const cards=nodes[0].lastElementChild.innerHTML;
+  for (const text of ['RTX &lt;1&gt;','gemma','연결 정상','1M 2S','1 / 3','2D']) assert.ok(cards.includes(text),text);
+  assert.match(nodes[1].lastElementChild.textContent,/offline/);
+  c.state.targets.pop();
+  await c.refreshClients();
+  assert.ok(nodes[1].removed);
+  assert.equal(calls,3);
+});

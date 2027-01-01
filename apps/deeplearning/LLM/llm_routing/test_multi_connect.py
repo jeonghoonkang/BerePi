@@ -196,6 +196,11 @@ class MultiConnectTests(unittest.TestCase):
                          {"gpu": "ok", "off": "disabled", "bad": "error"})
         self.assertEqual(rows["gpu"]["gpu"], "GPU 0: RTX")
         self.assertEqual(rows["gpu"]["api_number"], 8)
+        self.assertIn("uptime", result["router"])
+        self.assertIn("started_at", result["router"])
+        for key in ("total_response_seconds", "last_response_seconds", "total_prompts",
+                    "active_requests", "pending_queue", "queue_state", "last_seen_at"):
+            self.assertIn(key, rows["gpu"])
         self.assertGreater(rows["gpu"]["checked_at"], 0)
         self.assertIsNone(rows["off"]["checked_at"])
         for hidden in ("secret", "password", "access_id", "backend-login", "internal-note",

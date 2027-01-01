@@ -1163,9 +1163,17 @@ def remote_gpu_inventory(target_id: str) -> dict[str, Any]:
         if not gpu or gpu == "auto":
             gpu = metric.get("gpu_info") or target.get("gpu_info") or "자동"
         checked = metric.get("last_health_probe_at")
+        for key in ("uptime", "last_seen_at", "queue_state"):
+            if isinstance(metric.get(key), str):
+                row[key] = metric[key]
+        for key in ("total_response_seconds", "last_response_seconds", "total_prompts",
+                    "active_requests", "pending_queue"):
+            if isinstance(metric.get(key), (float, int)):
+                row[key] = metric[key]
         rows.append({**row, "status": status, "gpu": gpu if isinstance(gpu, (str, int)) else "자동",
                      "checked_at": checked if isinstance(checked, (float, int)) and checked > 0 else None})
-    return {"ok": True, "targets": rows}
+    router = {key: data[key] for key in ("uptime", "started_at") if isinstance(data.get(key), str)}
+    return {"ok": True, "targets": rows, "router": router}
 
 
 def target_health(target: LLMTarget) -> dict[str, Any]:
@@ -3660,6 +3668,7 @@ INDEX_HTML = """<!doctype html>
   </header>
   <nav>
     <button class="active" data-tab="llms">LLM 리스트</button>
+    <button data-tab="multiClient">Multi-connect Client</button>
     <button data-tab="service">서비스</button>
     <button data-tab="local">로컬머신</button>
     <button data-tab="test">프롬프트 테스트</button>
@@ -3726,6 +3735,14 @@ INDEX_HTML = """<!doctype html>
     </div>
     <div id="duplicateNotice" class="notice"></div>
     <table><thead><tr><th>상태</th><th>API 번호</th><th>LLM</th><th>주소</th><th>모델</th><th>GPU</th><th>Queue</th><th>처리 수</th><th>동작시간</th><th>응답</th><th>관리</th></tr></thead><tbody id="targetRows"></tbody></table>
+  </section>
+  <section id="multiClient">
+    <div class="test-toolbar">
+      <h2 style="margin:0">Multi-connect Client</h2>
+      <button type="button" onclick="refreshClients()">상태 새로고침</button>
+      <span class="muted">원격 라우터에 직접 등록된 서버 · 10초마다 갱신</span>
+    </div>
+    <div id="clientGroups"></div>
   </section>
   <section id="service">
     <div class="grid" id="serviceMetrics"></div>
@@ -4287,6 +4304,7 @@ for (const btn of document.querySelectorAll('nav button')) {
     if (btn.dataset.tab === 'memory') { openMemoryTab(); loadMemoryBackups(); loadDbHistory(1); loadStorageLimits('memory'); loadCategoryLimits(); }
     if (btn.dataset.tab === 'telegram') loadTelegramSettings();
     if (btn.dataset.tab === 'documents') { loadDocumentLibrary(); loadStorageLimits('documents'); }
+    if (btn.dataset.tab === 'multiClient') refreshClients();
     if (btn.dataset.tab === 'service') { loadServiceActivity(); loadRoutingRanks(); }
   };
 }
@@ -5683,9 +5701,83 @@ function renderRemoteGpus() {
   }).join('');
 }
 
+const clientGroups = new Map();
+function clientCards(peer, data) {
+  const rows = data.targets;
+  const router = data.router || {};
+  const sum = key => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
+  const labels = {ok:'연결 정상', error:'연결 오류', disabled:'사용 안 함', empty:'가용 모델 없음', unknown:'미확인'};
+  const field = (label, value) => `<dt>${label}</dt><dd>${esc(value ?? '—')}</dd>`;
+  const summary = [
+    metric('등록 LLM', rows.length), metric('연결 정상', rows.filter(t=>t.status==='ok').length),
+    metric('실행 중', sum('active_requests')), metric('대기 요청', sum('pending_queue')),
+    metric('전체 처리 프롬프트', sum('total_prompts')), metric('누적 LLM 동작시간', formatDuration(sum('total_response_seconds')))
+  ].join('');
+  const cards = rows.map(t => `<div class="runtime-card">
+    <h3><span class="api-number">#${esc(t.api_number ?? '—')}</span>${esc(t.name || t.id)}</h3>
+    <dl>
+      <dt>상태</dt><dd class="${t.status==='ok'?'ok':t.status==='error'?'error':'warn'}">${labels[t.status] || '미확인'}</dd>
+      ${field('서버 주소', t.host+':'+t.port)}
+      ${field('모델', t.model || '—')}
+      ${field('GPU', t.gpu)}
+      ${field('서비스 uptime', t.uptime || '—')}
+      ${field('누적 동작시간', t.total_response_seconds == null ? '—' : formatDuration(t.total_response_seconds))}
+      ${field('최근 동작시간', formatSeconds(t.last_response_seconds))}
+      ${field('최근 동작시각', t.last_seen_at || '—')}
+      ${field('Queue', t.queue_state)}
+      ${field('실행 / 대기', (t.active_requests ?? '—')+' / '+(t.pending_queue ?? '—'))}
+    </dl></div>`).join('');
+  return `<div class="grid">${summary}</div><div class="runtime-cards">
+    <div class="runtime-card router-card"><h3>LLM Router</h3><dl>
+      ${field('라우터', peer.name || peer.id)}
+      ${field('주소', peer.host+':'+peer.port)}
+      ${field('uptime', router.uptime)}
+      ${field('시작 시각', router.started_at && new Date(router.started_at).toLocaleString())}
+      ${field('조회 시각', new Date().toLocaleTimeString())}
+    </dl></div>${cards || '<p>등록된 GPU 서버가 없습니다.</p>'}</div>`;
+}
+
+async function refreshClients() {
+  if (!document.getElementById('multiClient').classList.contains('active')) return;
+  const container = document.getElementById('clientGroups');
+  const peers = (state.targets || []).filter(t => t.enabled && t.api_type === 'llm_routing');
+  const keys = peers.map(t => JSON.stringify([t.id,t.host,t.port,t.name]));
+  for (const [key, group] of clientGroups) {
+    if (!keys.includes(key)) { group.node.remove(); clientGroups.delete(key); }
+  }
+  if (!peers.length) {
+    container.textContent = 'LLM 리스트에서 Multi-connect 라우터를 등록하고 사용 설정하세요.';
+    return;
+  }
+  if (!clientGroups.size) container.textContent = '';
+  await Promise.all(peers.map(async (peer, index) => {
+    const key = keys[index];
+    let group = clientGroups.get(key);
+    if (!group) {
+      const node = document.createElement('div');
+      node.innerHTML = '<h3></h3><div role="status">연결 상태 조회 중…</div>';
+      node.firstElementChild.textContent = (peer.name || peer.id)+' · '+peer.host+':'+peer.port;
+      container.appendChild(node);
+      group = {node, busy:false};
+      clientGroups.set(key, group);
+    }
+    if (group.busy) return;
+    group.busy = true;
+    const panel = group.node.lastElementChild;
+    try {
+      const data = await api('/api/remote-gpu-status', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({target_id:peer.id})});
+      panel.innerHTML = clientCards(peer,data);
+    } catch (error) {
+      panel.textContent = '원격 라우터 조회 실패 · '+error.message;
+    } finally { group.busy = false; }
+  }));
+}
+
 function renderTargets() {
   const targets = state.targets || [];
   syncRemoteRouters(targets);
+  refreshClients();
   const metrics = state.metrics || {};
   const local = state.local || {};
   const duplicateIds = new Set(state.duplicate_target_ids || []);
