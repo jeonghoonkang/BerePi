@@ -3,6 +3,23 @@
 
 
 ### MAC OSX
+
+(macOS) 터널
+ssh -D 1080 -N -o ExitOnForwardFailure=yes tinyos@net.addr.org -p PORT
+
+(macOS) 크롬브라우저 실행 
+open -na "Google Chrome" --args \
+  --proxy-server="socks5://127.0.0.1:1080" \
+  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
+  --user-data-dir="/tmp/chrome-socks-1080"
+
+(예제 주소)
+chrome://net-internals/#proxy
+
+---
+old
+---- 
+
 - https://www.xquartz.org/ 가 설치되어 있어야 함
 - ssh -Y tinyos@**.**.**.** xeyes
   - 동작 안함 (2022.6.11) ssh -X ids@xxx.xxx.xxx.xxx -vvv -p72 xeyes
