@@ -5,6 +5,7 @@
 ssh -D 1080 -N -o ExitOnForwardFailure=yes tinyos@net.addr.org -p PORT
 
 (macOS) 크롬브라우저 실행 
+
 open -na "Google Chrome" --args \
   --proxy-server="socks5://127.0.0.1:1080" \
   --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
