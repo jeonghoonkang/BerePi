@@ -43,6 +43,7 @@ function setup() {
   vm.runInContext(require('node:fs').readFileSync(require.resolve('./pdf_prompt.js'), 'utf8'), context);
   for (const [start,end] of [
     ['function esc(', 'function inlineMarkdown('],
+    ['let remoteGpuRows = [];', 'function renderTargets('],
     ['let restartPending = false;', 'let telegramBusy = false;'],
     ['let telegramBusy = false;', 'let memoryPage = 1;'],
     ['let memoryPage = 1;', 'function loadPromptHistoryEnabled('],
@@ -56,6 +57,59 @@ function setup() {
 }
 
 test('all embedded browser JavaScript parses', () => new vm.Script(script));
+
+test('remote GPU list filters locally, escapes labels and preserves selection on refresh', async () => {
+  const h=setup(), field=key=>h.get('remote_gpu_'+key);
+  const peers=[{id:'peer',name:'Router <1>',host:'example',port:4004,api_type:'llm_routing',enabled:true}];
+  h.context.syncRemoteRouters(h.context.state.targets);
+  assert.equal(field('panel').hidden,true);
+  h.context.syncRemoteRouters(peers);
+  assert.equal(field('panel').hidden,false);
+  assert.match(field('router').innerHTML,/Router &lt;1&gt;/);
+  const targets=['ok','error','disabled','unknown','empty'].map((status,i)=>({
+    id:String(i),name:'<gpu'+i+'>',status,model:'vision',api_number:i+1,checked_at:1767225600}));
+  h.context.api=async (path,options)=>{
+    assert.equal(path,'/api/remote-gpu-status');
+    h.calls.push(JSON.parse(options.body));
+    return {targets};
+  };
+  field('router').value='peer';
+  await h.context.loadRemoteGpus(true);
+  assert.deepEqual(h.calls,[{target_id:'peer'}]);
+  for(const label of ['연결 정상','연결 오류','사용 안 함','미확인','가용 모델 없음','2026-01-01 09:00:00'])
+    assert.ok(field('rows').innerHTML.includes(label),label);
+  assert.doesNotMatch(field('rows').innerHTML,/<gpu/);
+  field('filter').value='1';
+  h.context.renderRemoteGpus();
+  h.context.syncRemoteRouters(peers);
+  assert.equal(h.calls.length,1);
+  await h.context.loadRemoteGpus();
+  assert.equal(field('filter').value,'1');
+  assert.match(field('rows').innerHTML,/&lt;gpu1&gt;/);
+  assert.doesNotMatch(field('rows').innerHTML,/연결 정상/);
+  h.context.syncRemoteRouters([]);
+  assert.equal(field('panel').hidden,true);
+  assert.equal(field('rows').innerHTML,'');
+});
+
+test('switching remote routers ignores late data and clears failed lookups', async () => {
+  const h=setup(), field=key=>h.get('remote_gpu_'+key);
+  let finish;
+  h.context.api=()=>new Promise(resolve=>{finish=resolve;});
+  field('router').value='first';
+  const pending=h.context.loadRemoteGpus(true);
+  field('router').value='second';
+  h.context.api=async()=>({targets:[{id:'new',name:'Second',status:'ok'}]});
+  await h.context.loadRemoteGpus(true);
+  finish({targets:[]});
+  await pending;
+  assert.match(field('rows').innerHTML,/Second/);
+  h.context.api=async()=>{throw Error('접속 실패');};
+  await h.context.loadRemoteGpus();
+  assert.equal(field('rows').innerHTML,'');
+  assert.equal(field('refresh').disabled,false);
+  assert.match(field('summary').textContent,/접속 실패/);
+});
 
 test('saved router lookup uses stored credentials and keeps remote auto selection', async () => {
   const h=setup();

@@ -164,3 +164,60 @@ class MultiConnectTests(unittest.TestCase):
             "temperature": .5, "model": "vision", "stream": True})
         self.assertEqual(body, {"prompt": "hello", "temperature": .5, "model": "vision",
                                 "stream": False, "use_memory": False})
+
+    def test_remote_inventory_session_status_and_privacy(self):
+        self.direct.password = "backend-secret"
+        self.direct.access_id = "backend-login"
+        self.direct.notes = "internal-note"
+        self.direct.selected_gpu = "0"
+        self.direct.selected_gpu_label = "GPU 0: RTX"
+        off = self.first.LLMTarget("off", "Off", "127.0.0.1", 1234, enabled=False)
+        bad = self.first.LLMTarget("bad", "Bad", "127.0.0.1", 1235)
+        reverse = self.first.LLMTarget("other", "Other", "127.0.0.1", self.second.PORT,
+                                       api_type="llm_routing", password="router2-secret")
+        self.first.save_targets([self.direct, off, bad, reverse])
+        url = f"http://127.0.0.1:{self.second.PORT}/api/remote-gpu-status"
+        body = {"target_id": "peer", "host": "ignored.invalid", "password": "ignored"}
+        with self.assertRaises(self.second.BackendAuthenticationError):
+            self.second.request_json(url, body)
+        headers = {"Cookie": f"{self.second.SESSION_COOKIE_NAME}={self.second.create_session()}"}
+        original = self.first.target_health
+
+        def probe(target):
+            if target.id == "bad":
+                return {"ok": False, "error": "sensitive-error"}
+            return original(target)
+
+        with patch.object(self.first, "target_health", side_effect=probe), patch.object(
+                self.first, "local_system_stats", return_value={"access_log": "private-log"}):
+            result = self.second.request_json(url, body, headers=headers, timeout=5)
+        rows = {row["id"]: row for row in result["targets"]}
+        self.assertEqual({key: row["status"] for key, row in rows.items()},
+                         {"gpu": "ok", "off": "disabled", "bad": "error"})
+        self.assertEqual(rows["gpu"]["gpu"], "GPU 0: RTX")
+        self.assertEqual(rows["gpu"]["api_number"], 8)
+        self.assertGreater(rows["gpu"]["checked_at"], 0)
+        self.assertIsNone(rows["off"]["checked_at"])
+        for hidden in ("secret", "password", "access_id", "backend-login", "internal-note",
+                       "sensitive-error", "private-log", "target_history"):
+            self.assertNotIn(hidden, json.dumps(result))
+        self.assertFalse(self.gpu.calls)
+        self.assertEqual([t.id for t in self.second.load_targets()], ["peer"])
+
+    def test_remote_inventory_rejects_non_peer_and_public_fallback(self):
+        self.peer.enabled = False
+        self.second.save_targets([self.peer, self.direct])
+        with patch.object(self.second, "request_json") as request:
+            for target_id in ("missing", "gpu", "peer"):
+                with self.assertRaises(ValueError):
+                    self.second.remote_gpu_inventory(target_id)
+            request.assert_not_called()
+        self.peer.enabled = True
+        self.peer.password = "incorrect"
+        self.second.save_targets([self.peer])
+        with self.assertRaisesRegex(ValueError, "메인 암호"):
+            self.second.remote_gpu_inventory("peer")
+        with patch.object(self.second, "request_json", side_effect=RuntimeError("private body")):
+            with self.assertRaisesRegex(RuntimeError, "주소와 연결") as error:
+                self.second.remote_gpu_inventory("peer")
+            self.assertNotIn("private body", str(error.exception))
