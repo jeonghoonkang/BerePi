@@ -23,7 +23,7 @@ from business_card import CARD_PROMPT, parse_card
 from service_activity import activity_payload
 from telegram_history import TelegramHistory
 from attachment_inputs import MAX_BYTES
-from memory_commands import is_memory_command, RECALL_COMMANDS, REMEMBER_COMMAND
+from memory_commands import SEARCH_COMMAND, handle_memory_command, is_memory_command, RECALL_COMMANDS, REMEMBER_COMMAND
 from reliable_layer.memory import ExplicitMemoryStore
 
 OCR_WAIT_SECONDS = 60
@@ -822,6 +822,7 @@ class TelegramBridge:
                         'OCR 확인 답변: OCR 실행 / 네 / 아니요 / 취소\n'
                         '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호 / 파일선택 취소\n'
                         '기억해 내용: 할 일 저장 · 기억해 분류 업무/출장 내용: 분류 저장\n'
+                        '기억검색 검색어: 텍스트·사진 OCR·명함 통합 검색 (예: 기억검색 명함 홍길동)\n'
                         '기억내용: 기억 요약 · 기억내용 원본: 원문 조회\n'
                         '기억킬 내용 / 기억킬 전체: 삭제 대상 확인 · 기억킬 확인 코드 / 기억킬 취소 코드\n'
                         f'개인 채팅: 아침알림 켜기 · 아침알림 상태 · 아침알림 끄기 (매일 {config.get("morning_reminder_time", "07:00")} KST)\n'
@@ -872,7 +873,7 @@ class TelegramBridge:
                 return self._photo_request(config, request['message'], request['history_id'], text, request['attachment'])
         if attachment and REMEMBER_COMMAND.fullmatch(text):
             return self._photo_request(config, message, history_id, text, attachment)
-        if not attachment and search_query(text) is not None:
+        if not attachment and (SEARCH_COMMAND.fullmatch(text) or search_query(text) is not None):
             return self._photo_request(config, message, history_id, text)
         if attachment:
             try:
@@ -968,6 +969,13 @@ class TelegramBridge:
         self._acknowledge_memory(config, message, history_id, text, photo=attachment is not None or bool(card_url(text)))
         try:
             self._check_photo_access(config, message)
+            if SEARCH_COMMAND.fullmatch(text):
+                result = handle_memory_command({'prompt': text, 'user_id': owner}, self.photo_memory.memory_path)
+                pending = self._pending_reply(message, history_id, result['response'])
+                pending.update(photos=[row['image_id'] for row in result['memory']['photos']],
+                               photo_numbers=[row['number'] for row in result['memory']['photos']],
+                               photo_owner=owner, photo_next=0)
+                return pending
             deletion = self.photo_memory.deletion_command(owner, text)
             if deletion is not None:
                 return self._pending_reply(message, history_id, deletion)
@@ -1039,7 +1047,8 @@ class TelegramBridge:
             return self._pending_reply(message, history_id, '사진 원본과 OCR 내용을 기억했습니다.\n\n' + ocr, metadata=result)
         except Exception as exc:
             error = self.safe_error(exc, config['bot_token'])
-            return self._pending_reply(message, history_id, '사진 기억 요청 오류: ' + error, error=error)
+            prefix = '기억검색 오류: ' if SEARCH_COMMAND.fullmatch(text) else '사진 기억 요청 오류: '
+            return self._pending_reply(message, history_id, prefix + error, error=error)
 
     def _save_photo(self, config, message, owner, text, file, image_url=''):
         image_id = None
@@ -1085,7 +1094,9 @@ class TelegramBridge:
         content = path.read_bytes()
         boundary = 'photo-' + os.urandom(16).hex()
         method, field = ('sendPhoto', 'photo') if path.suffix in {'.jpg', '.png'} and len(content) <= 10 * 1024 * 1024 else ('sendDocument', 'document')
-        fields = {'chat_id': pending['chat_id'], 'caption': self._reply_parts('검색한 사진 원본입니다.')[0][:900]}
+        numbers = pending.get('photo_numbers')
+        caption = f"기억검색 결과 {numbers[pending['photo_next']]}번 원본입니다." if numbers else '검색한 사진 원본입니다.'
+        fields = {'chat_id': pending['chat_id'], 'caption': self._reply_parts(caption)[0][:900]}
         if pending.get('thread_id'):
             fields['message_thread_id'] = pending['thread_id']
         if pending.get('reply_to'):
@@ -1112,6 +1123,8 @@ class TelegramBridge:
                     '기억 명령을 접수했습니다. 처리 중이니 잠시 기다려 주세요. 결과는 완료 후 다시 회신하겠습니다.')
         if photo:
             response = '사진으로 저장하겠습니다. 원본과 OCR 내용을 별도 파일로 저장 중입니다. 잠시 기다려 주세요.'
+        elif SEARCH_COMMAND.fullmatch(text):
+            response = '기억을 검색 중입니다. 잠시 기다려 주세요.'
         elif search_query(text) is not None:
             response = '기억한 사진을 확인 중입니다. 잠시 기다려 주세요.'
         if text.startswith(('기억킬', '저장킬')):

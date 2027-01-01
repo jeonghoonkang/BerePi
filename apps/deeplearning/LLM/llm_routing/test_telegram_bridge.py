@@ -527,6 +527,22 @@ class TelegramBridgeTests(unittest.TestCase):
         self.bridge._send_saved_photo.assert_called_once()
         self.assertIsNone(read_json(self.bridge.state_path)['pending'])
 
+    def test_unified_search_sends_text_and_photo_without_model(self):
+        from reliable_layer.memory import ExplicitMemoryStore
+        owner = 'telegram:123456:42:42:0'
+        photos = self.bridge.photo_memory
+        image = photos.save_image(owner, b'\xff\xd8\xffimage')
+        photos.remember(owner, image, '베트남 영수증', '기억해 영수증')
+        ExplicitMemoryStore(photos.memory_path).remember(owner, '베트남 출장')
+        self.bridge._send_saved_photo = Mock()
+        self.poll(self.update('/ask 기억검색 베트남'))
+        self.assertIn('검색 중', self.sent[-2]['text'])
+        self.assertIn('베트남 출장', self.sent[-1]['text'])
+        self.assertIn('베트남 영수증', self.sent[-1]['text'])
+        self.bridge.poll_once()
+        self.bridge._send_saved_photo.assert_called_once()
+        self.route.assert_not_called()
+
     def test_remembered_photo_command_returns_images_without_model_and_guides_deleted_original(self):
         owner = 'telegram:123456:42:42:0'
         image_id = self.bridge.photo_memory.save_image(owner,b'\xff\xd8\xffimage')

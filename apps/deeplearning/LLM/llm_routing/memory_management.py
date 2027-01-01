@@ -109,6 +109,9 @@ def memory_action(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if not owner:
         raise ValueError("기억 ID가 필요합니다.")
     action = str(payload.get("action") or "")
+    if action == 'search':
+        query = str(payload.get('query') or '').strip()
+        return handle_memory_command({'user_id': owner, 'prompt': '기억검색 ' + query}, path)
     if action == 'raw':
         return handle_memory_command({'user_id': owner, 'prompt': '기억내용 원본'}, path)
     if action == 'edit_text':

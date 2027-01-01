@@ -3801,7 +3801,7 @@ INDEX_HTML = """<!doctype html>
       <div id="test_paste_zone" class="clipboard-image-drop" tabindex="0">클릭 후 Ctrl+V / Cmd+V로 캡처 이미지를 붙여넣으세요. 프롬프트 입력란에서도 붙여넣을 수 있습니다.</div>
       <label for="test_memory_user_id">기억 ID (같은 ID로 저장한 할 일을 조회합니다)</label>
       <input id="test_memory_user_id" placeholder="비워 두면 이 브라우저의 기억 ID를 자동 생성합니다">
-      <small>기억해 내일 보고서 제출 · 기억내용 (요약) · 기억킬 보고서 (삭제 전 확인). 기억은 서버에 저장되어 재시작 후에도 유지됩니다.</small>
+      <small>기억해 내일 보고서 제출 · 기억내용 (요약) · 기억검색 검색어 · 기억킬 보고서 (삭제 전 확인). 기억은 서버에 저장되어 재시작 후에도 유지됩니다.</small>
       <label for="test_files">PDF·HWPX·이미지·텍스트 첨부 (최대 10개, PDF 외 합계 20 MiB). 이미지 문서는 요청에 ‘문서’를 입력하세요.</label>
       <input id="test_files" type="file" multiple accept=".pdf,.hwpx,application/pdf,application/hwp+zip,.jpg,.jpeg,.png,.gif,image/png,image/jpeg,image/webp,image/gif,text/*,.txt,.md,.csv,.json,.log,.py,.js,.yaml,.yml">
       <button type="button" onclick="readPromptClipboard()">클립보드 이미지 가져오기</button>
@@ -3837,6 +3837,7 @@ INDEX_HTML = """<!doctype html>
           </div>
         </div>
         <div id="test_answer" class="response-box markdown-view"></div>
+        <div id="test_search_photos"></div>
       </div>
       <div>
         <h3>원본 응답</h3>
@@ -3969,6 +3970,15 @@ INDEX_HTML = """<!doctype html>
       <label for="memory_owner">관리할 기억 ID</label>
       <input id="memory_owner" placeholder="프롬프트 테스트와 같은 기억 ID" onchange="changeMemoryOwner()">
       <p class="model-status">기억해로 저장한 내용을 관리합니다. 대화 히스토리와 별도로 유지됩니다.</p>
+      <form onsubmit="event.preventDefault();searchSavedMemories()">
+        <label for="memory_search">관리 ID의 전체 분류 검색 · 텍스트, 사진 OCR, 명함</label>
+        <div class="test-toolbar">
+          <input id="memory_search" style="flex:1;min-width:180px" required placeholder="예: 베트남 또는 명함 홍길동">
+          <button class="primary memory-write" type="submit">기억검색</button>
+        </div>
+      </form>
+      <div id="memory_search_result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+      <div id="memory_search_photos"></div>
       <label for="memory_content">기억할 내용</label>
       <textarea id="memory_content" placeholder="예: 내일 오전 10시 보고서 제출"></textarea>
       <small>분류 저장: 분류 업무/출장 오사카호텔 지급신청 (논문 또는 업무/출장: 한 단계·두 단계 지원). 분류 없이 저장하면 미분류입니다.</small>
@@ -4456,6 +4466,7 @@ async function copyMemoryOutput(id, button) {
   window.setTimeout(() => { button.textContent = '복사'; }, 2500);
 }
 function setAnswer(text) {
+  document.getElementById('test_search_photos').innerHTML = '';
   setMarkdownContent('test_answer', text);
 }
 let restartPending = false;
@@ -4761,6 +4772,8 @@ function changeMemoryOwner() {
   if (memoryBusy) return;
   memoryBrowsing = false;
   memoryOwnerId('memory_owner');
+  document.getElementById('memory_search_result').textContent = '';
+  document.getElementById('memory_search_photos').innerHTML = '';
   setMarkdownContent('memory_result', '');
   document.getElementById('memory_items').innerHTML = '';
   document.getElementById('memory_status').textContent = '기억을 불러옵니다.';
@@ -4768,6 +4781,33 @@ function changeMemoryOwner() {
 }
 function memorySize(bytes) {
   return Number(bytes) === 0 ? '0 B' : `${(Number(bytes) / 1024 / 1024).toFixed(3)} MiB (${Number(bytes).toLocaleString()} B)`;
+}
+function showSearchPhotos(container, owner, photos) {
+  container.innerHTML = photos.map(item => {
+    const url = '/api/memories/photo?user_id='+encodeURIComponent(owner)+'&memory_id='+encodeURIComponent(item.id);
+    return `<figure style="display:inline-block;margin:8px">
+      <a href="${esc(url)}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(url)}"
+        style="max-width:200px;max-height:160px" alt="검색 결과 ${esc(item.number)}번 원본"></a>
+      <figcaption>${esc(item.number)}번 · <a href="${esc(url)}&amp;download=1" download>원본 다운로드</a></figcaption></figure>`;
+  }).join('');
+}
+async function searchSavedMemories() {
+  if (memoryBusy) return;
+  const owner = memoryOwnerId('memory_owner');
+  const query = document.getElementById('memory_search').value.trim().replace(/^기억\\s*검색(?:[\\s:：,]+|$)/u, '');
+  const output = document.getElementById('memory_search_result');
+  const photos = document.getElementById('memory_search_photos');
+  photos.innerHTML = '';
+  output.textContent = '기억 검색 중…';
+  setMemoryBusy(true);
+  try {
+    const data = await api('/api/memories', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'search',user_id:owner,query})});
+    if (document.getElementById('memory_owner').value.trim() !== owner) return;
+    output.textContent = '기억 ID: '+owner+'\\n'+data.response;
+    showSearchPhotos(photos,owner,data.memory.photos);
+  } catch (err) { output.textContent = err.message; }
+  finally { setMemoryBusy(false); }
 }
 function memoryPhotoControls(item, owner) {
   const url = `/api/memories/photo?user_id=${encodeURIComponent(owner)}&memory_id=${encodeURIComponent(item.id)}`;
@@ -6244,17 +6284,18 @@ async function sendPrompt() {
   }
   if (promptHistoryEnabled()) await loadPromptTestHistory();
   const prompt = document.getElementById('test_prompt').value;
+  const searching = /^기억\\s*검색(?:[\\s:：,]|$)/u.test(prompt.trim());
   const requestTargetId = selectedTestTargetId;
   let payload;
   try {
     const modelSelect = document.getElementById('test_model');
     const gcpTargetId = (state.google_ai_studio || {}).target_id;
-    const memoryCommand = /^(?:(?:기억해|기억킬)(?:[\\s:：,]|$)|기억\\s?내용$)/u.test(prompt.trim());
+    const memoryCommand = searching || /^(?:(?:기억해|기억킬)(?:[\\s:：,]|$)|기억\\s?내용$)/u.test(prompt.trim());
     if (!memoryCommand && requestTargetId && requestTargetId !== gcpTargetId && (modelSelect.disabled || !modelSelect.value)) {
       throw new Error('모델 목록 조회 완료 후 사용할 모델을 선택하세요. 조회 실패 시 모델 목록을 새로고침하세요.');
     }
     const selectedModel = requestTargetId ? modelSelect.value : '';
-    payload = {...await promptTestPayload('web-ui'), target_id: requestTargetId};
+    payload = searching ? {user_id:memoryOwnerId(), prompt} : {...await promptTestPayload('web-ui'), target_id: requestTargetId};
     if (selectedModel) payload.model = selectedModel;
   }
   catch (err) { document.getElementById('test_status').textContent = err.message; return; }
@@ -6268,8 +6309,9 @@ async function sendPrompt() {
   setAnswer('');
   document.getElementById('test_result').textContent = 'Running...';
   try {
-    payload = await resolveStoredDocumentFiles(payload);
-    let data = await sendPromptPages('/api/generate', payload);
+    if (!searching) payload = await resolveStoredDocumentFiles(payload);
+    let data = searching ? await api('/api/generate', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({user_id:payload.user_id,prompt})}) : await sendPromptPages('/api/generate', payload);
     if (data.memory?.confirmation_required) {
       setAnswer(data.response || '삭제 대상을 확인해 주세요.');
       const approved = window.confirm(`${data.response}\n\n확인: 위 기억 삭제 / 취소: 삭제하지 않음`);
@@ -6284,9 +6326,15 @@ async function sendPrompt() {
     document.getElementById('test_elapsed').textContent = `${elapsedSeconds.toFixed(2)}s`;
     document.getElementById('test_response_time').textContent = `${Number(data.response_seconds || elapsedSeconds).toFixed(2)}s`;
     document.getElementById('test_selected_target').textContent = selectedTargetLabel(data);
-    setAnswer(promptResponseDetails(data));
+    if (data.memory?.action === 'search') {
+      const answer = document.getElementById('test_answer');
+      answer.dataset.markdown = data.response;
+      answer.classList.add('source-mode');
+      answer.textContent = data.response;
+      showSearchPhotos(document.getElementById('test_search_photos'),payload.user_id,data.memory.photos);
+    } else setAnswer(promptResponseDetails(data));
     document.getElementById('test_result').textContent = JSON.stringify(data, null, 2);
-    await rememberPromptExchange(prompt, data.response, data);
+    if (!searching) await rememberPromptExchange(prompt, data.response, data);
   } catch (err) {
     const elapsedSeconds = (performance.now() - startedAt) / 1000;
     document.getElementById('test_status').textContent = '오류';

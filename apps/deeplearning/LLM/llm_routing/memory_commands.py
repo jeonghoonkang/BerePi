@@ -4,12 +4,14 @@ from __future__ import annotations
 import copy
 import json
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from reliable_layer.memory_layout import root_for
 from reliable_layer.memory import ExplicitMemoryStore
 
+SEARCH_COMMAND = re.compile(r"기억\s*검색(?:[\s:：,]+(.*))?", re.DOTALL)
 REMEMBER_COMMAND = re.compile(r"기억해(?:[\s:：,]+(.*))?", re.DOTALL)
 FORGET_COMMAND = re.compile(r"(?:기억킬|저장킬)(?:[\s:：,]+(.*))?", re.DOTALL)
 RAW_RECALL_COMMANDS = {"기억내용 원본", "기억 내용 원본"}
@@ -44,7 +46,7 @@ def parse_categorized_memory(content: str) -> tuple[str, list[str] | None]:
 
 
 def is_memory_command(text: str) -> bool:
-    return bool(REMEMBER_COMMAND.fullmatch(text) or FORGET_COMMAND.fullmatch(text) or text in RECALL_COMMANDS)
+    return bool(SEARCH_COMMAND.fullmatch(text) or REMEMBER_COMMAND.fullmatch(text) or FORGET_COMMAND.fullmatch(text) or text in RECALL_COMMANDS)
 
 
 def latest_user_text(payload: dict[str, Any]) -> str:
@@ -70,12 +72,68 @@ def memory_owner(payload: dict[str, Any]) -> str:
     return str(payload.get("user_id") or payload.get("client_id") or "").strip()
 
 
+def search_memories(store, owner, query):
+    from photo_memory import PhotoMemory
+
+    page_match = re.search(r'(?:^|\s)페이지\s+([0-9]{1,9})$', query)
+    page = int(page_match[1]) if page_match else 1
+    if page_match:
+        query = query[:page_match.start()].strip()
+    if not query:
+        raise ValueError("'기억검색 베트남'처럼 검색어를 입력하세요.")
+
+    def normalize(value):
+        return unicodedata.normalize('NFC', value).casefold()
+
+    terms = normalize(query).split()
+    matches = []
+    for item in store.search_records(owner):
+        meta = item['metadata']
+        if meta.get('ocr_deleted'):
+            continue
+        category = category_label(meta)
+        card = ' · '.join(str(v) for v in (meta.get('business_card') or {}).values() if v)
+        body = '\n'.join(filter(None, [item['content'], card, meta.get('note')]))
+        haystack = normalize(category + '\n' + body)
+        if all(term in haystack for term in terms):
+            matches.append((item, category, unicodedata.normalize('NFC', body)))
+    pages = max(1, (len(matches)+9)//10)
+    page = min(max(1, page), pages)
+    offset = (page-1)*10
+    lines = [f'기억검색 결과: {len(matches)}건 · {page}/{pages}페이지']
+    photos = []
+    for number, (item, category, body) in enumerate(matches[offset:offset+10], offset+1):
+        meta = item['metadata']
+        photo = meta.get('kind') == 'photo_ocr'
+        kind = '사진 OCR' if photo else '텍스트'
+        if len(body) > 800:
+            folded = body.casefold()
+            hit = next((folded.find(t) for t in reversed(terms) if t in folded), 0)
+            start = max(0, hit-180)
+            body = ('…' if start else '') + body[start:start+800] + ('…' if len(body)>start+800 else '')
+        lines.append(f'{number}. [{category} · {kind}] {body}')
+        if photo:
+            image_id = meta.get('image_id') or ''
+            try:
+                available = PhotoMemory(store.source).path(owner, image_id).is_file()
+            except ValueError:
+                available = False
+            if available:
+                photos.append(dict(id=item['id'], image_id=image_id, number=number))
+            else:
+                lines[-1] += '\n사진 원본이 없습니다. 다시 업로드하세요.'
+    if page < pages:
+        lines.append(f'다음 결과: 기억검색 {query} 페이지 {page+1}')
+    return '\n\n'.join(lines), dict(action='search', total=len(matches), page=page, pages=pages, photos=photos)
+
+
 def handle_memory_command(payload: dict[str, Any], path: Path) -> dict[str, Any] | None:
     text = latest_user_text(payload)
+    search = SEARCH_COMMAND.fullmatch(text)
     remember = REMEMBER_COMMAND.fullmatch(text)
     recall = text in RECALL_COMMANDS
     forget = FORGET_COMMAND.fullmatch(text)
-    if not remember and not recall and not forget:
+    if not remember and not recall and not forget and not search:
         return None
     owner = memory_owner(payload)
     if not owner:
@@ -86,7 +144,9 @@ def handle_memory_command(payload: dict[str, Any], path: Path) -> dict[str, Any]
     if forget and not (forget.group(1) or "").strip():
         raise ValueError("'기억킬 보고서'처럼 삭제할 내용을 입력하세요. 전체 삭제는 '기억킬 전체'입니다.")
     store = ExplicitMemoryStore(path)
-    if remember:
+    if search:
+        response, memory = search_memories(store, owner, (search.group(1) or '').strip())
+    elif remember:
         content, category = parse_categorized_memory(content)
         metadata = {"source": "memory_command", "kind": "todo"}
         if category is not None:

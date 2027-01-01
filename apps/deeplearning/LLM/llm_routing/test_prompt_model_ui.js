@@ -830,3 +830,24 @@ test('Multi-connect Client isolates failed peers and refreshes only on its tab',
   assert.ok(nodes[1].removed);
   assert.equal(calls,3);
 });
+
+test('memory search in prompt and memory tab displays owner-scoped photo results',async()=>{
+  const h=setup(), c=h.context;
+  h.get('test_memory_user_id').value='owner:42';
+  h.get('test_answer').classList={add:()=>{}};
+  h.get('test_prompt').value='기억검색 명함 홍길동';
+  h.get('test_target').value='mac';
+  h.get('test_model').disabled=true;
+  const calls=[];
+  c.api=async(url,options)=>{
+    calls.push([url,JSON.parse(options.body)]);
+    return {response:'홍길동',memory:{action:'search',photos:[{id:'a',number:1}]}};
+  };
+  await c.sendPrompt();
+  assert.equal(h.get('test_answer').textContent,'홍길동');
+  assert.match(h.get('test_search_photos').innerHTML,/user_id=owner%3A42&amp;memory_id=a/);
+  h.get('memory_search').value='기억 검색 홍길동';
+  await c.searchSavedMemories();
+  assert.equal(calls[1][1].query,'홍길동');
+  assert.match(h.get('memory_search_photos').innerHTML,/원본 다운로드/);
+});

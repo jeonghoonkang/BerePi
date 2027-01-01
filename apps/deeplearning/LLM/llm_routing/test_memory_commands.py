@@ -42,6 +42,44 @@ class MemoryCommandTests(unittest.TestCase):
     def command(self, text, **kwargs):
         return handle_memory_command({**self.owner, "prompt": text, **kwargs}, self.path)
 
+    def test_search_all_categories_pages_and_owner(self):
+        import unicodedata
+        from memory_management import memory_action
+        for i in range(11):
+            self.command(f'기억해 분류 업무/출장 베트남 REPORT {i}')
+        self.command('기억해 베트남 report 비공개', user_id='someone-else')
+        result = self.command('기억 검색 ' + unicodedata.normalize('NFD', '베트남') + ' report')
+        self.assertEqual(result['memory']['total'], 11)
+        self.assertEqual(result['llm_dispatch_count'], 0)
+        self.assertNotIn('비공개', result['response'])
+        self.assertIn('페이지 2', result['response'])
+        second = memory_action(self.path, dict(self.owner, action='search', query='업무 report 페이지 2'))
+        self.assertEqual(second['memory']['page'], 2)
+        self.assertIn('11. [업무/출장', second['response'])
+        self.assertEqual(self.command('기억검색 제주')['memory']['total'], 0)
+        with self.assertRaises(ValueError):
+            self.command('기억검색')
+
+    def test_search_across_shards_and_sql_card(self):
+        from photo_memory import PhotoMemory
+        import sqlite3
+        from contextlib import closing
+        photos = PhotoMemory(self.path)
+        owner = self.owner['user_id']
+        image = photos.save_image(owner, b'\xff\xd8\xffimage')
+        photos.remember(owner, image, '{"ocr":"OCR sample","name":"홍길동"}', '기억해 명함')
+        store = ExplicitMemoryStore(self.path)
+        with closing(sqlite3.connect(store.category_file(['명함']))) as db, db:
+            db.execute('UPDATE business_cards SET company=? WHERE user_id=?', ('TestCorp',owner))
+        result = self.command('기억검색 명함 홍길동 testcorp')
+        self.assertEqual(result['memory']['photos'][0]['image_id'], image)
+        self.assertIn('OCR sample',result['response'])
+        photos.path(owner,image).unlink()
+        self.assertIn('다시 업로드',self.command('기억검색 sample')['response'])
+        store.remember(owner,'x' * 2200000 + '베트남 결산')
+        self.assertTrue(any('part-' in f.name for f in store.files()))
+        self.assertIn('베트남 결산', self.command('기억검색 결산')['response'])
+
     def test_raw_recall_preserves_content_without_model_dispatch(self):
         content = "첫째 줄\n  들여쓰기 유지\n마지막 줄🙂"
         self.command("기억해 " + content)

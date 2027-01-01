@@ -548,6 +548,28 @@ class ExplicitMemoryStore:
         return [{"id": doc_id, **{key: doc[key] for key in
                  ("content", "metadata", "created_at", "updated_at")}} for _, doc_id, doc in docs]
 
+    def search_records(self, user_id: str) -> list[dict[str, Any]]:
+        """Read complete documents and their owner-scoped SQL card fields together."""
+        owner = user_id.strip()
+        if not owner:
+            raise ValueError("기억 ID가 필요합니다.")
+        with self._guard():
+            items = self._list_for_user(owner)
+            photos = {item["id"]: item for item in items
+                      if item["metadata"].get("kind") == "photo_ocr"
+                      and not item["metadata"].get("ocr_deleted")}
+            if photos:
+                for path in self.files():
+                    if not path.stat().st_size:
+                        continue
+                    with self._connect(path, enforce_limit=False) as db:
+                        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_cards'").fetchone():
+                            continue
+                        for row in db.execute("SELECT memory_id,name,company,title,phone,email,address FROM business_cards WHERE user_id=?", (owner,)):
+                            if row["memory_id"] in photos:
+                                photos[row["memory_id"]]["metadata"]["business_card"] = {k: row[k] for k in row.keys() if k != "memory_id"}
+            return items
+
     def list_for_user(self, user_id: str, limit: int | None = 20) -> list[dict[str, Any]]:
         if not user_id.strip() or (limit is not None and limit <= 0):
             return []
