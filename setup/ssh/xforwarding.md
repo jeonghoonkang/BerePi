@@ -1,8 +1,5 @@
-### X forwarding for RaspberryPi (Xserver) (Xwindow)
-- https://www.raspberrypi.org/documentation/remote-access/ssh/unix.md
 
-
-### MAC OSX
+### MAC OSX very fast running speed (as of 2027.1.1)
 
 (macOS) 터널
 ssh -D 1080 -N -o ExitOnForwardFailure=yes tinyos@net.addr.org -p PORT
@@ -19,6 +16,11 @@ chrome://net-internals/#proxy
 ---
 old
 ---- 
+
+### X forwarding for RaspberryPi (Xserver) (Xwindow)
+- https://www.raspberrypi.org/documentation/remote-access/ssh/unix.md
+
+
 
 - https://www.xquartz.org/ 가 설치되어 있어야 함
 - ssh -Y tinyos@**.**.**.** xeyes
