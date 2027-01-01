@@ -13,7 +13,7 @@ open -na "Google Chrome" --args \
   --user-data-dir="/tmp/chrome-socks-1080"
 </code>
 
-<code>
+<pre>
 네, 가능합니다. **기존 SSH 22200 연결 하나로 22204 포트도 함께 전달할 수 있습니다.** 공유기에 22204 포트를 추가로 개방할 필요도 없습니다.
 
 ### 1. 현재 사용 중인 명령어
@@ -84,7 +84,7 @@ ssh -p 22200 \
 참고로 화면의 `Connection refused`는 SSH가 무조건 22200으로 접속해서 발생하는 오류가 아닙니다. SSH 터널을 통해 요청한 목적지에서 연결을 거부했다는 의미입니다.
 
 **현재 구성에서는 SSH 터널을 활용하는 방식을 권장합니다.** 외부에 LLM Routing 관리 페이지를 직접 공개하지 않아도 됩니다.
-</code>
+</pre>
 
 (예제 주소)
 chrome://net-internals/#proxy
