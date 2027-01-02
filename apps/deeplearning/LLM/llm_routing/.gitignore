@@ -29,3 +29,6 @@ telegram_state.messages_archive/
 document_library_data/
 
 llm_targets.priorities.json
+
+relay_credentials.json
+.credentials-*

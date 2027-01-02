@@ -55,11 +55,16 @@ class MultiConnectTests(unittest.TestCase):
         module.MEMORY_DB_PATH = folder / "memory.sqlite3"
         module.LOG_DIR = folder / "logs"
         module.ACCESS_LOG_PATH = module.LOG_DIR / "access.jsonl"
-        module.admin_passwords = lambda: [name + "-secret"]
+        module.ADMIN_PASSWORD_PATH = folder / "admin.conf"
+        folder.mkdir(parents=True, exist_ok=True)
+        module.ADMIN_PASSWORD_PATH.write_text(name + "-secret")
         module.PORT = self.listen(module.RoutingHandler).server_port
         return module
 
     def setUp(self):
+        env = patch.dict(server_routing.os.environ, LLM_ROUTING_ADMIN_PASSWORD="")
+        env.start()
+        self.addCleanup(env.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -74,6 +79,79 @@ class MultiConnectTests(unittest.TestCase):
                                          api_type="llm_routing", api_number=3, model="auto",
                                          password="router1-secret")
         self.second.save_targets([self.peer])
+
+    def test_relay_credentials_rotation_and_scope(self):
+        server = self.first
+        url = f"http://127.0.0.1:{server.PORT}"
+        headers = {"Cookie": f"{server.SESSION_COOKIE_NAME}={server.create_session()}"}
+        payload = dict(kind="relay", login="peer-a", current_password="router1-secret",
+                       new_password="new-test-secret", confirm_password="new-test-secret")
+        with self.assertRaises(server.BackendAuthenticationError):
+            server.request_json(url + "/api/credentials", payload)
+        with self.assertRaises(server.BackendAuthenticationError):
+            server.request_json(url + "/api/credentials", payload, headers=dict(headers, Origin="https://other.invalid"))
+        server.request_json(url + "/api/credentials", payload, headers=headers)
+        self.assertNotIn(payload["new_password"], server.relay_path().read_text())
+        self.assertEqual(server.relay_path().stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(self.second.BackendAuthenticationError):
+            self.second.fetch_target_models(self.peer)
+        self.peer.password = payload["new_password"]
+        self.peer.access_id = "wrong"
+        with self.assertRaises(self.second.BackendAuthenticationError):
+            self.second.fetch_target_models(self.peer)
+        self.peer.access_id = payload["login"]
+        handler = self.second.RoutingHandler.__new__(self.second.RoutingHandler)
+        handler.upsert_target(vars(self.peer).copy())
+        self.assertEqual(self.second.target_by_id("peer").access_id, "peer-a")
+        self.assertIn("vision", self.second.fetch_target_models(self.peer))
+        inventory = self.second.remote_gpu_inventory("peer")
+        self.assertEqual(inventory["targets"][0]["id"], "gpu")
+        self.assertNotIn("password", json.dumps(inventory))
+        relay = self.second.target_auth_headers(self.peer)
+        with self.assertRaises(server.BackendAuthenticationError):
+            server.request_json(url + "/api/credentials", headers=relay)
+        with self.assertRaises(server.BackendAuthenticationError):
+            server.request_json(url + "/api/login", {"password": self.peer.password})
+        result = server.request_json(url + "/api/generate", {"prompt": "hello"}, headers=relay)
+        self.assertEqual(result["target_id"], "gpu")
+        payload.update(login="peer-b", new_password="rotated-secret", confirm_password="rotated-secret")
+        server.request_json(url + "/api/credentials", payload, headers=headers)
+        with self.assertRaises(server.BackendAuthenticationError):
+            server.request_json(url + "/api/generate", {"prompt": "hello"}, headers=relay)
+        self.peer.access_id, self.peer.password = payload["login"], payload["new_password"]
+        self.assertIn("vision", self.second.fetch_target_models(self.peer))
+
+    def test_change_admin_password(self):
+        server = self.first
+        server.ADMIN_PASSWORD_PATH = self.root / "admin.conf"
+        server.ADMIN_PASSWORD_PATH.write_text("original-main\nother-password\n")
+        url = f"http://127.0.0.1:{server.PORT}/api/credentials"
+        token = server.create_session()
+        headers = {"Cookie": f"{server.SESSION_COOKIE_NAME}={token}"}
+        payload = dict(kind="admin", current_password="original-main",
+                       new_password="새로운-암호-123456", confirm_password="새로운-암호-123456")
+        with patch.dict(server.os.environ, LLM_ROUTING_ADMIN_PASSWORD=""):
+            for bad in (dict(current_password="wrong"), dict(confirm_password="oops")):
+                with self.assertRaisesRegex(RuntimeError, "400"):
+                    server.request_json(url, dict(payload, **bad), headers=headers)
+            server.request_json(url, payload, headers=headers)
+            self.assertFalse(server.valid_session(token))
+            self.assertFalse(server.valid_admin_password("original-main"))
+            self.assertTrue(server.valid_admin_password("other-password"))
+            self.assertTrue(server.valid_admin_password(payload["new_password"]))
+            self.assertNotIn(payload["new_password"], server.ADMIN_PASSWORD_PATH.read_text())
+
+    def test_managed_admin_and_damaged_relay_settings(self):
+        server = self.first
+        with patch.dict(server.os.environ, LLM_ROUTING_ADMIN_PASSWORD="external-admin"):
+            with self.assertRaisesRegex(ValueError, "환경변수"):
+                server.change_credentials(dict(kind="admin", current_password="external-admin",
+                                               new_password="managed-new-test", confirm_password="managed-new-test"))
+        server.relay_path().write_text("broken")
+        with self.assertRaises(self.second.BackendAuthenticationError):
+            self.second.fetch_target_models(self.peer)
+        server.ADMIN_PASSWORD_PATH.write_text("")
+        self.assertFalse(server.valid_admin_password("change-me-now"))
 
     def test_only_peer_registered_auto_forwards_once(self):
         self.assertEqual(self.second.fetch_target_models(self.peer), ["auto", "vision"])

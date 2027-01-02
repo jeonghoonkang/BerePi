@@ -406,15 +406,28 @@ class TelegramBridge:
         if state.get('pending'):
             self._deliver(config, state)
             return
-        if self._expire_ocr(config, state):
-            return
-        state = self._state(self._bot_id)  # Expiration can also cancel revoked requests.
+        # Drain updates sent before the deadline, even after a slow earlier LLM call.
+        deadlines = [r['deadline'] for r in state.get('ocr_requests', {}).values()]
+        wait = min(10, max(0, int(min(deadlines) - time.time() + 0.999))) if deadlines else 10
         if self._queue_morning_reminder(config, state):
             self._deliver(config, state)
             return
         self._set_runtime(status='polling')
         updates = self.api(token, 'getUpdates', {'offset': state['offset'], 'limit': 1,
-                           'timeout': 10, 'allowed_updates': ['message', 'callback_query']}, timeout=20)
+                           'timeout': wait, 'allowed_updates': ['message', 'callback_query']}, timeout=20)
+        if deadlines:
+            if not self._active(config):
+                return
+            current = self.settings()
+            if not current['enabled'] or current['bot_token'] != token:
+                return
+            first = next((u for u in updates if u['update_id'] >= state['offset']), {})
+            sent_at = (first.get('message') or {}).get('date')
+            # Telegram timestamps have one-second precision. Include the deadline second.
+            cutoff = min(time.time(), sent_at - 1) if isinstance(sent_at, int) else time.time()
+            if self._expire_ocr(current, state, cutoff):
+                return
+            state = self._state(self._bot_id)
         for update in sorted(updates, key=lambda item: item['update_id']):
             if update['update_id'] < state['offset']:
                 continue
@@ -531,7 +544,7 @@ class TelegramBridge:
         if pending.get('reply_markup') and pending['next'] == len(pending['parts']) - 1:
             payload['reply_markup'] = pending['reply_markup']
         try:
-            self.api(config['bot_token'], 'sendMessage', payload)
+            sent = self.api(config['bot_token'], 'sendMessage', payload)
         except TelegramAPIError as exc:
             error = self.safe_error(exc, config['bot_token'])
             self._update_message(pending.get('history_id', ''), delivery_status='retrying' if exc.code not in {400, 403} else 'failed',
@@ -539,6 +552,13 @@ class TelegramBridge:
             self._set_runtime(last_error=error)
             if exc.code not in {400, 403}:
                 raise
+            # A failed question must not silently launch an unconfirmed analysis.
+            if pending.get('final_status') == 'awaiting_ocr':
+                requests = state.get('ocr_requests', {})
+                for key, request in list(requests.items()):
+                    if request['history_id'] == pending['history_id']:
+                        del requests[key]
+                        self._update_message(request['history_id'], status='error', error=error)
             # A blocked bot / deleted chat must not stall every other conversation.
             state['pending'] = None
             atomic_json(self.state_path, state)
@@ -550,6 +570,12 @@ class TelegramBridge:
                              status=pending.get('final_status', 'error' if pending.get('error') else 'replied') if (complete or pending.get('error')) else 'replying',
                              delivery_status='sent' if complete else 'partial', delivery_error='')
         if complete:
+            if pending.get('final_status') == 'awaiting_ocr':
+                for request in state.get('ocr_requests', {}).values():
+                    if request['history_id'] == pending['history_id']:
+                        request['question_id'] = (sent or {}).get('message_id')
+                        request['deadline'] = ((sent or {}).get('date') or time.time()) + OCR_WAIT_SECONDS
+                        break
             state['pending'] = None
         atomic_json(self.state_path, state)
         with self._lock:
@@ -623,6 +649,28 @@ class TelegramBridge:
     def _ocr_key(self, message: dict[str, Any]) -> str:
         return f"{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
 
+    def _ocr_answer_key(self, message):
+        requests = self._state(self._bot_id).get('ocr_requests', {})
+        key = self._ocr_key(message)
+        reply = message.get('reply_to_message') or {}
+        if not reply.get('message_id'):
+            return key
+        # Ordinary group replies can acquire a thread ID absent on the upload.
+        # Match the exact question, never another user's file or a replaced request.
+        if str((reply.get('from') or {}).get('id')) != self._bot_id:
+            return None
+        for candidate, request in requests.items():
+            original = request['message']
+            if (request.get('question_id') == reply['message_id']
+                    and original['from']['id'] == message['from']['id']
+                    and original['chat']['id'] == message['chat']['id']
+                    and (not message.get('is_topic_message') or candidate == key)):
+                return candidate
+        # Pending questions persisted by older versions had no question ID.
+        if key in requests and not requests[key].get('question_id'):
+            return key
+        return None
+
     def _take_ocr(self, key: str) -> dict[str, Any] | None:
         state = self._state(self._bot_id)
         request = state.setdefault('ocr_requests', {}).pop(key, None)
@@ -669,9 +717,9 @@ class TelegramBridge:
         return self._generate(current, message, history_id, request['prompt'],
                               {'files': [file], 'ocr_reply': ocr})
 
-    def _expire_ocr(self, config: dict[str, Any], state: dict[str, Any]) -> bool:
+    def _expire_ocr(self, config: dict[str, Any], state: dict[str, Any], cutoff: float) -> bool:
         for key, request in list(state.get('ocr_requests', {}).items()):
-            if request['deadline'] > time.time():
+            if request['deadline'] > cutoff:
                 continue
             # Claim before download/generation; an interrupted request is not repeated.
             self._take_ocr(key)
@@ -680,6 +728,8 @@ class TelegramBridge:
                     (config['allowed_chat_ids'] and str(message['chat']['id']) not in config['allowed_chat_ids'])):
                 self._update_message(request['history_id'], status='rejected', error='허용 목록 변경으로 파일 요청을 취소했습니다.')
                 continue
+            self._acknowledge(config, message, request['history_id'],
+                              '60초 동안 선택이 없어 OCR 지시 없이 원본을 분석합니다.')
             reply = self._file_request(config, request, False)
             state = self._state(self._bot_id)
             state['pending'] = reply
@@ -882,7 +932,8 @@ class TelegramBridge:
                 error = self.safe_error(exc, config['bot_token'])
                 return self._pending_reply(message, history_id, '파일 입력 오류: ' + error, error=error)
         if text.lower() in OCR_CHOICES:
-            request = self._take_ocr(self._ocr_key(message))
+            key = self._ocr_answer_key(message)
+            request = self._take_ocr(key) if key else None
             if not request:
                 return self._pending_reply(message, history_id, '대기 중인 파일 요청이 없습니다. 파일을 먼저 보내세요.')
             choice = OCR_CHOICES[text.lower()]
@@ -890,6 +941,9 @@ class TelegramBridge:
             if choice is None:
                 self._update_message(request['history_id'], status='cancelled', error='사용자가 파일 요청을 취소했습니다.')
                 return self._pending_reply(message, history_id, '파일 요청을 취소했습니다.')
+            notice = ('OCR 실행을 선택했습니다. 글자 추출 지시를 추가해 분석합니다.' if choice else
+                      '‘아니오’를 확인했습니다. OCR 지시 없이 원본을 분석합니다.')
+            self._acknowledge(config, message, request['history_id'], notice)
             return self._file_request(config, request, choice)
         if not text:
             error = '질문 또는 PDF·HWPX·이미지·UTF-8 텍스트 파일을 보내세요.'
@@ -1133,6 +1187,9 @@ class TelegramBridge:
                 response = '삭제 진행을 시작합니다. 확인 코드 검증 후 승인된 기억을 삭제하고 결과를 회신하겠습니다.'
             elif re.match(r'^(?:기억킬|저장킬)[\s:：,]+취소\s', text):
                 response = '삭제 취소 요청을 처리 중입니다. 잠시 기다려 주세요.'
+        self._acknowledge(config, message, history_id, response)
+
+    def _acknowledge(self, config, message, history_id, response):
         self._update_message(history_id, acknowledgement=response, acknowledgement_status='pending',
                              acknowledgement_error='')
         payload = {'chat_id': message['chat']['id'], 'text': self._reply_parts(response)[0],
@@ -1142,7 +1199,7 @@ class TelegramBridge:
         if message.get('message_id'):
             payload['reply_parameters'] = {'message_id': message['message_id'], 'allow_sending_without_reply': True}
         try:
-            # This notice is best effort; its failure must not replay or lose a memory command.
+            # A notice failure must not replay or discard the actual request.
             self.api(config['bot_token'], 'sendMessage', payload, timeout=5)
         except Exception as exc:
             self._update_message(history_id, acknowledgement_status='failed',

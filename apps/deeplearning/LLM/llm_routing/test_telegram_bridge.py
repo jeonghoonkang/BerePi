@@ -159,6 +159,40 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertEqual(self.route.call_count, 1)
         self.assertIn('대기 중인 파일 요청이 없습니다', self.sent[-1]['text'])
 
+    def test_group_ocr_reply_matches_sent_question_after_poll_delay(self):
+        self.mock_download()
+        group = dict(chat=-100, kind='supergroup')
+        self.poll(self.update(None, caption='@router_bot 이거 분석해줘',
+                              photo=[{'file_id': 'photo'}], **group))
+        request = next(iter(read_json(self.bridge.state_path)['ocr_requests'].values()))
+        self.assertEqual(request['question_id'], 10)
+        reply = dict(message_id=10, **{'from': {'id': 123456}})
+        with patch('telegram_bridge.time.time', return_value=request['deadline'] + 30):
+            self.poll(self.update('아니오', 2, reply_to_message=reply, message_thread_id=1,
+                                  date=int(request['deadline']) - 5, **group))
+        self.route.assert_called_once()
+        payload = self.route.call_args.args[0]
+        self.assertIs(payload['ocr_reply'], False)
+        self.assertEqual(payload['prompt'], '이거 분석해줘')
+        self.assertIn('‘아니오’를 확인', self.sent[-2]['text'])
+        self.assertEqual(self.sent[-2]['reply_parameters']['message_id'], 2)
+        self.assertEqual(self.sent[-1]['reply_parameters']['message_id'], 1)
+        self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
+
+    def test_ocr_wrong_reply_and_other_user_cannot_claim_question(self):
+        self.mock_download()
+        self.bridge.save({'allowed_user_ids': ['42', '43']})
+        group = dict(chat=-100, kind='supergroup')
+        self.poll(self.file_update(caption='@router_bot 분석', **group))
+        for index, (user, mid) in enumerate([(42, 9), (43, 10)], 2):
+            self.poll(self.update('아니오', index, user=user,
+                                  reply_to_message={'message_id': mid, 'from': {'id': 123456}}, **group))
+        self.route.assert_not_called()
+        self.poll(self.update('OCR 실행', 4,
+                              reply_to_message={'message_id': 10, 'from': {'id': 123456}}, **group))
+        self.assertTrue(self.route.call_args.args[0]['ocr_reply'])
+        self.assertIn('OCR 실행을 선택', self.sent[-2]['text'])
+
     def test_ocr_accept_and_photo_with_empty_caption(self):
         self.mock_download()
         self.poll(self.update(None, photo=[{'file_id': 'small'}, {'file_id': 'large'}]))
@@ -178,6 +212,7 @@ class TelegramBridgeTests(unittest.TestCase):
             replacement.poll_once()
         self.assertEqual(self.route.call_count, 1)
         self.assertFalse(self.route.call_args.args[0]['ocr_reply'])
+        self.assertIn('60초 동안 선택이 없어', self.sent[-2]['text'])
         self.assertEqual(self.sent[-1]['reply_parameters']['message_id'], 1)
         self.assertFalse(read_json(self.bridge.state_path)['ocr_requests'])
 

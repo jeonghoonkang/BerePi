@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import call_history
+import routing_credentials as credentials
 import base64
 import copy
 import datetime as dt
@@ -359,6 +360,9 @@ def load_json(path: Path, default: Any) -> Any:
 
 
 def save_json(path: Path, data: Any) -> None:
+    if path == CONFIG_PATH:
+        credentials.save(path, json.dumps(data, ensure_ascii=False, indent=2))
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -404,21 +408,77 @@ def admin_passwords() -> list[str]:
         passwords = parse_admin_passwords(ADMIN_PASSWORD_PATH.read_text(encoding="utf-8"))
     except OSError:
         passwords = []
-    return passwords or ["change-me-now"]
+    return passwords  # An unreadable or empty existing file must not grant default access.
 
 
 def show_startup_password() -> None:
     # Never write credentials to redirected output, including start.sh's server.log.
     if sys.stdout.isatty():
         passwords = admin_passwords()
-        if passwords:
+        if passwords and passwords[0].startswith(credentials.PREFIX):
+            print("사이트 접속 암호: 웹에서 설정됨 (숨김)", flush=True)
+        elif passwords:
             print(f"사이트 접속 암호: {passwords[0]}", flush=True)
 
 
 def valid_admin_password(supplied: str) -> bool:
     if not supplied:
         return False
-    return any(secrets.compare_digest(supplied, password) for password in admin_passwords())
+    return any(credentials.matches(supplied, password) for password in admin_passwords())
+
+
+CREDENTIAL_LOCK = threading.RLock()
+
+
+def relay_path():
+    return CONFIG_PATH.with_name("relay_credentials.json")
+
+
+def relay_authenticated(handler, payload):
+    record = credentials.read_relay(relay_path())
+    if record is None:
+        return prompt_api_authenticated(handler, payload)
+    return credentials.accepts(record, handler.headers.get("Authorization", ""))
+
+
+def login_session(password):
+    with CREDENTIAL_LOCK:
+        return create_session() if valid_admin_password(password) else None
+
+
+def change_credentials(payload):
+    with CREDENTIAL_LOCK:
+        current = payload.get("current_password")
+        values = admin_passwords()
+        if not values or not credentials.matches(current, values[0]):
+            raise ValueError("현재 접속 메인 암호가 올바르지 않습니다.")
+        kind = payload.get("kind")
+        password = payload.get("new_password")
+        if (not isinstance(password, str) or not 12 <= len(password) <= 128
+                or not password.isprintable() or password != password.strip()):
+            raise ValueError("새 암호는 앞뒤 공백 없이 12~128자로 입력하세요.")
+        if password != payload.get("confirm_password"):
+            raise ValueError("새 암호와 확인 입력이 다릅니다.")
+        if valid_admin_password(password):
+            raise ValueError("기존 접속 메인 암호와 다른 암호를 사용하세요.")
+        if kind == "admin":
+            if os.getenv("LLM_ROUTING_ADMIN_PASSWORD", "").strip():
+                raise ValueError("환경변수로 관리 중인 메인 암호는 서버 환경에서 변경하세요.")
+            record = credentials.read_relay(relay_path()) or {}
+            if credentials.matches(password, str(record.get("verifier") or "")):
+                raise ValueError("Multi-connect 암호와 다른 암호를 사용하세요.")
+            values[0] = credentials.encode(password)
+            credentials.save(ADMIN_PASSWORD_PATH, "\n".join(values))
+            with STATE_LOCK:
+                AUTH_SESSIONS.clear()
+        elif kind == "relay":
+            login = payload.get("login")
+            login = login.strip() if isinstance(login, str) else ""
+            if not login or len(login) > 64 or ":" in login or not login.isprintable():
+                raise ValueError("접근 ID는 콜론 없이 1~64자로 입력하세요.")
+            credentials.save(relay_path(), json.dumps({"login": login, "verifier": credentials.encode(password)}))
+        else:
+            raise ValueError("변경할 인증 종류를 선택하세요.")
 
 
 def create_session() -> str:
@@ -797,7 +857,10 @@ def store_metric(target_id: str, metric: TargetMetrics) -> None:
 def target_auth_headers(target: LLMTarget) -> dict[str, str]:
     if target.api_type == "llm_routing":
         if not target.password:
-            raise ValueError("원격 LLM Routing의 접속 메인 암호를 PASS에 입력하세요.")
+            raise ValueError("원격 LLM Routing의 전용 암호 또는 기존 접속 메인 암호를 PASS에 입력하세요.")
+        if target.access_id or not target.password.isascii():
+            pair = base64.b64encode(f"{target.access_id}:{target.password}".encode()).decode("ascii")
+            return {"Authorization": f"Basic {pair}", RELAY_HEADER: "1"}
         return {"Authorization": f"Bearer {target.password}", RELAY_HEADER: "1"}
     if target.api_type in OPENAI_COMPATIBLE_API_TYPES:
         token = target.password or target.access_id
@@ -1125,19 +1188,30 @@ def remote_gpu_inventory(target_id: str) -> dict[str, Any]:
     peer = target_by_id(target_id)
     if not peer or not peer.enabled or peer.api_type != "llm_routing":
         raise ValueError("사용 중인 Multi-connect 라우터를 선택하세요.")
-    # Use the authenticated detailed status API, also supported before Multi-connect.
-    # RELAY_HEADER would request only the model summary on newer versions.
+    # Dedicated accounts only receive the filtered inventory. Legacy peers use detailed status.
     headers = target_auth_headers(peer)
-    headers.pop(RELAY_HEADER)
+    if peer.access_id:
+        headers[RELAY_HEADER] = "inventory"
+    else:
+        headers.pop(RELAY_HEADER)
     try:
         data = request_json(f"{peer.base_url}/api/status", timeout=30, headers=headers)
     except BackendAuthenticationError:
-        raise ValueError("원격 라우터의 접속 메인 암호를 확인하세요.") from None
+        raise ValueError("원격 라우터의 전용 ID·암호 또는 기존 접속 메인 암호를 확인하세요.") from None
     except (OSError, RuntimeError, ValueError):
         raise RuntimeError("원격 라우터 상태를 조회하지 못했습니다. 주소와 연결을 확인하세요.") from None
+    if peer.access_id:
+        if (not isinstance(data, dict) or not data.get("inventory")
+                or not isinstance(data.get("targets"), list) or data.get("instance_id") == SERVER_INSTANCE_ID):
+            raise ValueError("원격 라우터의 전용 계정 지원 여부와 주소를 확인하세요.")
+        return {"ok": True, "targets": data["targets"], "router": data.get("router", {})}
+    return gpu_inventory_view(data)
+
+
+def gpu_inventory_view(data, local=False):
     if not isinstance(data, dict) or not isinstance(data.get("metrics"), dict) or not isinstance(data.get("targets"), list):
         raise ValueError("상세 상태를 받을 수 없습니다. 원격 라우터 주소와 접속 메인 암호를 확인하세요.")
-    if data.get("instance_id") == SERVER_INSTANCE_ID:
+    if not local and data.get("instance_id") == SERVER_INSTANCE_ID:
         raise ValueError("현재 라우터 자신을 조회할 수 없습니다.")
 
     # Whitelist display fields. Never proxy credentials, logs or raw errors.
@@ -3663,10 +3737,28 @@ INDEX_HTML = """<!doctype html>
     <div class="header-actions">
       <button onclick="refresh()">Refresh</button>
       <button id="restart_router" class="danger" onclick="restartRouter()">재시작</button>
+      <button type="button" onclick="openCredentials()">접속 설정</button>
       <button onclick="logout()">Logout</button>
       <span id="restart_status" class="restart-status" role="status" aria-live="polite"></span>
     </div>
   </header>
+  <dialog id="credentialsDialog" aria-labelledby="credentialsTitle" style="width:min(440px,86vw);border:1px solid #ccd6df;border-radius:12px;padding:22px">
+    <h2 id="credentialsTitle">접속 설정</h2>
+    <form id="credentialsForm" method="dialog" onsubmit="saveCredentials(event)" style="display:grid;gap:12px">
+      <label>변경 대상<select name="kind" onchange="credentialFields()">
+        <option value="admin">사이트 접속 메인 암호</option>
+        <option value="relay">Multi-connect 전용 ID 및 암호</option>
+      </select></label>
+      <div id="credentialHelp" class="muted"></div>
+      <label>현재 사이트 메인 암호<input name="current_password" type="password" autocomplete="current-password" required></label>
+      <label id="relayLoginLabel">이 서버에 연결할 때 쓰는 ID<input name="login" maxlength="64" autocomplete="off"></label>
+      <label>새 암호 (12~128자)<input name="new_password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <label>새 암호 확인<input name="confirm_password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <div id="credentialResult" role="status" aria-live="polite"></div>
+      <div><button type="submit" class="primary">저장</button>
+        <button type="button" onclick="this.closest('dialog').close()">닫기</button></div>
+    </form>
+  </dialog>
   <nav>
     <button class="active" data-tab="llms">LLM 리스트</button>
     <button data-tab="multiClient">Multi-connect Client</button>
@@ -3731,7 +3823,7 @@ INDEX_HTML = """<!doctype html>
         <button onclick="loadModels()">모델 조회</button>
       </div>
       <div id="model_status" class="model-status"></div>
-      <p id="relay_help" hidden>원격 라우터의 IP와 포트(기본 4004), PASS에 원격 접속 메인 암호를 입력하세요. 모델을 비우거나 auto를 선택하면 원격 라우터가 모델과 GPU를 선택합니다.</p>
+      <p id="relay_help" hidden>원격 라우터의 IP와 포트(기본 4004), 원격 서버에서 설정한 Multi-connect ID와 암호를 입력하세요. 전용 계정 미설정 시 ID를 비우고 PASS에 원격 메인 암호를 입력하세요. 모델을 비우거나 auto를 선택하면 원격 라우터가 모델과 GPU를 선택합니다.</p>
       <input id="target_id" type="hidden">
     </div>
     <div id="duplicateNotice" class="notice"></div>
@@ -5446,6 +5538,53 @@ async function api(path, options) {
   }
   return data;
 }
+let credentialInfo = {};
+function credentialFields() {
+  const form = document.getElementById('credentialsForm');
+  const relay = form.elements.kind.value === 'relay';
+  form.elements.login.disabled = !relay;
+  form.elements.login.required = relay;
+  form.elements.login.value = credentialInfo.login || '';
+  form.elements.new_password.value = form.elements.confirm_password.value = '';
+  document.getElementById('relayLoginLabel').hidden = !relay;
+  document.getElementById('relayLoginLabel').style.display = relay ? 'grid' : 'none';
+  document.getElementById('credentialHelp').textContent = relay
+    ? (credentialInfo.configured ? '전용 계정 사용 중. ' : '현재 메인 암호 방식입니다. ') +
+      '저장 즉시 기존 중계 인증이 종료됩니다. 연결하는 쪽의 LLM 리스트에서 접근 ID와 PASS도 갱신하세요.'
+    : credentialInfo.managed ? '서버 환경변수로 관리 중입니다. 메인 암호는 서버에서 변경하세요.'
+    : '첫 번째 메인 암호를 변경합니다. 모든 웹 세션이 종료되며 기존 메인 암호를 쓰는 API 설정도 갱신해야 합니다.';
+  document.getElementById('credentialResult').textContent = '';
+  form.querySelector('[type=submit]').disabled = !relay && credentialInfo.managed;
+}
+async function openCredentials() {
+  const dialog = document.getElementById('credentialsDialog');
+  const form = document.getElementById('credentialsForm');
+  try {
+    credentialInfo = await api('/api/credentials');
+    form.reset();
+    dialog.onclose = () => form.reset();
+    credentialFields();
+    dialog.showModal();
+  } catch (err) { alert(err.message); }
+}
+async function saveCredentials(event) {
+  event.preventDefault();
+  const form = event.target;
+  const payload = Object.fromEntries(new FormData(form));
+  const status = document.getElementById('credentialResult');
+  const button = form.querySelector('[type=submit]');
+  button.disabled = form.elements.kind.disabled = true;
+  try {
+    await api('/api/credentials', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    if (payload.kind === 'admin') { location.replace('/'); return; }
+    credentialInfo.login = payload.login.trim();
+    credentialInfo.configured = true;
+    form.elements.current_password.value = '';
+    credentialFields();
+    status.textContent = '전용 계정을 저장했습니다. 연결하는 라우터에도 새 정보를 입력하세요.';
+  } catch (err) { status.textContent = err.message; }
+  finally { button.disabled = form.elements.kind.disabled = false; }
+}
 async function logout() {
   await api('/api/logout', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   window.location.href = '/';
@@ -6087,8 +6226,8 @@ function setGpuOptions(gpus, selectedGpu = '') {
 function updateRelayForm() {
   const relay = document.getElementById('api_type').value === 'llm_routing';
   document.getElementById('relay_help').hidden = !relay;
-  document.getElementById('password').placeholder = relay ? '원격 라우터 접속 메인 암호' : 'PASS';
-  for (const key of ['access_id','proxy_port','selected_gpu','gpu_type','gpu_info']) {
+  document.getElementById('password').placeholder = relay ? '원격 전용 암호 또는 기존 메인 암호' : 'PASS';
+  for (const key of ['proxy_port','selected_gpu','gpu_type','gpu_info']) {
     document.getElementById(key).disabled = relay;
   }
 }
@@ -6135,8 +6274,8 @@ async function loadModels(preserveSelectionOnError = false) {
   for (const id of ['host','port','api_type','access_id','password']) payload[id] = document.getElementById(id).value;
   if (payload.api_type === 'llm_routing' && payload.password === '********') {
     const saved = state.targets.find(t => t.id === document.getElementById('target_id').value);
-    if (!saved || saved.api_type !== payload.api_type || saved.host !== payload.host || saved.port !== Number(payload.port)) {
-      status.textContent = '새 주소에 사용할 원격 라우터 접속 메인 암호를 다시 입력하세요.';
+    if (!saved || saved.api_type !== payload.api_type || saved.host !== payload.host || saved.port !== Number(payload.port) || (saved.access_id || '') !== payload.access_id.trim()) {
+      status.textContent = '주소나 ID에 맞는 원격 라우터 암호를 다시 입력하세요.';
       return;
     }
     payload.target_id = saved.id;
@@ -6727,20 +6866,30 @@ class RoutingHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self.write_json({"ok": True, "uptime": seconds_to_uptime(time.time() - STARTED_AT), "instance_id": SERVER_INSTANCE_ID})
             return
+        if request_path == "/api/credentials":
+            if not self.require_auth():
+                return
+            record = credentials.read_relay(relay_path())
+            self.write_json({"configured": record is not None, "login": (record or {}).get("login", ""),
+                             "managed": bool(os.getenv("LLM_ROUTING_ADMIN_PASSWORD", "").strip())})
+            return
         if request_path == "/api/server/restart":
             if not self.require_auth():
                 return
             self.write_json(get_restart_manager().status())
             return
         if request_path == "/api/status":
-            authenticated = self.is_authenticated() or prompt_api_authenticated(self, {})
             if getattr(self, "headers", {}).get(RELAY_HEADER):
-                if not authenticated:
+                if not relay_authenticated(self, {}):
                     self.write_json({"ok": False, "error": "invalid api password"}, HTTPStatus.UNAUTHORIZED)
                     return
-                self.write_json(relay_status())
+                if self.headers.get(RELAY_HEADER) == "inventory":
+                    view = gpu_inventory_view(status_payload(probe_health=False), local=True)
+                    self.write_json(dict(view, inventory=True, instance_id=SERVER_INSTANCE_ID))
+                else:
+                    self.write_json(relay_status())
                 return
-            if authenticated:
+            if self.is_authenticated() or prompt_api_authenticated(self, {}):
                 skip_probe = urllib.parse.parse_qs(parsed_path.query).get("probe") == ["0"]
                 self.write_json(status_payload(probe_health=False) if skip_probe else status_payload())
             else:
@@ -7091,11 +7240,12 @@ class RoutingHandler(BaseHTTPRequestHandler):
             if numbered_generate:
                 payload["api_number"] = int(numbered_generate.group(1))
             if self.path == "/api/login":
-                if valid_admin_password(str(payload.get("password") or "")):
+                token = login_session(str(payload.get("password") or ""))
+                if token:
                     body = json.dumps({"ok": True}, ensure_ascii=False).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.write_login_cookie(create_session())
+                    self.write_login_cookie(token)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -7119,7 +7269,8 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 "/generate/stream",
                 "/api/chat/stream",
             } or numbered_generate:
-                if not prompt_api_authenticated(self, payload):
+                authenticate = relay_authenticated if self.headers.get(RELAY_HEADER) else prompt_api_authenticated
+                if not authenticate(self, payload):
                     self.write_json({"ok": False, "error": "invalid api password"}, HTTPStatus.UNAUTHORIZED)
                     return
                 if self.headers.get(RELAY_HEADER):
@@ -7156,6 +7307,15 @@ class RoutingHandler(BaseHTTPRequestHandler):
                 self.write_json(openai_chat_response(route_prompt(self, payload)))
                 return
             if not self.require_auth():
+                return
+            if request_path == "/api/credentials":
+                origin = self.headers.get("Origin")
+                if (self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json"
+                        or (origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"))):
+                    self.write_json({"error": "허용되지 않은 요청입니다."}, 403)
+                    return
+                change_credentials(payload)
+                self.write_json({"ok": True})
                 return
             if request_path in ('/api/memory-backups','/api/memory-backups/restore','/api/memory-backups/delete'):
                 origin = self.headers.get('Origin')
@@ -7358,16 +7518,17 @@ class RoutingHandler(BaseHTTPRequestHandler):
         if submitted_password == MASKED_SECRET:
             if existing_target and "llm_routing" in (existing_target.api_type, payload.get("api_type")) and (
                 existing_target.host != host or existing_target.port != port or existing_target.api_type != payload.get("api_type")
+                or existing_target.access_id != str(payload.get("access_id") or "").strip()
             ):
-                raise ValueError("서버 주소나 종류를 변경하면 접속 암호를 다시 입력하세요.")
+                raise ValueError("서버 주소, 종류 또는 접근 ID를 변경하면 접속 암호를 다시 입력하세요.")
             submitted_password = existing_target.password if existing_target else ""
         if payload.get("api_type") == "llm_routing":
             if not submitted_password:
-                raise ValueError("원격 라우터의 접속 메인 암호를 입력하세요.")
+                raise ValueError("원격 라우터의 전용 ID·암호 또는 기존 접속 메인 암호를 입력하세요.")
             if any(c in host for c in "/?#@") or not 1 <= port <= 65535:
                 raise ValueError("원격 라우터 IP 또는 호스트와 포트를 나누어 입력하세요.")
             payload = dict(payload, model=str(payload.get("model") or "").strip() or "auto",
-                           selected_gpu="", selected_gpu_label="", proxy_port=0, access_id="")
+                           selected_gpu="", selected_gpu_label="", proxy_port=0)
         new_target = LLMTarget(
             id=target_id,
             name=name,
