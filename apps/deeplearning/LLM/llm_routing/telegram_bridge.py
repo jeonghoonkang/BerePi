@@ -183,8 +183,10 @@ class TelegramBridge:
         config = self.settings()
         identity = self.router_identity()
         with self._lock:
-            return {key: config[key] for key in ('enabled', 'allowed_user_ids', 'allowed_chat_ids',
-                     'target_id', 'model', 'request_timeout', 'morning_reminder_time')} | {
+            public_keys = ('enabled', 'allowed_user_ids', 'allowed_chat_ids', 'target_id',
+                           'model', 'request_timeout', 'morning_reminder_time')
+            return {
+                **{key: config[key] for key in public_keys},
                 'token_configured': bool(config['bot_token']),
                 'id_only': not bool(config['allowed_user_ids']),
                 'running': bool(self._thread and self._thread.is_alive() and config['enabled']),

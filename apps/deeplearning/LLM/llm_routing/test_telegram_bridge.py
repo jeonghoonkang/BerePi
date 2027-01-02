@@ -40,6 +40,16 @@ class TelegramBridgeTests(unittest.TestCase):
         self.sent = []
         self.bridge.api = Mock(side_effect=self.fake_api)
 
+    def test_status_after_settings_change_excludes_bot_token(self):
+        self.bridge.save({'target_id': 'chosen', 'request_timeout': 180})
+        status = self.bridge.status()
+        self.assertEqual(status['target_id'], 'chosen')
+        self.assertEqual(status['request_timeout'], 180)
+        self.assertTrue(status['token_configured'])
+        self.assertEqual(status['router_port'], 4004)
+        self.assertNotIn('bot_token', status)
+        self.assertNotIn(TOKEN, json.dumps(status))
+
     def fake_api(self, token, method, payload=None, timeout=15):
         if method == 'getMe':
             return {'id': 123456, 'username': 'router_bot', 'first_name': 'BerePi Router'}
