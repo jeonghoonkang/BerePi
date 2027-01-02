@@ -412,6 +412,7 @@ def admin_passwords() -> list[str]:
 
 
 def show_startup_version() -> None:
+    print(f"라우터 시작 시각 · {now_text()}", flush=True)
     version = memory_versions.code_version()
     commit = version.get("commit_hash") or "확인 불가"
     date = version.get("committed_at") or "확인 불가"

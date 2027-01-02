@@ -624,6 +624,7 @@ class TelegramBridge:
         user, chat = message.get('from') or {}, message.get('chat') or {}
         if not user.get('id') or not chat.get('id'):
             return ''
+        message['_received_at'] = time.time()
         history_id = f"{self._bot_id}:{update['update_id']}"
         attachments = [key for key in ('photo', 'document', 'audio', 'voice', 'video', 'sticker') if message.get(key)]
         text = str(message.get('text') or message.get('caption') or
@@ -643,7 +644,7 @@ class TelegramBridge:
         })
         return history_id
 
-    def _reply_parts(self, response: str, metadata: dict[str, Any] | None = None) -> list[str]:
+    def _reply_parts(self, response: str, metadata: dict[str, Any] | None = None, *, elapsed=None) -> list[str]:
         metadata = metadata or {}
         identity = self.router_identity()
         def address(host: str, port: Any) -> str:
@@ -658,6 +659,15 @@ class TelegramBridge:
         lines = [f'라우터 IP: {router}', f'봇: {bot}']
         if metadata.get('target_host'):
             lines.append('LLM 주소: ' + address(metadata['target_host'], metadata.get('target_port')))
+        model = ' '.join(str(metadata.get('model') or '').split())
+        if model == 'routing-memory':
+            lines.append('처리 방식: 라우터 기억 명령 (LLM 미사용)')
+        elif model.lower() not in {'', 'auto', 'multi'}:
+            lines.append('회신 모델: ' + model[:256])
+        elif metadata.get('target_host') and not metadata.get('failed'):
+            lines.append('회신 모델: 확인 불가')
+        if elapsed is not None:
+            lines.append(f'회신 소요 시간: {elapsed:.2f}초')
         header = self.redact('\n'.join(lines))
         budget = 3800 - len(header.encode('utf-16-le')) // 2 - 40
         chunks = split_reply(self.redact(response), max(128, budget))
@@ -669,16 +679,22 @@ class TelegramBridge:
                        metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         identity = self.router_identity()
         metadata = metadata or {}
+        # Wall time survives persisted OCR/file selection waits and router restarts.
+        started = message.get('_received_at')
+        elapsed = max(0.0, time.time() - started) if started is not None else None
         self._update_message(history_id, response=response, response_truncated=False,
             status='error' if error else 'reply_pending', error=error, delivery_status='pending',
             router_ip=identity.get('ip', ''), router_port=identity.get('port', 0),
             target_host=metadata.get('target_host', ''), target_port=metadata.get('target_port', 0),
             model=metadata.get('model', ''))
+        if error:
+            # A failed target did not generate the router's error message.
+            metadata = dict(metadata, model='', failed=True)
         return {'chat_id': message['chat']['id'], 'thread_id': message.get('message_thread_id'),
                 'reply_to': message.get('message_id'), 'user_id': str(message['from']['id']),
                 'authorized_request': authorized_request, 'history_id': history_id, 'error': self.redact(error),
                 'final_status': 'error' if error else 'replied',
-                'formatted': True, 'parts': self._reply_parts(response, metadata), 'next': 0}
+                'formatted': True, 'parts': self._reply_parts(response, metadata, elapsed=elapsed), 'next': 0}
 
     def _ocr_key(self, message: dict[str, Any]) -> str:
         return f"{message['from']['id']}:{message['chat']['id']}:{message.get('message_thread_id', 0)}"
@@ -785,7 +801,7 @@ class TelegramBridge:
         if len(requests) >= 128:
             raise ValueError('OCR 확인 대기가 많습니다. 잠시 후 파일을 다시 보내세요.')
         # Store file IDs, never attachment bytes or a token. Telegram retains the original.
-        requests[key] = {'message': {'from': {'id': message['from']['id']},
+        requests[key] = {'message': {'_received_at': message.get('_received_at'), 'from': {'id': message['from']['id']},
             'chat': {'id': message['chat']['id']}, 'message_id': message.get('message_id'),
             'message_thread_id': message.get('message_thread_id', 0)},
             'history_id': history_id, 'prompt': prompt or '첨부 파일 내용을 설명해 주세요.',

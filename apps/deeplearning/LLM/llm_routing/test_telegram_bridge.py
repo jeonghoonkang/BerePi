@@ -927,6 +927,28 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertEqual(item['model'], 'qwen')
         self.assertIn('LLM 주소: 198.51.100.20:26000', self.sent[0]['text'])
         self.assertEqual(item['router_ip'], '192.0.2.10')
+        self.assertIn('회신 모델: qwen', self.sent[0]['text'])
+
+    def test_telegram_model_is_final_backend_model(self):
+        self.route.return_value = {'response': '완료', 'api_type': 'llm_routing',
+                                   'requested_model': 'auto', 'model': 'google/gemma-4-31b-it'}
+        self.poll(self.update())
+        self.assertIn('회신 모델: google/gemma-4-31b-it', self.sent[-1]['text'])
+        self.poll(self.update('/id', 2))
+        self.assertNotIn('회신 모델:', self.sent[-1]['text'])
+
+    def test_reply_elapsed_includes_route_and_repeats_on_split_parts(self):
+        update = self.update()
+        with patch('telegram_bridge.time.time', return_value=100.0) as clock:
+            def route(payload):
+                clock.return_value = 112.34
+                return {'response': '가' * 4500}
+            self.route.side_effect = route
+            self.poll(update)
+            self.poll(update)
+        self.assertEqual(len(self.sent), 2)
+        for part in self.sent:
+            self.assertIn('회신 소요 시간: 12.34초', part['text'])
 
     def test_llm_error_is_replied_and_recorded_without_token_exposure(self):
         self.route.side_effect = TimeoutError('timed out ' + TOKEN)
