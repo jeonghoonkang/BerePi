@@ -14,6 +14,16 @@ from reliable_layer.memory import ExplicitMemoryStore
 
 
 class StartupLoggingTests(unittest.TestCase):
+    def test_startup_version_includes_git_commit_and_timezone_or_fallback(self):
+        for commit, date in [('a' * 40, '2027-01-02T16:15:42+09:00'), (None, None)]:
+            output = io.StringIO()
+            with patch.object(versions, 'code_version', return_value={
+                    'commit_hash': commit, 'committed_at': date}), redirect_stdout(output):
+                routing.show_startup_version()
+            self.assertEqual(output.getvalue().strip(),
+                             f"LLM Routing · Python {sys.version.split()[0]} · "
+                             f"Git 커밋 {commit or '확인 불가'} · 커밋 날짜 {date or '확인 불가'}")
+
     def test_schema_fingerprint_detects_actual_source_file_change(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

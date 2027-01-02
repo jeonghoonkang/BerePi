@@ -14,6 +14,9 @@ from pathlib import Path
 
 from . import memory_versions
 
+# Python 3.8 exposes numeric backup statuses without their symbolic constants.
+BACKUP_LOCKED = (getattr(sqlite3, 'SQLITE_BUSY', 5), getattr(sqlite3, 'SQLITE_LOCKED', 6))
+
 RESERVED = {'default', 'settings.json', 'index.sqlite3', 'images', 'ocr', 'metadata',
             'memory.sqlite3', 'limits.json', 'deletions.json'}
 
@@ -320,7 +323,7 @@ def prepare(store, source):
                 if path.stat().st_size:
                     with closing(sqlite3.connect(path)) as src, closing(sqlite3.connect(dest)) as db:
                         def sqlite_progress(status, remaining, total):
-                            if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                            if status in BACKUP_LOCKED:
                                 raise ValueError(f'기존 DB를 사용 중입니다: {path}')
                         src.backup(db, progress=sqlite_progress)
                         if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):

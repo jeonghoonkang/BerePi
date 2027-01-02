@@ -411,6 +411,13 @@ def admin_passwords() -> list[str]:
     return passwords  # An unreadable or empty existing file must not grant default access.
 
 
+def show_startup_version() -> None:
+    version = memory_versions.code_version()
+    commit = version.get("commit_hash") or "확인 불가"
+    date = version.get("committed_at") or "확인 불가"
+    print(f"LLM Routing · Python {sys.version.split()[0]} · Git 커밋 {commit} · 커밋 날짜 {date}", flush=True)
+
+
 def show_startup_password() -> None:
     # Never write credentials to redirected output, including start.sh's server.log.
     if sys.stdout.isatty():
@@ -7613,7 +7620,7 @@ def main() -> int:
             memory_startup.startup(MEMORY_DB_PATH, check_only=True)
             return 0
         if not args.migrate_memory:
-            print(f"LLM Routing · Python {sys.version.split()[0]}", flush=True)
+            show_startup_version()
         with memory_startup.router_lock(MEMORY_DB_PATH, APP_DIR/'server.pid'):
             memory_layout.progress('라우터 잠금 확보 · 포트 예약 후 필수 DB 검사를 수행합니다.')
             # Claim the port before migration, but do not listen or start workers yet.
