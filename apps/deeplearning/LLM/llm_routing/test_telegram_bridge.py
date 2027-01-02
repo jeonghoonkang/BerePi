@@ -835,6 +835,33 @@ class TelegramBridgeTests(unittest.TestCase):
         self.poll(self.update(user=42))
         self.route.assert_not_called()
         self.assertEqual(self.bridge.settings()['allowed_user_ids'], ['142'])
+    def test_verified_bot_and_users_follow_token_change(self):
+        self.assertFalse(self.bridge.status()['bot_id'])
+        self.bridge.test_connection()
+        status = self.bridge.status()
+        self.assertEqual(status['bot_id'], '123456')
+        self.assertEqual(status['bot_username'], 'router_bot')
+        self.assertEqual(status['allowed_user_ids'], ['42'])
+        self.assertNotIn(TOKEN, json.dumps(status))
+        changed = self.bridge.save({'bot_token': '654321:' + 'B' * 30})
+        self.assertFalse(changed['bot_id'])
+        self.assertFalse(changed['bot_username'])
+
+    def test_telegram_startup_output_and_poll_identity(self):
+        self.bridge.save({'allowed_user_ids': ['42123', '43123']})
+        for interactive in (True, False):
+            with patch.object(self.bridge, 'start'), patch('sys.stdout.isatty', return_value=interactive), patch('builtins.print') as output:
+                self.bridge.start_on_server_start()
+                text = output.call_args.args[0]
+                self.assertIn('허용 사용자 2명', text)
+                self.assertEqual('***2123, ***3123' in text, interactive)
+                self.assertNotIn('42123', text)
+                self.assertNotIn(TOKEN, text)
+        with patch('builtins.print') as output:
+            self.bridge.poll_once()
+            self.assertIn('@router_bot · Bot ID ***3456', output.call_args.args[0])
+        self.assertEqual(self.bridge.status()['bot_id'], '123456')
+
 
     def test_selected_model_and_target_are_forwarded_to_existing_router(self):
         self.bridge.save({'target_id': 'mac', 'model': 'qwen'})

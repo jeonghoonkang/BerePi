@@ -4622,15 +4622,19 @@ let telegramUsersVersion = null;
 let telegramUserEditingId = '';
 let telegramUserBusy = false;
 let telegramUsersSequence = 0;
+function maskedTelegramId(value) {
+  const digits = String(value ?? '').replace(/^-/, '');
+  return '***' + (digits.length > 4 ? digits.slice(-4) : '');
+}
 function renderTelegramUsers(users, version) {
   if (version != null && telegramUsersVersion != null && BigInt(version) < BigInt(telegramUsersVersion)) return;
   if (version != null) telegramUsersVersion = String(version);
   telegramUsers = users;
   document.getElementById('telegram_user_count').textContent = `허용 사용자 ${users.length}명`;
-  document.getElementById('telegram_user_rows').innerHTML = users.map(user =>
-    `<tr><td>${esc(user.user_id)}</td><td><div class="history-content">${esc(user.note || '')}</div></td><td>
-      <button class="telegram-user-write" data-telegram-user-edit="${esc(user.user_id)}" ${telegramUserBusy ? 'disabled' : ''}>메모 수정</button>
-      <button class="telegram-user-write" data-telegram-user-delete="${esc(user.user_id)}" ${telegramUserBusy ? 'disabled' : ''}>삭제</button>
+  document.getElementById('telegram_user_rows').innerHTML = users.map((user,index) =>
+    `<tr><td>${esc(maskedTelegramId(user.user_id))}</td><td><div class="history-content">${esc(user.note || '')}</div></td><td>
+      <button class="telegram-user-write" data-telegram-user-edit="${index}" ${telegramUserBusy ? 'disabled' : ''}>메모 수정</button>
+      <button class="telegram-user-write" data-telegram-user-delete="${index}" ${telegramUserBusy ? 'disabled' : ''}>삭제</button>
     </td></tr>`).join('') || '<tr><td colspan="3">허용 사용자가 없습니다. /id로 확인한 사용자 ID를 추가하세요.</td></tr>';
 }
 function setTelegramUserBusy(busy) {
@@ -4654,10 +4658,10 @@ function editTelegramUser(userId) {
   const user = telegramUsers.find(user => user.user_id === userId);
   if (!user) return;
   telegramUserEditingId = userId;
-  document.getElementById('telegram_user_id').value = userId;
+  document.getElementById('telegram_user_id').value = maskedTelegramId(userId);
   document.getElementById('telegram_user_id').readOnly = true;
   document.getElementById('telegram_user_note').value = user.note || '';
-  document.getElementById('telegram_user_status').textContent = `${userId}의 메모를 수정합니다.`;
+  document.getElementById('telegram_user_status').textContent = `${maskedTelegramId(userId)}의 메모를 수정합니다.`;
   setTelegramUserBusy(false);
   document.getElementById('telegram_user_note').focus();
 }
@@ -4684,7 +4688,7 @@ async function mutateTelegramUser(payload) {
   } finally { setTelegramUserBusy(false); }
 }
 async function saveTelegramUser(action) {
-  const userId = document.getElementById('telegram_user_id').value.trim();
+  const userId = action === 'update' ? telegramUserEditingId : document.getElementById('telegram_user_id').value.trim();
   const note = document.getElementById('telegram_user_note').value;
   if (!/^0*[1-9]\\d*$/.test(userId)) { document.getElementById('telegram_user_status').textContent = '숫자로 된 사용자 ID 하나를 입력하세요.'; return; }
   if (note.length > 1000) { document.getElementById('telegram_user_status').textContent = '메모는 최대 1,000자입니다.'; return; }
@@ -4698,13 +4702,16 @@ async function deleteTelegramUser(userId) {
 document.getElementById('telegram_user_rows').addEventListener('click', event => {
   const edit = event.target.closest('[data-telegram-user-edit]');
   const remove = event.target.closest('[data-telegram-user-delete]');
-  if (edit) editTelegramUser(edit.dataset.telegramUserEdit);
-  else if (remove) deleteTelegramUser(remove.dataset.telegramUserDelete);
+  if (edit) editTelegramUser(telegramUsers[edit.dataset.telegramUserEdit].user_id);
+  else if (remove) deleteTelegramUser(telegramUsers[remove.dataset.telegramUserDelete].user_id);
 });
 function renderTelegramStatus(data) {
   const names = {disabled:'중지', waiting_token:'봇 토큰 설정 대기', starting:'시작 중', polling:'수신 대기', generating:'LLM 응답 생성 중', error:'오류'};
+  const ids = data.allowed_user_ids || [];
+  const botId = data.bot_id ? maskedTelegramId(data.bot_id) : (data.token_configured ? '확인 전' : '미설정');
   document.getElementById('telegram_runtime').textContent =
-    `${names[data.status] || data.status || '중지'} · 봇 ${data.bot_username ? '@' + data.bot_username : '-'}\\n` +
+    `${names[data.status] || data.status || '중지'} · 봇 ${data.bot_username ? '@' + data.bot_username : '-'} · Bot ID ${botId}\\n` +
+    `허용 사용자 ${ids.length}명 · ID ${ids.map(maskedTelegramId).join(', ') || '-'}\\n` +
     `프롬프트 처리 ${data.received || 0}건 · 메시지 전송 ${data.replied || 0}건 · 차단 ${data.rejected || 0}건\\n` +
     `${data.id_only ? '허용 사용자 ID 미등록: /id와 사용법 안내만 회신합니다.' : '허용 사용자에게 프롬프트 회신'}\\n` +
     `최근 처리: ${data.last_activity || '-'}`;
@@ -4743,8 +4750,8 @@ function renderTelegramMessages(data) {
     `<article class="history-item"><div class="history-item-header">
       <strong>${esc(states[item.status] || item.status)}</strong><span>${esc(delivery[item.delivery_status] || '')}</span>
       <span>${esc(new Date(item.received_at).toLocaleString())}</span>
-      <span>${esc(item.user_name || item.user_id)} (${esc(item.user_id)})</span>
-      <span>채팅 ${esc(item.chat_id)} · 토픽 ${esc(item.thread_id || 0)}</span>
+      <span>${esc(item.user_name && item.user_name !== String(item.user_id) ? item.user_name : '사용자')} (${esc(maskedTelegramId(item.user_id))})</span>
+      <span>채팅 ${esc(maskedTelegramId(item.chat_id))} · 토픽 ${esc(item.thread_id || 0)}</span>
       <span>봇 @${esc(item.bot_username || '-')}</span></div>
       <div class="history-content telegram-message-content">${esc(item.text || '')}</div>
       ${item.acknowledgement ? `<div class="history-content telegram-message-content">접수 안내 (${esc(delivery[item.acknowledgement_status] || item.acknowledgement_status || '')}): ${esc(item.acknowledgement)}</div>` : ''}

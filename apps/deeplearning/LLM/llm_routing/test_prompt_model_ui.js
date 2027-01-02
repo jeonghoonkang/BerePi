@@ -375,7 +375,7 @@ test('telegram tab loads masked settings and status refresh preserves unsaved fo
     target_id:'mac',model:'qwen',request_timeout:180,status:'polling',bot_username:'router_bot',id_only:false};
   h.context.applyTelegramSettings(data);
   assert.equal(h.get('telegram_token').value,'');
-  assert.match(h.get('telegram_user_rows').innerHTML,/>42<\/td>/);
+  assert.match(h.get('telegram_user_rows').innerHTML,/>\*\*\*<\/td>/);
   assert.equal(h.get('telegram_chats').value,'-100');
   assert.equal(h.get('telegram_target').value,'mac');
   assert.match(h.get('telegram_runtime').textContent,/수신 대기/);
@@ -850,4 +850,18 @@ test('memory search in prompt and memory tab displays owner-scoped photo results
   await c.searchSavedMemories();
   assert.equal(calls[1][1].query,'홍길동');
   assert.match(h.get('memory_search_photos').innerHTML,/원본 다운로드/);
+});
+
+test('Telegram masks identifiers but updates the selected account with its full ID', async () => {
+  const h = setup();
+  const users = [{user_id:'123456789',note:'a'}, {user_id:'987656789',note:'b'}];
+  h.context.renderTelegramStatus({bot_id:'1122334455',allowed_users:users,allowed_user_ids:users.map(u=>u.user_id)});
+  assert.match(h.get('telegram_runtime').textContent, /Bot ID [*]{3}4455/);
+  assert.doesNotMatch(h.get('telegram_runtime').textContent+h.get('telegram_user_rows').innerHTML, /123456789|987656789|1122334455/);
+  h.context.editTelegramUser('987656789');
+  assert.equal(h.get('telegram_user_id').value,'***6789');
+  let saved;
+  h.context.mutateTelegramUser=async payload=>{saved=payload;return true;};
+  await h.context.saveTelegramUser('update');
+  assert.equal(saved.user_id,'987656789');
 });

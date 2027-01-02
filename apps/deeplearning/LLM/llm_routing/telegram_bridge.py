@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -66,6 +67,11 @@ def read_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError('Telegram 설정/상태 파일은 JSON 객체여야 합니다.')
     return value
+
+
+def masked_telegram_id(value):
+    digits = str(value).lstrip('-')
+    return '***' + (digits[-4:] if len(digits) > 4 else '')
 
 
 def parse_ids(value: Any, *, positive: bool) -> list[str]:
@@ -129,6 +135,7 @@ class TelegramBridge:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._bot_token, self._username = '', ''
+        self._identity_token = ''
         self._bot_id = ''
         self._bot_name = ''
         self.history = TelegramHistory(history_path or state_path.with_name(state_path.stem + '.messages.json'), atomic_json)
@@ -137,7 +144,7 @@ class TelegramBridge:
         self._identity_checked = 0.0
         self._history_reconciled_bot = ''
         self._runtime = {'status': 'disabled', 'last_error': '', 'received': 0, 'replied': 0,
-                         'rejected': 0, 'last_activity': '', 'bot_username': ''}
+                         'rejected': 0, 'last_activity': '', 'bot_username': '', 'bot_id': ''}
 
     def settings(self) -> dict[str, Any]:
         with self._lock:
@@ -196,6 +203,8 @@ class TelegramBridge:
                                   for user_id in config['allowed_user_ids']],
                 'allowed_users_version': str(config['allowed_users_version']),
                 **self._runtime,
+                **({} if self._identity_token == config['bot_token'] else
+                   {'bot_id': '', 'bot_username': '', 'bot_name': ''}),
             }
 
     def save(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -299,12 +308,28 @@ class TelegramBridge:
                                    int(data.get('parameters', {}).get('retry_after') or 0), int(data.get('error_code') or 0))
         return data.get('result')
 
+    def _record_bot_identity(self, token, bot):
+        with self._lock:
+            if token != self.settings()['bot_token']:
+                return
+            self._identity_token = token
+            self._runtime.update(bot_id=str(bot['id']), bot_username=bot.get('username', ''),
+                                 bot_name=bot.get('first_name', ''))
+
+    @staticmethod
+    def _show_startup_users(config):
+        ids = config['allowed_user_ids']
+        detail = ', '.join(map(masked_telegram_id, ids)) if ids and sys.stdout.isatty() else ''
+        state = '봇 확인 중' if config['bot_token'] else '봇 토큰 미설정'
+        print(f"[Telegram] {state} · 허용 사용자 {len(ids)}명" +
+              (f" · 사용자 ID {detail}" if detail else ''), flush=True)
+
     def test_connection(self) -> dict[str, Any]:
         config = self.settings()
         bot = self.api(config['bot_token'], 'getMe')
         webhook = self.api(config['bot_token'], 'getWebhookInfo')
-        with self._lock:
-            self._runtime.update(bot_username=bot.get('username', ''), bot_name=bot.get('first_name', ''), last_error='')
+        self._record_bot_identity(config['bot_token'], bot)
+        self._set_runtime(last_error='')
         return {'ok': True, 'bot_username': bot.get('username', ''), 'bot_id': bot.get('id'),
                 'webhook_configured': bool(webhook.get('url')),
                 'message': '연결 성공. 기존 webhook을 해제한 뒤 시작하세요.' if webhook.get('url') else '연결 성공'}
@@ -323,6 +348,7 @@ class TelegramBridge:
             with self._lock:
                 config = self.settings()
                 enabled = bool(config['bot_token'])
+                self._show_startup_users(config)
                 if config['enabled'] != enabled:
                     saved = read_json(self.config_path)
                     saved['enabled'] = enabled
@@ -394,7 +420,8 @@ class TelegramBridge:
             bot = self.api(token, 'getMe')
             self._bot_token, self._bot_id, self._username = token, str(bot['id']), bot.get('username', '')
             self._bot_name = bot.get('first_name') or self._username
-            self._set_runtime(bot_username=self._username, bot_name=self._bot_name)
+            self._record_bot_identity(token, bot)
+            print(f"[Telegram] 봇 @{self._username} · Bot ID {masked_telegram_id(self._bot_id)}", flush=True)
         state = self._state(self._bot_id)
         jobs = state.get('card_batches', {})
         expired = [key for key, job in jobs.items() if job['expires'] <= time.time()]
