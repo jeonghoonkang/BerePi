@@ -149,7 +149,14 @@ class TelegramHistory:
         self._recover(data)
 
     def _archived_item(self, data: dict[str, Any], item_id: str) -> dict[str, Any] | None:
-        latest, buffer = None, ''
+        latest = None
+        for item in self._archive_items(data):
+            if item.get('id') == item_id:
+                latest = item
+        return latest
+
+    def _archive_items(self, data):
+        buffer = ''
         for entry in data['archives']:
             with (self.archive_dir / entry['name']).open('r', encoding='utf-8') as stream:
                 for fragment in stream:
@@ -159,12 +166,47 @@ class TelegramHistory:
                     try:
                         envelope = json.loads(buffer)
                         item = envelope.get('item')
-                        if isinstance(item, dict) and item.get('id') == item_id:
-                            latest = item
+                        if isinstance(item, dict):
+                            yield item
                     except (ValueError, AttributeError):
                         pass  # The earliest retained file may begin inside a retired record.
                     buffer = ''
-        return latest
+
+    def reply_context(self, bot_id, message):
+        parent = message.get('reply_to_message') or {}
+        chat = str(message['chat']['id'])
+        thread = message.get('message_thread_id', 0)
+        if not parent or str(parent.get('chat', {}).get('id', chat)) != chat or parent.get('message_thread_id', thread) != thread:
+            return ''
+        cursor = parent.get('message_id')
+        nodes, seen, lines = {}, set(), []
+
+        def index(items):
+            for row in items:
+                if (row.get('chat_id') != chat or row.get('thread_id') != thread
+                        or not row['id'].startswith(str(bot_id) + ':') or row.get('callback')):
+                    continue
+                mid = row.get('message_id')
+                if mid:
+                    nodes[mid] = (row.get('parent_id'), '사용자', row.get('text'))
+                for sent in row.get('response_ids', []):
+                    nodes[sent] = (mid, '봇', row.get('response'))
+
+        with self._guard():
+            data = self._load()
+            index(data['items'])
+            archived = False
+            while cursor and cursor not in seen:
+                if cursor not in nodes and not archived and data['archives']:
+                    index(self._archive_items(data))
+                    archived = True
+                if cursor not in nodes:
+                    break
+                seen.add(cursor)
+                cursor, role, text = nodes[cursor]
+                if text:
+                    lines.append(f'{role}: {text}')
+        return '\n'.join(reversed(lines)) or parent.get('text') or parent.get('caption') or ''
 
     def expire_ignored_groups(self, *, force: bool = False) -> None:
         with self._guard():

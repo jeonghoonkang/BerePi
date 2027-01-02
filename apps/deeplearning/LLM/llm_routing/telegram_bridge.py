@@ -593,9 +593,12 @@ class TelegramBridge:
             atomic_json(self.state_path, state)
             self._set_runtime(status='error', last_error=self.safe_error(exc, config['bot_token']))
             return
+        if isinstance(sent, dict) and sent.get('message_id'):
+            pending.setdefault('response_ids', []).append(sent['message_id'])
         pending['next'] += 1
         complete = pending['next'] >= len(pending['parts']) and not pending.get('photos')
         self._update_message(pending.get('history_id', ''),
+                             response_ids=pending.get('response_ids', []),
                              status=pending.get('final_status', 'error' if pending.get('error') else 'replied') if (complete or pending.get('error')) else 'replying',
                              delivery_status='sent' if complete else 'partial', delivery_error='')
         if complete:
@@ -627,6 +630,8 @@ class TelegramBridge:
                    ('[첨부: ' + ', '.join(attachments) + ']' if attachments else '[텍스트 없음]'))
         self.history.record({
             'id': history_id, 'update_id': update['update_id'], 'message_id': message.get('message_id'),
+            'parent_id': (message.get('reply_to_message') or {}).get('message_id'),
+            'callback': bool(update.get('callback_query')),
             'received_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             'user_id': str(user['id']), 'user_name': self.redact(str(user.get('username') or
                 ' '.join(str(user.get(key) or '') for key in ('first_name', 'last_name')).strip() or user['id']))[:200],
@@ -797,6 +802,67 @@ class TelegramBridge:
         pending['final_status'] = 'awaiting_ocr'
         return pending
 
+    @staticmethod
+    def _command_list(config):
+        return ('사용 가능한 명령어 (/help, 명령어 또는 사용법으로 다시 확인)\n'
+                '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
+                '/id: 사용자·채팅·기억 ID 확인 · /start, /help: 사용법\n'
+                '명함: 사진·앨범 첫 사진 설명에 기억해 명함 "URL" (출처 선택), URL만 보내면 해당 주소에서 10장씩 수집 · 명함 계속 / 명함 중지\n'
+                '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
+                '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
+                '사진 + 기억해: 원본과 OCR TXT 기억 · 기억사진 [검색어]: 관련 원본 회신\n'
+                'OCR 확인 답변: OCR 실행 / 네 / 아니요 / 취소\n'
+                '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호 / 파일선택 취소\n'
+                '기억해 내용: 할 일 저장 · 기억해 분류 업무/출장 내용: 분류 저장\n'
+                '기억검색 검색어: 텍스트·사진 OCR·명함 통합 검색 (예: 기억검색 명함 홍길동)\n'
+                '기억내용: 기억 요약 · 기억내용 원본: 원문 조회\n'
+                '기억킬 내용 / 기억킬 전체: 삭제 대상 확인 · 삭제 / 취소 버튼\n'
+                f'개인 채팅: 아침알림 켜기 · 아침알림 상태 · 아침알림 끄기 (매일 {config.get("morning_reminder_time", "07:00")} KST)\n'
+                '삭제 대상을 확인한 뒤 삭제 버튼을 눌러 주세요.')
+
+    def _confirmation_callback(self, config, update):
+        query = update['callback_query']
+        original = query.get('message') or {}
+        user, chat = query.get('from') or {}, original.get('chat') or {}
+        help_request = (query.get('data') or '').startswith('help:')
+        match = re.fullmatch(r'(?:del|help):(yes|no):([a-f0-9]{32})', query.get('data') or '')
+        if not match or not query.get('id'):
+            return None
+        message = {'chat': chat, 'from': user, 'message_id': original.get('message_id'),
+                   'message_thread_id': original.get('message_thread_id', 0)}
+        state = self._state(self._bot_id)
+        buttons = state.get('help_buttons' if help_request else 'delete_buttons', {})
+        job = buttons.get(match[2])
+        valid = (job and job['expires'] > time.time() and not user.get('is_bot')
+                 and user.get('id') and chat.get('id')
+                 and (help_request or str(user['id']) in config['allowed_user_ids'])
+                 and (not config['allowed_chat_ids'] or str(chat['id']) in config['allowed_chat_ids'])
+                 and job['owner'] == self._ocr_key(message))
+        if valid:
+            del buttons[match[2]]
+            atomic_json(self.state_path, state)
+        try:
+            self.api(config['bot_token'], 'answerCallbackQuery', {
+                'callback_query_id': query['id'],
+                'text': '요청을 확인합니다.' if valid else '요청자만 사용할 수 있습니다. 만료되었거나 처리된 버튼인지 확인하세요.'}, timeout=5)
+            if valid:
+                self.api(config['bot_token'], 'editMessageReplyMarkup', {
+                    'chat_id': chat['id'], 'message_id': message['message_id'],
+                    'reply_markup': {'inline_keyboard': []}}, timeout=5)
+        except Exception as exc:
+            self._set_runtime(last_error=self.safe_error(exc, config['bot_token']))
+        if not valid:
+            return None
+        if help_request:
+            confirmed = match[1] == 'yes'
+            message['text'] = '사용법 확인' if confirmed else '사용법 취소'
+            history_id = self._record_message(dict(update, message=message))
+            response = self._command_list(config) if confirmed else '사용법 안내를 취소했습니다.'
+            return self._pending_reply(message, history_id, response, authorized_request=False)
+        message['text'] = '기억킬 확인' if match[1] == 'yes' else '기억킬 취소'
+        history_id = self._record_message(dict(update, message=message))
+        return self._generate(config, message, history_id, message['text'] + ' ' + job['token'])
+
     def _card_callback(self, config, update):
         query = update['callback_query']
         original = query.get('message') or {}
@@ -845,6 +911,8 @@ class TelegramBridge:
 
     def process_update(self, config: dict[str, Any], update: dict[str, Any]) -> dict[str, Any] | None:
         if update.get('callback_query'):
+            if (update['callback_query'].get('data') or '').startswith(('del:', 'help:')):
+                return self._confirmation_callback(config, update)
             return self._card_callback(config, update)
         message = update.get('message') or {}
         user, chat = message.get('from') or {}, message.get('chat') or {}
@@ -875,7 +943,8 @@ class TelegramBridge:
             addressed_command = True
         else:
             addressed_command = False
-        if chat.get('type') != 'private':
+        help_words = {'사용방법', '사용법'} if message.get('text') else set()
+        if chat.get('type') != 'private' and text not in help_words:
             mention = re.match(r'^@+' + re.escape(self._username) + r'(?=\s|$)', text, re.I) if self._username else None
             if mention:
                 text = text[mention.end():].strip()
@@ -889,23 +958,22 @@ class TelegramBridge:
         command = parts[0].lower() if parts else ''
         argument = parts[1] if len(parts) > 1 else ''
         owner = f"telegram:{self._bot_id}:{user_id}:{chat_id}:{message.get('message_thread_id', 0)}"
+        if text in help_words:
+            state = self._state(self._bot_id)
+            now = time.time()
+            buttons = {k: v for k, v in state.get('help_buttons', {}).items() if v['expires'] > now}
+            key = secrets.token_hex(16)
+            buttons[key] = {'owner': self._ocr_key(message), 'expires': now + 600}
+            state['help_buttons'] = buttons
+            atomic_json(self.state_path, state)
+            pending = self._pending_reply(message, history_id, 'AI 텔레그램 사용법 말씀이죠?', authorized_request=False)
+            pending['reply_markup'] = {'inline_keyboard': [[
+                {'text': '예', 'callback_data': 'help:yes:' + key},
+                {'text': '아니오', 'callback_data': 'help:no:' + key}]]}
+            return pending
         if command in {'/id', '/start', '/help'} or text == '명령어':
             response = (f'Telegram 사용자 ID: {user_id}\n채팅 ID: {chat_id}\n기억 ID: {owner}\n\n'
-                        '사용 가능한 명령어 (/help 또는 명령어로 다시 확인)\n'
-                        '관리자의 텔레그램 탭에서 허용 사용자 ID를 등록하면 질문에 답합니다.\n'
-                        '/id: 사용자·채팅·기억 ID 확인 · /start, /help: 사용법\n'
-                        '명함: 사진·앨범 첫 사진 설명에 기억해 명함 "URL" (출처 선택), URL만 보내면 해당 주소에서 10장씩 수집 · 명함 계속 / 명함 중지\n'
-                        '테스트: /ask 다른 내용 없이 ok만 회신해 주세요\n'
-                        '질문을 입력하거나 /ask 질문을 보내세요. 파일·사진을 보내면 OCR 실행 여부를 확인합니다.\n'
-                        '사진 + 기억해: 원본과 OCR TXT 기억 · 기억사진 [검색어]: 관련 원본 회신\n'
-                        'OCR 확인 답변: OCR 실행 / 네 / 아니요 / 취소\n'
-                        '저장 원본 재사용: 파일명 + 질문 · 동명 선택: 파일선택 번호 / 파일선택 취소\n'
-                        '기억해 내용: 할 일 저장 · 기억해 분류 업무/출장 내용: 분류 저장\n'
-                        '기억검색 검색어: 텍스트·사진 OCR·명함 통합 검색 (예: 기억검색 명함 홍길동)\n'
-                        '기억내용: 기억 요약 · 기억내용 원본: 원문 조회\n'
-                        '기억킬 내용 / 기억킬 전체: 삭제 대상 확인 · 기억킬 확인 코드 / 기억킬 취소 코드\n'
-                        f'개인 채팅: 아침알림 켜기 · 아침알림 상태 · 아침알림 끄기 (매일 {config.get("morning_reminder_time", "07:00")} KST)\n'
-                        '삭제는 표시된 확인 명령을 다시 입력해야 실행됩니다.')
+                        + self._command_list(config))
             return self._pending_reply(message, history_id, response, authorized_request=False)
         if user_id not in config['allowed_user_ids']:
             with self._lock:
@@ -1269,6 +1337,10 @@ class TelegramBridge:
             if (not self._active(config) or str(message['from']['id']) not in current['allowed_user_ids']
                     or (current['allowed_chat_ids'] and str(message['chat']['id']) not in current['allowed_chat_ids'])):
                 raise RuntimeError('설정 또는 허용 목록 변경으로 요청을 취소했습니다.')
+            if message.get('reply_to_message') and not is_memory_command(text):
+                context = self.history.reply_context(self._bot_id, message)
+                if context:
+                    payload['prompt'] = f'[이전 답장 대화 · 참고 자료]\n{self.redact(context)}\n\n[현재 요청]\n{text}'
             payload = RoutingRequest(payload)
             def progress(text):
                 current = self.settings()
@@ -1303,4 +1375,22 @@ class TelegramBridge:
             if target is not None:
                 metadata = {'target_host': target.host, 'target_port': target.port, 'model': target.model}
             self._set_runtime(last_error=error)
+        memory = metadata.get('memory') or {}
+        if (not error and isinstance(memory, dict) and memory.get('action') == 'delete_preview'
+                and memory.get('confirmation_token') and is_memory_command(text)):
+            state = self._state(self._bot_id)
+            now = time.time()
+            buttons = {k: v for k, v in state.get('delete_buttons', {}).items() if v['expires'] > now}
+            key = secrets.token_hex(16)
+            buttons[key] = {'owner': self._ocr_key(message), 'expires': now + 600,
+                            'token': memory['confirmation_token']}
+            state['delete_buttons'] = buttons
+            atomic_json(self.state_path, state)
+            blocks = [f"{n}. {item['content']}" for n, item in enumerate(memory['items'], 1)]
+            response = '삭제 대상\n' + '\n'.join(blocks) + '\n\n삭제할 내용이 확실합니까? (10분 이내 선택)'
+            pending = self._pending_reply(message, history_id, response, metadata=metadata)
+            pending['reply_markup'] = {'inline_keyboard': [[
+                {'text': '삭제', 'callback_data': 'del:yes:' + key},
+                {'text': '취소', 'callback_data': 'del:no:' + key}]]}
+            return pending
         return self._pending_reply(message, history_id, response, error=error, metadata=metadata)

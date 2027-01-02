@@ -28,6 +28,28 @@ class TelegramBridgeTests(unittest.TestCase):
         self.assertGreater(len(self.sent), count)
         self.route.assert_not_called()
 
+    def test_help_confirmation(self):
+        self.poll(self.update('사용방법'))
+        self.assertIn('AI 텔레그램 사용법 말씀이죠?', self.sent[-1]['text'])
+        def click(uid, seq, chat, data):
+            self.poll({'update_id': seq, 'callback_query': {'id': str(seq), 'from': {'id': uid},
+                'message': {'message_id': 10, 'chat': {'id': chat}}, 'data': data}})
+        no = self.sent[-1]['reply_markup']['inline_keyboard'][0][1]['callback_data']
+        click(42, 2, 42, no)
+        self.assertIn('취소', self.sent[-1]['text'])
+        self.poll(self.update('사용법', 3, chat=-100, kind='group'))
+        yes = self.sent[-1]['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        click(43, 4, -100, yes)
+        self.assertEqual(len(self.sent), 3)
+        click(42, 5, -100, yes)
+        self.assertIn('/ask', self.sent[-1]['text'])
+        self.assertNotIn('사용자 ID: 42', self.sent[-1]['text'])
+        click(42, 6, -100, yes)
+        self.assertEqual(len(self.sent), 4)
+        self.route.assert_not_called()
+        self.poll(self.update('사용법 알려줘', 7))
+        self.route.assert_called_once()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -968,10 +990,44 @@ class TelegramBridgeTests(unittest.TestCase):
             owner = 'telegram:123456:42:42:0'
             self.assertEqual(len(store.list_for_user(owner)), 1)
             preview_reply = self.sent[-1]['text']
-            import re
-            token = re.search(r'기억킬 확인 ([a-f0-9]{32})', preview_reply)[1]
-            self.poll(self.update('기억킬 확인 ' + token, 3))
+            self.assertIn('삭제할 내용이 확실합니까?', preview_reply)
+            self.assertNotIn('기억킬 확인', preview_reply)
+            def click(index, uid, seq):
+                button = self.sent[-1]['reply_markup']['inline_keyboard'][0][index]
+                self.poll({'update_id': seq, 'callback_query': {'id': str(seq), 'from': {'id': uid},
+                    'message': {'message_id': 10, 'chat': {'id': 42, 'type': 'private'}},
+                    'data': button['callback_data']}})
+            self.bridge.manage_user({'action':'add', 'user_id':'43'})
+            click(0, 43, 3)
+            self.assertEqual(len(store.list_for_user(owner)), 1)
+            click(1, 42, 4)
+            self.assertIn('취소했습니다', self.sent[-1]['text'])
+            self.assertEqual(len(store.list_for_user(owner)), 1)
+            self.poll(self.update('기억킬 회의', 5))
+            click(0, 42, 6)
             self.assertEqual(store.list_for_user(owner), [])
+
+    def test_group_reply_chain(self):
+        group = dict(chat=-123, kind='supergroup')
+        def unique_ids(token, method, payload=None, timeout=15):
+            result = self.fake_api(token, method, payload, timeout)
+            return {'message_id': 9 + len(self.sent)} if method == 'sendMessage' else result
+        self.bridge.api.side_effect = unique_ids
+        self.poll(self.update('@router_bot 원문', **group))
+        reply = {'message_id': 10, 'from': {'id': 123456}, 'text': '헤더'}
+        self.poll(self.update('번역', 2, reply_to_message=reply, **group))
+        prompt = self.route.call_args[0][0]['prompt']
+        self.assertIn('원문', prompt)
+        self.assertIn('회신입니다.', prompt)
+        self.assertTrue(prompt.endswith('번역'))
+        reply['message_id'] = 11
+        self.poll(self.update('요약', 3, reply_to_message=reply, **group))
+        prompt = self.route.call_args[0][0]['prompt']
+        self.assertIn('번역', prompt)
+        self.assertIn('원문', prompt)
+        self.assertEqual(prompt.count('회신입니다.'), 2)
+        self.poll(self.update('질문', 4, reply_to_message=reply))
+        self.assertNotIn('원문', self.route.call_args[0][0]['prompt'])
 
     def test_user_add_note_update_delete_and_restart_preserve_existing_ids(self):
         self.assertEqual(self.bridge.users()['users'], [{'user_id': '42', 'note': ''}])
