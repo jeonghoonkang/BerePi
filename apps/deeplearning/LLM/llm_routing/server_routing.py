@@ -3381,7 +3381,8 @@ def status_payload(probe_health: bool = True) -> dict[str, Any]:
         metric.pending_queue = max(metric.pending_queue, local_pending)
         metric.queue_state = queue_state_text(metric.active_requests, metric.pending_queue)
         store_metric(target.id, metric)
-        health_by_id[target.id] = metric.__dict__ | {
+        health_by_id[target.id] = {
+            **vars(metric),
             "average_response_seconds": metric.average_response_seconds,
             "gpu_info": metric.remote_gpu_info or target.gpu_info,
             "gpu_type": metric.remote_gpu_type or target.gpu_type,
@@ -7450,6 +7451,8 @@ def main() -> int:
         if args.check_memory:
             memory_startup.startup(MEMORY_DB_PATH, check_only=True)
             return 0
+        if not args.migrate_memory:
+            print(f"LLM Routing · Python {sys.version.split()[0]}", flush=True)
         with memory_startup.router_lock(MEMORY_DB_PATH, APP_DIR/'server.pid'):
             memory_layout.progress('라우터 잠금 확보 · 포트 예약 후 필수 DB 검사를 수행합니다.')
             # Claim the port before migration, but do not listen or start workers yet.
